@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import type { Config } from '../../src/core/config.js';
@@ -25,7 +25,8 @@ export interface Result { code: number | null; stdout: string; stderr: string }
  * a service of its own that is stopped at the end.
  */
 export async function newProject(t: Cleanable, { local }: { local?: Partial<Config['local']> } = {}) {
-  const root = tempDir(t);
+  // On macOS, the temporary directory is reached through a link, which a command does not see in its own directory.
+  const root = realpathSync(tempDir(t));
   const [home, dir] = [join(root, 'home'), join(root, 'project')];
   mkdirSync(dir);
   writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({

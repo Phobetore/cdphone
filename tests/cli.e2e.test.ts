@@ -222,14 +222,27 @@ test('the log starts again once it is large, and the previous one is kept', asyn
   assert.deepEqual(logs, ['service.log', 'service.log.1']);
 });
 
+/**
+ * A project where another program opens the lock of "up" before the service starts, and keeps it open. The lock is only
+ * there for a moment, so "up" is made to wait, once it has it, for the end of a service that is still stopping.
+ */
+async function projectWithLockOpen(t: TestContext, share: 'Read' | 'ReadWrite') {
+  const project = await newProject(t);
+  const program = await holdFile(t, join(project.home, 'starting.lock'), share);
+  let isOpen = false;
+  void program.opened.then(() => { isOpen = true; }, () => {});
+  const stopping = JSON.stringify(fail(new ToolError('internal', 'The service is stopping'), { startedAt: Date.now() }));
+  project.pretend(await serve(t, { '/v1/status': (_req, res) => { res.end(isOpen ? '' : stopping); } }));
+  return { ...project, program };
+}
+
 test('up waits for another program that has its lock open', windowsOnly, async (t) => {
   for (const share of ['Read', 'ReadWrite'] as const) {
-    const { home, call, servicePid } = await newProject(t);
-    const lock = join(home, 'starting.lock');
-    const program = await holdFile(t, lock, share);
+    const { home, call, program, servicePid } = await projectWithLockOpen(t, share);
     const holdDuringStart = async () => {
       await program.opened;
-      for (const end = Date.now() + timeoutMs; servicePid() === undefined; await sleep(20)) {
+      // Until then, this is still the previous service.
+      for (const end = Date.now() + timeoutMs; servicePid() === process.pid; await sleep(20)) {
         assert.ok(Date.now() < end, 'the service did not start');
       }
       await sleep(500);
@@ -237,16 +250,15 @@ test('up waits for another program that has its lock open', windowsOnly, async (
     };
     const [{ data }] = await Promise.all([call('up', '--no-local', '--timeout', '80s'), holdDuringStart()]);
     assert.deepEqual([data.alreadyRunning, data.pid], [false, servicePid()], share);
-    assert.equal(existsSync(lock), false, share);
+    assert.equal(existsSync(join(home, 'starting.lock')), false, share);
   }
 });
 
 test('up gives its own answer when a program keeps its lock open', { ...windowsOnly, concurrency: true }, async (t) => {
   const upWhileHeld = async (sub: TestContext, share: 'Read' | 'ReadWrite', ...args: string[]) => {
-    const project = await newProject(sub);
-    const program = await holdFile(sub, join(project.home, 'starting.lock'), share);
-    const [{ envelope }] = await Promise.all([project.answer('up', '--no-local', ...args), program.opened]);
-    return { ...project, program, envelope };
+    const project = await projectWithLockOpen(sub, share);
+    const [{ envelope }] = await Promise.all([project.answer('up', '--no-local', ...args), project.program.opened]);
+    return { ...project, envelope };
   };
   const startsAgain = async (
     { call, program }: Pick<Awaited<ReturnType<typeof upWhileHeld>>, 'call' | 'program'>,

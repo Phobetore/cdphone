@@ -438,7 +438,7 @@ test('once the opened page is gone, no command touches a tab of the user', async
   const { call, failure, chrome: { base }, valueOf } = running;
   const owner = html('<title>owner</title><script>addEventListener("touchstart", () => { document.title = "hit"; })'
     + '; console.log("private")</script>');
-  const own = await newTarget(base, owner, timeoutMs);
+  const own = await openTab(base, 'owner', owner);
   const url = html('<title>opened</title>');
   const commands = [
     ['eval', { expression: 'document.title = "hit"' }],
@@ -472,7 +472,7 @@ test('once the opened page is gone, no command touches a tab of the user', async
       assert.match(error.message, message);
       assert.match(error.hint, /cdphone open/);
     }
-    assert.deepEqual([(await ownTab())?.title, (await ownTab())?.url], ['owner', own.url || owner]);
+    assert.deepEqual([(await ownTab())?.title, (await ownTab())?.url], ['owner', own.url]);
   }
   await call('open', { url, timeoutMs });
   assert.equal(await valueOf('document.title'), 'opened');

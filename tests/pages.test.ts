@@ -76,13 +76,25 @@ test('navigate to an anchor does not take another address set by the page for it
   const opened = await openPage(t);
   if (!opened) return;
   const { page, valueOf } = opened;
-  const site = await serve(t, { '/': '<p id="part">' });
+  let noteBusy = () => {};
+  const busy = new Promise<void>((resolve) => { noteBusy = resolve; });
+  const site = await serve(t, {
+    '/': '<p id="part">',
+    '/busy': (_req, res) => {
+      res.end();
+      noteBusy();
+    },
+  });
   await page.navigate(`${site}/`, { timeoutMs });
   // The page is busy when the navigation is asked for, and changes its address before it moves.
   await valueOf(`setTimeout(() => {
+    const request = new XMLHttpRequest();
+    request.open('GET', '/busy', false);
+    request.send();
     for (const end = performance.now() + 300; performance.now() < end;);
     history.replaceState(null, '', '#detour');
   }); 0`);
+  await withTimeout(busy, timeoutMs, 'The request');
   assert.deepEqual(await page.navigate(`${site}/#part`, { timeoutMs }), { url: `${site}/#part` });
   assert.equal(await valueOf('location.href'), `${site}/#part`);
 });

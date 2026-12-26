@@ -15,7 +15,10 @@ export async function fakeBrowser(
   onConnection: (socket: WebSocket) => void,
 ): Promise<number> {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0, maxPayload: MAX_PAYLOAD });
-  cleanUp(t, () => server.close());
+  cleanUp(t, () => {
+    server.close();
+    for (const client of server.clients) client.terminate();
+  });
   server.on('connection', onConnection);
   await new Promise((resolve) => server.once('listening', resolve));
   return (server.address() as AddressInfo).port;
