@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Budget } from '../core/budget.js';
 import { loadConfig, type Config } from '../core/config.js';
 import { ToolError, toToolError, withTimeout, type ErrorBody } from '../core/errors.js';
+import { realPathOf } from '../core/files.js';
 import {
   cannotWrite, isAlive, isInUse, openStateDir, readState, retryWhileInUse, stateDir, type State,
 } from '../core/state.js';
@@ -18,12 +19,18 @@ import type { Flags } from './args.js';
 
 export interface Started {
   data: ServiceStatus & { alreadyRunning: boolean };
-  warnings?: string[];
   /** When the service runs in this process, resolves once it has stopped. */
   stopped?: Promise<void>;
 }
 
 interface Start { config: Config; cwd: string; budget: Budget }
+
+interface StartOptions {
+  /** Runs the service in this process. */
+  foreground?: boolean;
+  /** Called just before the start, unless another command does it. */
+  onStart?(): void;
+}
 
 const SERVICE = fileURLToPath(new URL('../service/main.js', import.meta.url));
 const LOCK_FILE = 'starting.lock';
@@ -36,21 +43,37 @@ const DOWN_LIMIT_MS = 60_000;
 const LOCK_LIMIT_MS = 120_000;
 
 /** Starts the service, unless one is already running. */
-export async function up(flags: Flags): Promise<Started> {
-  const cwd = process.cwd();
-  const config = await loadConfig(cwd, {
+export async function up(flags: Flags): Promise<Started & { warnings: string[] }> {
+  const config = await loadConfig(process.cwd(), {
     serve: { dir: flags.serve },
     local: { enabled: flags.noLocal ? false : undefined },
     android: { enabled: flags.noAndroid ? false : undefined },
   });
+  const started = await findOrStart(config, startBudget(config, flags.timeoutMs), { foreground: flags.foreground });
+  const { data } = started;
+  return { ...started, warnings: data.alreadyRunning ? checkRequest(data, flags, config) : [] };
+}
+
+/** The time that a start can take. */
+export function startBudget({ timeouts }: Config, timeoutMs = timeouts.upMs): Budget {
+  return new Budget('Starting the service', timeoutMs);
+}
+
+/** Gives the service that runs, whatever its options, or else starts it with this configuration. */
+export async function findOrStart(
+  config: Config,
+  budget: Budget,
+  { foreground = false, onStart = () => {} }: StartOptions = {},
+): Promise<Started> {
+  const cwd = process.cwd();
   const dir = await openStateDir();
   const lock = join(dir, LOCK_FILE);
   const log = join(dir, LOG_FILE);
   // If nothing can be written there, says so now. Taking the lock would look like waiting for another command.
   closeSync(openLog(log));
-  const seeLog = flags.foreground ? '' : `Read ${log} to see what the service was doing. `;
+  const seeLog = foreground ? '' : `Read ${log} to see what the service was doing. `;
   const start = {
-    step: 'Starting the service',
+    step: budget.step,
     hint: `${seeLog}To allow more time, use --timeout, or set timeouts.upMs in cdphone.config.json.`,
   };
   const removal = {
@@ -58,7 +81,6 @@ export async function up(flags: Flags): Promise<Started> {
     hint: 'This file was left by a command that has ended. Close the program that has this file open, '
       + 'then run this command again.',
   };
-  const budget = new Budget(start.step, flags.timeoutMs ?? config.timeouts.upMs, start);
 
   // Two services would take the phones and the browsers from each other, so only one command at a time starts one.
   for (;;) {
@@ -68,11 +90,11 @@ export async function up(flags: Flags): Promise<Started> {
     Object.assign(budget, outcome === 'stuck' ? removal : start);
     try {
       const running = await findService(budget);
-      if (running) {
-        const warnings = checkRequest(running, flags, config);
-        return { data: { alreadyRunning: true, ...running }, warnings };
+      if (running) return { data: { alreadyRunning: true, ...running } };
+      if (isLocked) {
+        onStart();
+        return await (foreground ? startHere : startApart)({ config, cwd, budget });
       }
-      if (isLocked) return await (flags.foreground ? startHere : startApart)({ config, cwd, budget });
     } finally {
       if (isLocked) await releaseLock(lock, process.pid, budget);
     }
@@ -147,7 +169,8 @@ function checkRequest({ serve, drivers }: ServiceStatus, flags: Flags, config: C
       hint: 'Run "cdphone down", then this command again.',
     });
   };
-  if (flags.serve !== undefined && realPath(config.serve.dir) !== realPath(serve?.dir ?? null)) {
+  const [wanted, served] = [config.serve.dir, serve?.dir].map((path) => path && realPathOf(path));
+  if (flags.serve !== undefined && wanted !== served) {
     refuse(serve ? `serves ${serve.dir}` : 'serves no directory');
   }
   if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this PC');
@@ -157,14 +180,6 @@ function checkRequest({ serve, drivers }: ServiceStatus, flags: Flags, config: C
     const { message, hint } = startedWithout(name);
     return `${message}. ${hint}`;
   });
-}
-
-function realPath(path: string | null): string | null {
-  try {
-    return path && realpathSync.native(path);
-  } catch {
-    return path;
-  }
 }
 
 async function startHere({ config, cwd, budget }: Start): Promise<Started> {
@@ -259,7 +274,7 @@ function openLog(path: string): number {
 
 /** By "cdphone down", for example. */
 function stoppedEarly(): ToolError {
-  return new ToolError('service_not_running', 'The service was stopped before "cdphone up" had its answer');
+  return new ToolError('service_not_running', 'The service was stopped while it was starting');
 }
 
 /** Lets the service outlive this command. */

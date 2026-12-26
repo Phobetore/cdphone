@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseCli, textAskedFor } from '../src/cli/args.js';
-import { exitCodeOf, render, toJson } from '../src/cli/output.js';
+import { commandLine, exitCodeOf, render, toJson } from '../src/cli/output.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
 
@@ -265,6 +265,24 @@ test('toJson: a very long text comes out whole, and does not take much more memo
   const options = ['--import', 'tsx', '--max-old-space-size=150', '--input-type=module'];
   const { stdout, stderr } = spawnSync(process.execPath, [...options, '-e', script], { encoding: 'utf8' });
   assert.equal(stdout, '28000002\n', stderr);
+});
+
+test('commandLine quotes what a shell would change', () => {
+  const page = ['open', 'site/page.html', '--wait-for', 'a > 1', '-t', 'R5CT1234:chrome'];
+  assert.equal(commandLine(page, 'linux'), "cdphone open site/page.html --wait-for 'a > 1' -t R5CT1234:chrome");
+  assert.equal(commandLine(page, 'win32'), 'cdphone open site/page.html --wait-for "a > 1" -t R5CT1234:chrome');
+  for (const [arg, posix, windows] of [
+    ["l'\u00e9t\u00e9", "'l'\\''\u00e9t\u00e9'", '"l\'\u00e9t\u00e9"'],
+    ['C:\\my site\\a.html', "'C:\\my site\\a.html'", '"C:\\my site\\a.html"'],
+    // Before a double quote, a backslash would change its meaning.
+    ['C:\\', "'C:\\'", '"C:\\\\"'],
+    // PowerShell replaces what follows a dollar sign between double quotes.
+    ["$('a')", "'$('\\''a'\\'')'", "'$(''a'')'"],
+    ['', "''", '""'],
+  ] as const) {
+    assert.equal(commandLine([arg], 'linux'), `cdphone ${posix}`);
+    assert.equal(commandLine([arg], 'win32'), `cdphone ${windows}`);
+  }
 });
 
 test('exitCodeOf gives the exit code of each error', () => {

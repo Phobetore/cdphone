@@ -6,6 +6,9 @@ import type { ConsoleEntry } from '../pages/page-session.js';
 import type { ListedTarget } from '../service/registry.js';
 import type { ServiceStatus } from '../service/server.js';
 
+/** What a shell leaves as it is, on every system. */
+const PLAIN = /^[\w./:=-]+$/;
+
 /** Node crashes when it has tens of millions of characters to replace in one text. */
 const SLICE = 1_000_000;
 
@@ -89,6 +92,18 @@ export function toJson(value: unknown): string {
     ));
   }
   return line;
+}
+
+/** A command to be copied into the terminal. */
+export function commandLine(args: readonly string[], platform: NodeJS.Platform = process.platform): string {
+  const quote = platform === 'win32' ? quoteForWindows : (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
+  return ['cdphone', ...args.map((arg) => (PLAIN.test(arg) ? arg : quote(arg)))].join(' ');
+}
+
+/** The Command Prompt only knows double quotes, between which PowerShell replaces what starts with a dollar sign. */
+function quoteForWindows(arg: string): string {
+  if (/["$`]/.test(arg)) return `'${arg.replaceAll("'", "''")}'`;
+  return `"${arg.replace(/\\+$/, '$&$&')}"`;
 }
 
 export function exitCodeOf(env: Envelope<unknown>): number {

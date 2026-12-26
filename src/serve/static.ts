@@ -1,9 +1,10 @@
-import { existsSync, realpathSync, type Stats } from 'node:fs';
+import { existsSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError } from '../core/errors.js';
+import { isInside, realPathOf } from '../core/files.js';
 import { listenOnLocalhost } from '../core/ports.js';
 
 export interface StaticServer { port: number; root: string; urlFor(filePath: string): string; close(): Promise<void> }
@@ -175,30 +176,13 @@ function servedPath(root: string, filePath: string): string {
   if (!isInside(realRoot, realFile)) {
     throw new ToolError('bad_usage', `${realFile} is outside the served directory ${root}`, {
       hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a parent directory that contains this file.',
+      details: { served: root },
     });
   }
   if (!existsSync(file)) {
     throw new ToolError('bad_usage', `File not found: ${file}`, { hint: 'Check the path of this file.' });
   }
   return isInside(root, file) ? relative(root, file) : relative(realRoot, realFile);
-}
-
-/**
- * The real path of a file, without links or the short names of Windows, such as RUNNER~1. The part that does not exist
- * stays as it is.
- */
-function realPathOf(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    const parent = dirname(path);
-    return parent === path ? path : join(realPathOf(parent), basename(path));
-  }
-}
-
-function isInside(dir: string, path: string): boolean {
-  const way = relative(dir, path);
-  return way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way);
 }
 
 function encodePath(path: string): string {

@@ -4,6 +4,16 @@ import type { Envelope } from '../core/envelope.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { readState, type State } from '../core/state.js';
 
+/** What the service answers to every command once it has begun to stop. */
+export const STOPPING = 'The service is stopping';
+
+/** Thrown when there is no service, and thus when no part of the command was done. */
+export class NoService extends ToolError {
+  constructor(message: string) {
+    super('service_not_running', message);
+  }
+}
+
 interface Answer { status: number; content: string }
 
 /**
@@ -16,12 +26,12 @@ export async function callService<T>(
   { timeoutMs }: { timeoutMs: number },
 ): Promise<Envelope<T>> {
   const state = await readState();
-  if (!state) throw notRunning('The service is not running');
+  if (!state) throw new NoService('The service is not running');
   const { status, content } = await post(state, command, JSON.stringify(body), timeoutMs);
   const envelope = parse(content);
   // The port may belong to another program by now, or to the service of another directory, which refuses the token.
   if (!envelope || status === 403) {
-    throw notRunning(`The service is not running: another program answers on its port, ${state.controlPort}`);
+    throw new NoService(`The service is not running: another program answers on its port, ${state.controlPort}`);
   }
   return envelope as Envelope<T>;
 }
@@ -55,7 +65,10 @@ async function post(
     return await withTimeout(answer, timeoutMs, `The command "${command}"`);
   } catch (e) {
     if (e instanceof ToolError) throw e;
-    throw notRunning(`The service does not answer: ${toToolError(e).message}`);
+    const message = `The service does not answer: ${toToolError(e).message}`;
+    if ((e as NodeJS.ErrnoException).code === 'ECONNREFUSED') throw new NoService(message);
+    // It may have done a part of the command.
+    throw new ToolError('service_not_running', message);
   } finally {
     req.destroy();
   }
@@ -68,8 +81,4 @@ function parse(content: string): object | undefined {
   } catch {
     return undefined;
   }
-}
-
-function notRunning(message: string): ToolError {
-  return new ToolError('service_not_running', message);
 }

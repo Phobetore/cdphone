@@ -10,6 +10,8 @@ import { createInterface } from 'node:readline';
 import { json, text } from 'node:stream/consumers';
 import { after, test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { commandLine } from '../src/cli/output.js';
+import type { Config, DeepPartial } from '../src/core/config.js';
 import { fail, type Envelope } from '../src/core/envelope.js';
 import { ToolError, withTimeout, type ErrorCode } from '../src/core/errors.js';
 import { pngSize } from '../src/core/png.js';
@@ -17,7 +19,7 @@ import type { ConsoleEntry } from '../src/pages/page-session.js';
 import { chromeOrSkip } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { newProject } from './helpers/cli.js';
-import { send } from './helpers/network.js';
+import { freePort, send } from './helpers/network.js';
 import { serve } from './helpers/page.js';
 import { holdFile, isRunning, profilesAreGone, setEnv, stopsWithin, windowsOnly } from './helpers/system.js';
 
@@ -26,6 +28,15 @@ const target = ['--target', 'local:default'];
 const FOREVER = 'new Promise(() => {})';
 
 type Project = Awaited<ReturnType<typeof newProject>>;
+
+/** Changes some sections of the configuration of a project. */
+function writeConfig(dir: string, changes: DeepPartial<Config>): void {
+  const file = join(dir, 'cdphone.config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  for (const [section, settings] of Object.entries(changes)) config[section] = { ...config[section], ...settings };
+  writeFileSync(file, JSON.stringify(config));
+}
+
 let shared: Promise<Project> | undefined;
 const hooks: (() => Promise<void>)[] = [];
 after(async () => { for (const hook of hooks) await hook(); });
@@ -359,7 +370,7 @@ test('up --foreground goes on once nobody reads its output any more', async (t) 
   assert.deepEqual(await withTimeout(ended, timeoutMs, 'The end'), [0, null]);
 });
 
-test('down then eval exits 3 with service_not_running and a hint naming "cdphone up"', async (t) => {
+test('down then status exits 3 with service_not_running and a hint naming "cdphone up"', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { home, call, failure, servicePid } = await newProject(t);
   const { data: { pid } } = await call('up');
@@ -368,10 +379,164 @@ test('down then eval exits 3 with service_not_running and a hint naming "cdphone
   assert.equal(servicePid(), undefined);
   await profilesAreGone(join(home, 'profiles'));
 
-  const { code, exitCode, hint } = await failure('eval', '1', ...target);
+  const { code, exitCode, hint } = await failure('status');
   assert.deepEqual([code, exitCode], ['service_not_running', 3]);
   assert.match(hint, /cdphone up/);
   assert.deepEqual((await call('down')).data, { wasRunning: false });
+});
+
+/** The only line that a command writes on the error output when it starts the service. */
+const STARTING = /^Starting the service, which [^\n]*stays in the background until "cdphone down"\.\n$/;
+
+test('open then shot work without "up", and only the first one says that it starts the service', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, answer, servicePid } = await newProject(t);
+  const site = await serve(t, { '/': '<title>first try</title>' });
+  const opened = await answer('open', site, '-t', 'local');
+  assert.ok(opened.envelope.ok, opened.stdout);
+  assert.deepEqual([opened.code, opened.envelope.target], [0, 'local:default']);
+  assert.deepEqual(opened.envelope.data, { url: `${site}/`, status: 200 });
+  assert.match(opened.stderr, STARTING);
+  const pid = servicePid();
+
+  const shot = await answer('shot', '-t', 'local');
+  assert.ok(shot.envelope.ok, shot.stdout);
+  assert.equal(dirname(shot.envelope.data.path), join(dir, 'cdphone-out'));
+  assert.deepEqual([shot.stderr, servicePid()], ['', pid]);
+});
+
+test('the commands from devices to touch start the service, with the configuration of the directory', async (t) => {
+  const { dir, answer, call, servicePid } = await newProject(t, { local: { enabled: false } });
+  mkdirSync(join(dir, 'site'));
+  writeConfig(dir, { serve: { dir: 'site' } });
+  for (const [args, code] of [
+    [['devices'], 0],
+    // There is no phone here, and no adb to look for one.
+    ...[['open', 'about:blank'], ['eval', '1'], ['shot'], ['console'], ['info'], ['touch', 'tap', '1', '2']].map(
+      (args) => [args, 3] as const,
+    ),
+  ] as const) {
+    const result = await answer(...args);
+    const { envelope } = result;
+    assert.deepEqual([result.code, envelope.ok || envelope.error.code], [code, code === 0 || 'adb_not_found']);
+    assert.match(result.stderr, STARTING, args[0]);
+    assert.ok(result.stderr.includes(join(dir, 'site')), result.stderr);
+    const { data } = await call('status');
+    assert.deepEqual([data.pid, data.drivers, data.serve.dir], [servicePid(), ['android'], join(dir, 'site')]);
+    await call('down');
+  }
+});
+
+test('status, down, doctor and a command that is wrong do not start the service', async (t) => {
+  const { home, dir, run } = await newProject(t);
+  for (const [args, code] of [
+    [['status'], 3], [['down'], 0], [['doctor'], 3],
+    [['open', 'missing.html'], 2], [['eval', '--file', 'missing.js'], 2],
+  ] as const) {
+    const result = await run(...args);
+    assert.deepEqual([result.code, result.stderr], [code, ''], args[0]);
+  }
+  writeFileSync(join(dir, 'cdphone.config.json'), '{');
+  assert.equal((await run('devices')).code, 2);
+  assert.equal(existsSync(home), false);
+});
+
+test('commands run at the same time without a service all succeed, and one of them starts it', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { answer } = await newProject(t);
+  const answers = await Promise.all([
+    answer('devices'), answer('eval', '1 + 1', '-t', 'local'), answer('info', '-t', 'local'),
+  ]);
+  assert.deepEqual(answers.map(({ code, envelope }) => [code, envelope.ok]), [[0, true], [0, true], [0, true]]);
+  const [line, ...others] = answers.map(({ stderr }) => stderr).filter(Boolean);
+  assert.match(line ?? '', STARTING);
+  assert.deepEqual(others, []);
+});
+
+test('--timeout limits the start of the service and the command together', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { home, answer, failure, servicePid } = await newProject(t);
+  const tooShort = await failure('eval', '1', '-t', 'local', '--timeout', '300');
+  assert.deepEqual([tooShort.code, tooShort.exitCode], ['timeout', 5]);
+  assert.equal(tooShort.message, 'Starting the service did not finish within 300 ms');
+  assert.ok(tooShort.hint.includes(join(home, 'service.log')), tooShort.hint);
+  const abandoned = servicePid('starting.lock');
+  if (abandoned !== undefined) assert.ok(await stopsWithin(abandoned, timeoutMs));
+
+  const { envelope } = await answer('eval', FOREVER, '-t', 'local', '--timeout', '10s');
+  assert.ok(!envelope.ok);
+  // The limit that was typed, although the command only had what the start has left of it.
+  assert.match(envelope.error.message, /expression.* 10000 ms$/);
+  assert.ok(envelope.durationMs < 9950, `${envelope.durationMs} ms`);
+});
+
+test('a service that a command cannot start gives the error of "up"', async (t) => {
+  const { dir, failure, servicePid } = await newProject(t, { local: { enabled: false } });
+  writeConfig(dir, { serve: { dir: 'missing' } });
+  const expected = await failure('up');
+  assert.equal(expected.code, 'bad_usage');
+  assert.deepEqual(await failure('devices'), expected);
+  assert.equal(servicePid(), undefined);
+});
+
+test('a command starts a service when the state file is that of another program', async (t) => {
+  const { answer, call, pretend, servicePid } = await newProject(t, { local: { enabled: false } });
+  const site = await serve(t, { '/v1/devices': '<title>a web site</title>' });
+  for (const other of [site, `http://127.0.0.1:${await freePort()}`]) {
+    pretend(other);
+    const { code, stderr } = await answer('devices');
+    assert.equal(code, 0);
+    assert.match(stderr, STARTING);
+    assert.notEqual(servicePid(), process.pid);
+    await call('down');
+  }
+});
+
+test('a command waits for the end of a service that is stopping, then starts another one', async (t) => {
+  const { answer, pretend, servicePid } = await newProject(t, { local: { enabled: false } });
+  const previous = idleProcess(t);
+  const problem = fail(new ToolError('service_not_running', 'The service is stopping'), { startedAt: Date.now() });
+  const stopping = JSON.stringify(problem);
+  let isAsked = false;
+  pretend(await serve(t, {
+    '/v1/devices': stopping,
+    '/v1/status': (_req, res) => {
+      if (!isAsked) setTimeout(previous.end, 300);
+      isAsked = true;
+      res.end(stopping);
+    },
+  }), previous.pid);
+  const { code, stderr } = await answer('devices');
+  assert.deepEqual([code, isRunning(previous.pid)], [0, false]);
+  assert.match(stderr, STARTING);
+  assert.notEqual(servicePid(), previous.pid);
+});
+
+test('a command that has begun is not run again when its service ends', async (t) => {
+  const { home, failure, run, pretend, servicePid } = await newProject(t, { local: { enabled: false } });
+  let count = 0;
+  const stopped = fail(new ToolError('service_not_running', 'The service was stopped during the command'), {
+    startedAt: Date.now(),
+  });
+  pretend(await serve(t, {
+    '/v1/touch': (_req, res) => {
+      count++;
+      if (count === 1) res.end(JSON.stringify(stopped));
+      else res.destroy();
+    },
+    '/v1/console': (_req, res) => {
+      res.end(JSON.stringify({ ok: true, durationMs: 1, data: { entries: [], cursor: 0 } }));
+      rmSync(join(home, 'state.json'), { force: true });
+    },
+  }));
+  for (const expected of [1, 2]) {
+    const { code, exitCode } = await failure('touch', 'tap', '1', '2');
+    assert.deepEqual([code, exitCode, count], ['service_not_running', 3, expected]);
+  }
+  // Somebody has stopped the service between two requests.
+  const { code, stdout, stderr } = await run('console', '--follow');
+  assert.deepEqual([code, JSON.parse(stdout).error.code, stderr], [3, 'service_not_running', '']);
+  assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
 });
 
 /** Runs "cdphone up", and gives the means to check that its service was stopped. */
@@ -461,7 +626,7 @@ test('killing the service process then up starts a fresh one', async (t) => {
   process.kill(before.pid, 'SIGKILL');
   assert.ok(await stopsWithin(before.pid, timeoutMs));
   assert.equal(servicePid(), before.pid, 'the state file is still there');
-  assert.equal((await failure('eval', '1', ...target)).code, 'service_not_running');
+  assert.equal((await failure('status')).code, 'service_not_running');
 
   const { data: fresh } = await call('up', '--timeout', '80s');
   assert.equal(fresh.alreadyRunning, false);
@@ -775,6 +940,58 @@ test('a file path with spaces and accents opens', async (t) => {
     assert.equal((await call('eval', 'document.title', ...target)).data.value, 'accents');
     await call('open', 'about:blank', ...target);
   }
+});
+
+test('open a file without a service serves its directory, or that of the configuration', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, answer, call } = await newProject(t);
+  const page = join(dir, 'my site', 'a', 'page.html');
+  mkdirSync(dirname(page), { recursive: true });
+  writeFileSync(page, '<title>served</title>');
+  for (const [serveDir, served, path] of [
+    [null, dirname(page), '/page.html'], ['my site', join(dir, 'my site'), '/a/page.html'],
+  ] as const) {
+    writeConfig(dir, { serve: { dir: serveDir } });
+    const { envelope, stderr } = await answer('open', join('my site', 'a', 'page.html'), '-t', 'local');
+    assert.ok(envelope.ok, JSON.stringify(envelope));
+    assert.equal(new URL(envelope.data.url).pathname, path);
+    assert.match(stderr, STARTING);
+    assert.ok(stderr.includes(`serves ${served} and`), stderr);
+    assert.equal((await call('status')).data.serve.dir, served);
+    await call('down');
+  }
+});
+
+test('open a file that the running service does not serve gives the commands to type', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, call, failure } = await newProject(t);
+  for (const name of ['site', 'other']) {
+    mkdirSync(join(dir, name));
+    writeFileSync(join(dir, name, 'page.html'), `<title>${name}</title>`);
+  }
+  const open = ['open', 'other/page.html', '-t', 'local', '--timeout', '60s'];
+  /** Checks the advice, then follows it. */
+  const follow = async (message: RegExp, between: string[][] = []) => {
+    const { code, hint, ...error } = await failure(...open);
+    assert.equal(code, 'bad_usage');
+    assert.match(error.message, message);
+    const [title, ...lines] = hint.split('\n');
+    assert.equal(title, 'Run these commands:');
+    assert.deepEqual(lines, [['down'], ...between, open].map((args) => `  ${commandLine(args)}`));
+    await call('down');
+    for (const args of between) await call(...args);
+    await call(...open);
+    assert.equal((await call('eval', 'document.title', '-t', 'local')).data.value, 'other');
+  };
+  await call('devices');
+  await follow(/^No directory is served/);
+  await call('down');
+  await call('up', '--serve', 'site');
+  await follow(/outside the served directory/);
+  await call('down');
+  // Without "up --serve", the service would serve the directory of the configuration again.
+  writeConfig(dir, { serve: { dir: 'site' } });
+  await follow(/outside the served directory/, [['up', '--serve', join(dir, 'other')]]);
 });
 
 test('open refuses what is neither a file nor an address', async (t) => {

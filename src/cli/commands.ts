@@ -1,18 +1,21 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { loadConfig } from '../core/config.js';
+import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { ToolError, toToolError } from '../core/errors.js';
-import { isDirectory, isFile } from '../core/files.js';
+import { folderOf, holds, isDirectory, isFile } from '../core/files.js';
 import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
-import { callService } from '../service/client.js';
+import { callService, NoService, STOPPING } from '../service/client.js';
 import type { Flags, Parsed } from './args.js';
-import { toJson } from './output.js';
+import { findOrStart, startBudget } from './lifecycle.js';
+import { commandLine, toJson } from './output.js';
 
 export interface Output {
   /** Writes a line of the result. Gives false once nobody reads it any more. */
   print(line: string): Promise<boolean>;
+  /** Writes something else than the result. */
+  note(message: string): void;
   warn(message: string): void;
 }
 
@@ -23,23 +26,26 @@ type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
 const ANSWER_MARGIN_MS = 2000;
 const FOLLOW_MS = 250;
 
-/** Gives the answer of the service, or undefined when everything is printed already. */
+/**
+ * Gives the answer of the service, or undefined when everything is printed already. Except for "status", starts the
+ * service if there is none.
+ */
 export async function runOnService(
   { command, positionals, flags }: Parsed,
   out: Output,
+  argv: string[],
 ): Promise<Envelope<unknown> | undefined> {
-  const { timeouts } = await loadConfig(process.cwd());
-  const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
-  const ask: Ask = (body, limitMs = usualMs) => {
-    const timeoutMs = Math.min(limitMs, usualMs);
-    return callService(command, { ...body, target: flags.target, timeoutMs }, {
-      timeoutMs: timeoutMs + ANSWER_MARGIN_MS,
-    });
-  };
+  const config = await loadConfig(process.cwd());
+  const ask = connect(command, flags, config, out);
   const [first = ''] = positionals;
   switch (command) {
-    case 'open':
-      return open(first, flags, ask, out);
+    case 'open': {
+      if (!isFile(first)) return open({ url: checkAddress(first) }, flags, ask, out);
+      const file = resolve(first);
+      // Only for a service started here: one that runs keeps what it serves.
+      config.serve.dir ??= folderOf(file);
+      return adviseToServe(await open({ file }, flags, ask, out), file, config.serve.dir, argv);
+    }
     case 'eval':
       return ask({
         expression: flags.file === undefined ? first : await readScript(flags.file),
@@ -56,13 +62,63 @@ export async function runOnService(
   }
 }
 
-async function open(argument: string, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
-  const place = isFile(argument) ? { file: resolve(argument) } : { url: checkAddress(argument) };
+/** Gives the means to send this command to the service, which the first request starts if needed. */
+function connect(command: string, flags: Flags, config: Config, out: Output): Ask {
+  const { timeouts, serve } = config;
+  const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
+  const send = <T>(body: object | undefined, timeoutMs: number) => (
+    callService<T>(command, { ...body, target: flags.target, timeoutMs }, { timeoutMs: timeoutMs + ANSWER_MARGIN_MS })
+  );
+  const onStart = () => {
+    const served = serve.dir === null ? '' : `serves ${serve.dir} and `;
+    out.note(`Starting the service, which ${served}stays in the background until "cdphone down".`);
+  };
+  // When the service goes away between two requests, somebody has stopped it.
+  let canStart = command !== 'status';
+
+  return async <T>(body?: object, limitMs = usualMs) => {
+    const timeoutMs = Math.min(limitMs, usualMs);
+    if (!canStart) return send<T>(body, timeoutMs);
+    canStart = false;
+    const budget = startBudget(config, flags.timeoutMs);
+    try {
+      const answer = await send<T>(body, timeoutMs);
+      if (answer.ok || answer.error.message !== STOPPING) return answer;
+    } catch (e) {
+      if (!(e instanceof NoService)) throw e;
+    }
+    await findOrStart(config, budget, { onStart });
+    if (flags.timeoutMs === undefined) return send<T>(body, timeoutMs);
+
+    const answer = await send<T>(body, Math.min(timeoutMs, budget.isSpent ? 1 : budget.left));
+    if (!answer.ok && answer.error.code === 'timeout') {
+      // The service only knows what the start has left of the time.
+      answer.error.message = answer.error.message.replace(/\d+ ms$/, `${timeoutMs} ms`);
+    }
+    return answer;
+  };
+}
+
+type Place = { file: string } | { url: string };
+
+async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
   const answer = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
   if (answer.ok && (answer.data.status ?? 0) >= 400) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
   }
   return answer;
+}
+
+/** When the service cannot serve this file, says what to type. A new service would serve the given directory. */
+function adviseToServe(answer: Envelope<unknown>, file: string, dir: string, argv: string[]): Envelope<unknown> {
+  if (answer.ok || !isNotServed(answer.error.details)) return answer;
+  const commands = [['down'], ...(holds(dir, file) ? [] : [['up', '--serve', folderOf(file)]]), argv];
+  const hint = ['Run these commands:', ...commands.map((args) => commandLine(args))].join('\n  ');
+  return { ...answer, error: { ...answer.error, hint } };
+}
+
+function isNotServed(details: unknown): boolean {
+  return typeof details === 'object' && details !== null && 'served' in details;
 }
 
 function checkAddress(text: string): string {

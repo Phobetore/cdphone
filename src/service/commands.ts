@@ -280,6 +280,7 @@ function addressOf(body: Body, { cwd, files }: CommandContext): string {
   if (files) return files.urlFor(resolve(cwd, file));
   throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
     hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a directory that contains this file.',
+    details: { served: null },
   });
 }
 

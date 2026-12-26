@@ -17,6 +17,7 @@ import { createLocalDriver } from '../drivers/local.js';
 import type { Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
 import { startStaticServer, type StaticServer } from '../serve/static.js';
+import { STOPPING } from './client.js';
 import { createTargetCommands, type Body, type Command } from './commands.js';
 import { CurrentPage } from './current-page.js';
 import { Registry, type ListedTarget } from './registry.js';
@@ -325,7 +326,7 @@ class Service implements RunningService {
       const body = await readBody(req);
       // The service ends once this answer is sent, or its client gone.
       if (name === 'shutdown') res.on('close', () => { void this.stop(); });
-      else if (this.#isStopping) throw new ToolError('service_not_running', 'The service is stopping');
+      else if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
       const data = await command(body, { signal: client.signal, noteTarget: (id) => { target = id; } });
       return { status: 200, body: toText(ok(data, { target, startedAt })) };
     } catch (e) {

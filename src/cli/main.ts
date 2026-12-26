@@ -22,7 +22,8 @@ const out: Output = {
     if (!problem) await write(`${line}\n`).catch((e: NodeJS.ErrnoException) => { problem = e; });
     return !problem;
   },
-  warn: (message) => { stderr.write(`warning: ${message}\n`); },
+  note: (message) => { stderr.write(`${message}\n`); },
+  warn: (message) => { out.note(`warning: ${message}`); },
 };
 // The callback of write tells it too.
 stdout.on('error', () => {});
@@ -94,7 +95,7 @@ async function run(): Promise<Envelope<unknown> | undefined> {
   ({ json } = flags);
   switch (command) {
     case 'up': {
-      const { data, warnings = [], ...started } = await up(flags);
+      const { data, warnings, ...started } = await up(flags);
       ({ stopped } = started);
       for (const warning of warnings) out.warn(warning);
       return ok(data, { startedAt });
@@ -110,7 +111,7 @@ async function run(): Promise<Envelope<unknown> | undefined> {
       return ok({ checks }, { startedAt });
     }
     default:
-      return runOnService(parsed, out);
+      return runOnService(parsed, out, argv);
   }
 }
 

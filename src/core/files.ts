@@ -1,4 +1,5 @@
-import { fstatSync, statSync } from 'node:fs';
+import { fstatSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 /** Whether this path, or this open descriptor, is that of an ordinary file. */
 export function isFile(file: string | number): boolean {
@@ -15,4 +16,34 @@ export function isDirectory(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The real path of a file, without links or the short names of Windows, such as RUNNER~1. The part that does not exist
+ * stays as it is.
+ */
+export function realPathOf(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(realPathOf(parent), basename(path));
+  }
+}
+
+/** Compares the two paths as they are written. */
+export function isInside(dir: string, path: string): boolean {
+  const way = relative(dir, path);
+  return way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way);
+}
+
+/** Whether a file is in this directory, even when the two are written differently, for example through a link. */
+export function holds(dir: string, file: string): boolean {
+  return isInside(realPathOf(dir), realPathOf(file));
+}
+
+/** The directory of a file, or where the file really is if this is only a link to it. */
+export function folderOf(file: string): string {
+  const dir = dirname(file);
+  return holds(dir, file) ? dir : dirname(realPathOf(file));
 }

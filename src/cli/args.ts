@@ -179,6 +179,7 @@ function usageText(usage?: string[]): string {
   const lines = (usage ?? Object.values(COMMANDS).flatMap((command) => command.usage)).map((line) => `cdphone ${line}`);
   if (!usage) {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
+    lines.push('From "devices" to "touch", they start the service when it is not running.');
     lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
