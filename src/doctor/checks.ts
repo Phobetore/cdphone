@@ -34,8 +34,9 @@ interface DoctorContext {
   adb: Adb | null;
   call: typeof callService;
   /**
-   * The id or the alias of the only target to check. By default, every browser of the phones, or else of this PC. Any
-   * application can have a WebView, so these only count when no browser is open, or when that of their phone is silent.
+   * The id or the alias of the only target to check, or the serial number of the only device. By default, every browser
+   * of the phones, or else of this PC. Any application can have a WebView, so these only count when no browser is open,
+   * or when that of their phone is silent.
    */
   target?: string;
 }
@@ -99,7 +100,7 @@ export function doctorExitCode(results: CheckResult[]): number {
 class Examination {
   readonly #results = new Map<CheckId, CheckResult>();
   readonly #budget: Budget;
-  /** The id of the only target to check, if any. */
+  /** The id of the only target to check, or the serial number of the only device, if any. */
   readonly #wanted: string | undefined;
   readonly #isOnPc: boolean;
   #phones: AdbDevice[] = [];
@@ -117,7 +118,7 @@ class Examination {
   constructor(private readonly ctx: DoctorContext) {
     const { config: { aliases, android, timeouts }, target } = ctx;
     this.#wanted = target !== undefined && Object.hasOwn(aliases, target) ? aliases[target] : target;
-    this.#isOnPc = !android.enabled || this.#wanted?.startsWith('local:') === true;
+    this.#isOnPc = !android.enabled || this.#wanted === 'local' || this.#wanted?.startsWith('local:') === true;
     if (this.#isOnPc) this.#expected = ['local'];
     this.#budget = new Budget('The checks', timeouts.commandMs, { hint: 'Allow more time with --timeout.' });
   }
@@ -160,13 +161,21 @@ class Examination {
   get #adb(): Adb {
     const { adb, config: { android: { adbPath } } } = this.ctx;
     if (adb) return adb;
-    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC');
+    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
+      hint: hintFor('adb_not_found') + this.#adviceForPc,
+    });
   }
 
   /** How to leave the phones out, if the browser of this PC can be checked. */
   get #adviceForPc(): string {
-    const { enabled, backends: [backend] } = this.ctx.config.local;
-    return enabled && backend ? ` To check the browser of this PC only, use --target local:${backend}.` : '';
+    const { enabled, backends } = this.ctx.config.local;
+    return enabled && backends.length > 0 ? ' To check the browser of this PC only, use --target local.' : '';
+  }
+
+  /** The id of the only target to check. Undefined when it is a whole device, or all of them. */
+  get #wantedId(): string | undefined {
+    const isDevice = this.#wanted === 'local' || this.#serials.some((serial) => serial === this.#wanted);
+    return isDevice ? undefined : this.#wanted;
   }
 
   get #serials(): string[] {
@@ -180,7 +189,9 @@ class Examination {
       throw new ToolError('no_device', 'adb sees no phone', { hint });
     }
     const wanted = this.#wanted;
-    const chosen = listed.filter(({ serial }) => wanted === undefined || wanted.startsWith(`${serial}:`));
+    const chosen = listed.filter(({ serial }) => (
+      wanted === undefined || wanted === serial || wanted.startsWith(`${serial}:`)
+    ));
     if (chosen.length === 0) {
       const seen = listed.map(({ serial }) => serial).join(', ');
       throw new ToolError('target_not_found', `"${wanted}" is not on a connected phone. adb sees ${seen}`, {
@@ -273,7 +284,8 @@ class Examination {
       const { devices, targets } = await this.#ask<{ devices: DeviceStatus[]; targets: ListedTarget[] }>('devices');
       this.#devices = devices;
       this.#listed = targets;
-      this.#targets = targets.filter(({ id }) => this.#wanted === undefined || id === this.#wanted);
+      const wanted = this.#wanted;
+      this.#targets = targets.filter(({ id, serial }) => wanted === undefined || wanted === id || wanted === serial);
       const spareMs = this.#budget.left - reserveMs;
       if (this.#expected.every(isSettled) || spareMs <= 0) return;
       await sleep(Math.min(POLL_MS, spareMs));
@@ -292,7 +304,7 @@ class Examination {
 
   /** Whether a WebView is to be checked on this phone, and not a browser. */
   #isForWebView(serial: string): boolean {
-    return this.#wanted === undefined ? !this.#hasBrowser(serial) : isWebView(this.#wanted);
+    return this.#wantedId === undefined ? !this.#hasBrowser(serial) : isWebView(this.#wantedId);
   }
 
   /**
@@ -375,7 +387,7 @@ class Examination {
   }
 
   get #idsToEvaluate(): string[] {
-    if (this.#wanted !== undefined) return [this.#wanted];
+    if (this.#wantedId !== undefined) return [this.#wantedId];
     // Where there is no target, the answer of the service says why.
     if (this.#isOnPc) return [...new Set(this.ctx.config.local.backends)].map((backend) => `local:${backend}`);
     const without = this.#expected.filter((serial) => !this.#targets.some((target) => target.serial === serial));

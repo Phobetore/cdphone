@@ -26,7 +26,7 @@ export interface Flags {
 export interface Parsed { command: string; positionals: string[]; flags: Flags }
 
 const OPTIONS = {
-  target: { type: 'string' },
+  target: { type: 'string', short: 't' },
   timeout: { type: 'string' },
   json: { type: 'boolean' },
   serve: { type: 'string' },
@@ -56,7 +56,7 @@ const COMMANDS: Record<string, { usage: string[]; options: Option[] }> = {
     options: ['serve', 'foreground', 'no-local', 'no-android'],
   },
   down: { usage: ['down'], options: [] },
-  doctor: { usage: ['doctor [--target <id|alias>]'], options: ['target'] },
+  doctor: { usage: ['doctor [--target <id|alias|serial>]'], options: ['target'] },
   status: { usage: ['status'], options: [] },
   devices: { usage: ['devices'], options: [] },
   open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
@@ -179,7 +179,7 @@ function usageText(usage?: string[]): string {
   const lines = (usage ?? Object.values(COMMANDS).flatMap((command) => command.usage)).map((line) => `cdphone ${line}`);
   if (!usage) {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
-    lines.push('From "open" to "touch", they also take --target <id|alias>.');
+    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

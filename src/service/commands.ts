@@ -185,7 +185,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
   }
 
   function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
-    const target = registry.resolve(read(body, 'target', isText, 'the id or the alias of a target'));
+    const selector = read(body, 'target', isText, 'the id or the alias of a target, or the serial number of a device');
+    const target = registry.resolve(selector);
     noteTarget(target.id);
     return target;
   }

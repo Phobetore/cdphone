@@ -13,7 +13,7 @@ type Name = Driver['name'];
 const target = (id: string, driver: Name = 'android'): TargetDescriptor => ({
   id,
   driver,
-  serial: id.slice(0, id.lastIndexOf(':')),
+  serial: id.replace(/(?::webview)?:[^:]*$/, ''),
   browser: { slug: 'chrome', name: 'Chrome', version: '120.0.6099.43' },
   capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real', thermal: false },
 });
@@ -75,7 +75,7 @@ test('no selector, one device target, one local target → the device target', a
   assert.equal(reg.resolve().id, 'A:chrome');
 });
 
-test('no selector and no phone → no_device, naming a target of this PC only when there is one', async () => {
+test('no selector and no phone → no_device, naming the browser of this PC only when there is one', async () => {
   const { reg } = await setUp([pc(), phones()]);
   const hintOf = (registry: Registry) => {
     let hint = '';
@@ -86,19 +86,41 @@ test('no selector and no phone → no_device, naming a target of this PC only wh
     assert.match(hint, /data cable.*USB debugging/);
     return hint;
   };
-  assert.match(hintOf(reg), /"--target local:default"/);
-  assert.equal(reg.resolve('local:default').driver, 'local');
+  assert.match(hintOf(reg), /"--target local"/);
+  assert.equal(reg.resolve('local').driver, 'local');
 
-  const { reg: software } = await setUp([fakeDriver('local', [target('local:swiftshader', 'local')]), phones()]);
-  assert.match(hintOf(software), /"--target local:swiftshader"/);
+  // The serial number alone does not choose between two browsers.
+  const both = [target('local:default', 'local'), target('local:swiftshader', 'local')];
+  const { reg: several } = await setUp([fakeDriver('local', both), phones()]);
+  assert.match(hintOf(several), /"--target local:default"/);
+  // The command then says what this browser lacks.
+  const missing = new ToolError('chrome_not_found', 'There is no browser').toBody();
+  const without = fakeDriver('local', [], [device('local', 'unavailable', { driver: 'local', error: missing })]);
+  const { reg: unavailable } = await setUp([without, phones()]);
+  assert.match(hintOf(unavailable), /"--target local"/);
+  assert.throws(() => unavailable.resolve('local'), failsWith('chrome_not_found'));
   const { reg: alone } = await setUp([phones()]);
   assert.doesNotMatch(hintOf(alone), /--target/);
+});
+
+test('no selector and no adb → adb_not_found, naming the browser of this PC only when there is one', async () => {
+  const hint = 'Install adb.';
+  const failing = { ...phones(), scan: async () => { throw new ToolError('adb_not_found', 'No adb', { hint }); } };
+  for (const [drivers, expected] of [
+    [[failing, pc()], `${hint} Or pass "--target local" to use the browser of this PC.`],
+    [[failing], hint],
+  ] as const) {
+    const { reg } = await setUp([...drivers]);
+    assert.throws(() => reg.resolve(), (e: ToolError) => failsWith('adb_not_found')(e) && e.hint === expected);
+    // Whoever names a phone does not want another browser.
+    assert.throws(() => reg.resolve('A:chrome'), (e: ToolError) => failsWith('adb_not_found')(e) && e.hint === hint);
+  }
 });
 
 test('a service started without some of the devices says so, and not that something is missing', async () => {
   const { reg: withoutPhones } = await setUp([pc()]);
   assert.throws(() => withoutPhones.resolve(), (e: ToolError) => {
-    assert.match(e.hint, /cdphone down.*cdphone up.*--no-android.*android\.enabled.*"--target local:default"/);
+    assert.match(e.hint, /cdphone down.*cdphone up.*--no-android.*android\.enabled.*"--target local"/);
     assert.doesNotMatch(e.hint, /cable/);
     return failsWith('no_device', /^The service was started without the phones$/)(e);
   });
@@ -106,10 +128,12 @@ test('a service started without some of the devices says so, and not that someth
   const failing = { ...phones(), scan: async () => { throw new ToolError('adb_not_found', 'adb was not found'); } };
   for (const driver of [failing, phones('A:chrome')]) {
     const { reg } = await setUp([driver]);
-    assert.throws(() => reg.resolve('local:default'), (e: ToolError) => {
-      assert.match(e.hint, /cdphone down.*cdphone up.*--no-local.*local\.enabled/);
-      return failsWith('target_not_found', /^The service was started without the browser of this PC$/)(e);
-    });
+    for (const selector of ['local:default', 'local']) {
+      assert.throws(() => reg.resolve(selector), (e: ToolError) => {
+        assert.match(e.hint, /cdphone down.*cdphone up.*--no-local.*local\.enabled/);
+        return failsWith('target_not_found', /^The service was started without the browser of this PC$/)(e);
+      });
+    }
   }
 });
 
@@ -126,10 +150,69 @@ test('alias resolves; unknown selector → target_not_found with known ids', asy
   assert.deepEqual(reg.list().targets.map(({ id, alias }) => [id, alias]), [
     ['local:default', undefined], ['A:chrome', 's22'],
   ]);
-  for (const [selector, id] of [['B:chrome', 'B:chrome'], ['old', 'Z:chrome'], ['A', 'A'], ['constructor', 'constr']]) {
+  for (const [selector, id] of [['B:chrome', 'B:chrome'], ['old', 'Z:chrome'], ['B', 'B'], ['constructor', 'constr']]) {
     assert.throws(() => reg.resolve(selector), failsWith('target_not_found', new RegExp(id!)));
     assert.deepEqual(detailsOf(() => reg.resolve(selector)), { known: ['local:default', 'A:chrome'] });
   }
+});
+
+test('the serial number of a device stands for its only browser', async () => {
+  // adb gives an address and a port to a phone connected over Wi-Fi.
+  const wifi = '192.168.1.5:5555';
+  const { reg } = await setUp([pc(), phones('A:brave', `${wifi}:chrome`)]);
+  for (const [selector, id] of [['local', 'local:default'], ['A', 'A:brave'], [wifi, `${wifi}:chrome`]]) {
+    assert.equal(reg.resolve(selector).id, id);
+  }
+  const { reg: software } = await setUp([fakeDriver('local', [target('local:swiftshader', 'local')])]);
+  assert.equal(software.resolve('local').id, 'local:swiftshader');
+});
+
+test('the serial number of a device with several browsers → target_ambiguous listing what is on it', async () => {
+  const both = fakeDriver('local', [target('local:default', 'local'), target('local:swiftshader', 'local')]);
+  const { reg } = await setUp([both, phones('A:chrome', 'A:webview:com.example', 'A:brave', 'B:chrome')]);
+  for (const [selector, candidates] of [
+    ['local', ['local:default', 'local:swiftshader']], ['A', ['A:chrome', 'A:webview:com.example', 'A:brave']],
+  ] as const) {
+    assert.throws(() => reg.resolve(selector), failsWith('target_ambiguous', new RegExp(candidates.join(', '))));
+    assert.deepEqual(detailsOf(() => reg.resolve(selector)), { candidates });
+  }
+});
+
+test('the serial number of a phone leaves its WebViews out when it has one browser', async () => {
+  const [shop, news] = ['A:webview:com.example.shop', 'A:webview:com.example.news'];
+  const android = phones(shop, 'A:chrome', news);
+  const { reg } = await setUp([android]);
+  assert.equal(reg.resolve('A').id, 'A:chrome');
+  android.find([target(shop)]);
+  await reg.refresh();
+  assert.equal(reg.resolve('A').id, shop);
+  android.find([target(shop), target(news)]);
+  await reg.refresh();
+  assert.throws(() => reg.resolve('A'), failsWith('target_ambiguous', new RegExp(`${shop}, ${news}`)));
+});
+
+test('an alias comes before an id, and an id before a serial number', async () => {
+  // Serial numbers that look like something else, to have a choice to make.
+  const { reg } = await setUp([pc(), phones('A:chrome', 'A:chrome:brave', 'B:chrome')], {
+    aliases: { local: 'B:chrome', mine: 'B' },
+  });
+  assert.equal(reg.resolve('local').id, 'B:chrome');
+  assert.equal(reg.resolve('A:chrome').id, 'A:chrome');
+  assert.equal(reg.resolve('A').id, 'A:chrome');
+  assert.equal(reg.resolve('mine').id, 'B:chrome');
+});
+
+test('the serial number of the PC is not enough when some of its browsers could not start', async () => {
+  const problem = new ToolError('timeout', 'vulkan did not open its port', { hint: 'Leave it out.' });
+  const state = device('local', 'ready', { driver: 'local', hint: problem.hint, error: problem.toBody() });
+  const targets = [target('local:default', 'local')];
+  const { reg } = await setUp([{ ...pc(), scan: async () => ({ devices: [state], targets }) }]);
+  // Otherwise, the same command would stop working once the other browser has started.
+  assert.throws(() => reg.resolve('local'), (e: ToolError) => {
+    assert.match(e.hint, /^Leave it out\. .*"--target local:default"/);
+    return failsWith('timeout', /^vulkan did not open its port$/)(e);
+  });
+  assert.equal(reg.resolve('local:default').id, 'local:default');
 });
 
 const waiting = new ToolError('timeout', 'The phone A has not answered yet', { hint: 'Wait.', retryable: true });
@@ -143,7 +226,7 @@ for (const [status, code, hint] of [
 ] as const) {
   test(`a phone that is "${status.state}" gives its own error, with or without a selector`, async () => {
     const { reg } = await setUp([pc(), fakeDriver('android', [], [status])]);
-    for (const selector of [undefined, 'A:chrome']) {
+    for (const selector of [undefined, 'A:chrome', 'A']) {
       assert.throws(() => reg.resolve(selector), (e: ToolError) => {
         failsWith(code, /\bA\b/)(e);
         assert.equal(e.hint, hint);
@@ -173,7 +256,7 @@ test('a target seen before, then gone → device_offline, retryable', async () =
   const { reg } = await setUp([pc(), android]);
   android.find([]);
   await reg.refresh();
-  for (const selector of ['A:chrome', undefined]) {
+  for (const selector of ['A:chrome', 'A', undefined]) {
     assert.throws(() => reg.resolve(selector), (e: ToolError) => (
       failsWith('device_offline', /^The phone A is no longer connected$/)(e) && e.retryable
     ));

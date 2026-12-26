@@ -197,7 +197,7 @@ test('adb missing → adb red with the install command, later device checks skip
   const { red, skipped, exitCode, of } = await examine({}, { adb: null, call });
   assert.deepEqual([red, exitCode], [['adb'], 3]);
   assert.deepEqual(skipped, [...PHONE_IDS.slice(1), ...PAGE_IDS]);
-  assert.match(of('adb').hint ?? '', /winget install|brew install|apt install/);
+  assert.match(of('adb').hint ?? '', /(winget install|brew install|apt install).*--target local\./);
   assert.match(of('devices').detail, /adb/);
 
   const adbPath = join('tools', 'adb.exe');
@@ -211,9 +211,10 @@ test('no phone → devices red', async () => {
   assert.deepEqual(skipped, [...PHONE_IDS.slice(2), 'ports', ...PAGE_IDS]);
   assert.match(of('devices').hint ?? '', /data cable.*USB debugging/);
   assert.equal(/USB driver/.test(of('devices').hint ?? ''), process.platform === 'win32');
-  assert.match(of('devices').hint ?? '', /--target local:default/);
+  assert.match(of('devices').hint ?? '', /--target local\./);
   for (const [local, target] of [
-    [{ backends: ['swiftshader'] }, /--target local:swiftshader/], [{ enabled: false }, /^(?!.*--target)/],
+    [{ backends: ['swiftshader'] }, /--target local\./], [{ backends: [] }, /^(?!.*--target)/],
+    [{ enabled: false }, /^(?!.*--target)/],
   ] as const) {
     const other = await examine({}, { ...fakeService({ devices: [[PC]] }), config: { local: { ...local } as {} } });
     assert.match(other.of('devices').hint ?? '', target);
@@ -556,6 +557,8 @@ test('without the phones, or for a target of this PC, the page checks use its br
   for (const [setting, evaluated] of [
     [{ config: { android, local: { enabled: true, backends: ['default', 'vulkan'] } } },
       ['local:default', 'local:vulkan']],
+    [{ target: 'local', config: { local: { enabled: true, backends: ['default', 'vulkan'] } } },
+      ['local:default', 'local:vulkan']],
     [{ target: 'local:vulkan' }, ['local:vulkan']],
     [{ target: 'gpu', config: { aliases: { gpu: 'local:vulkan' } } }, ['local:vulkan']],
   ] as const) {
@@ -635,6 +638,27 @@ test('--target of a phone leaves the others out', async () => {
   const { red, of } = await examine(phones, { ...fakeService(), target: 'R5CT9999:chrome' });
   assert.deepEqual(red, ['devices']);
   assert.match(of('devices').detail, new RegExp(`R5CT9999:chrome.*${SERIAL}`));
+});
+
+test('--target of a serial number checks the browsers of this phone, or else its WebViews', async () => {
+  const phones = { [SERIAL]: WITH_WEBVIEW, [OTHER]: { state: 'unauthorized' }, X1: { ...FINE, locked: true } };
+  const brave = `${SERIAL}:brave`;
+  const targets = ['local:default', PHONE, brave, WEBVIEW, 'X1:chrome'].map((id) => targetOf(id));
+  const service = fakeService({ targets });
+  const { red, exitCode, of } = await examine(phones, { ...service, target: SERIAL });
+  assert.deepEqual([red, exitCode, service.evaluated], [[], 0, [PHONE, brave]]);
+  assert.ok(!of('devices').detail.includes(OTHER), of('devices').detail);
+  assert.ok(!of('ports').detail.includes('X1'), of('ports').detail);
+
+  const inApp = fakeService({ targets: [targetOf(WEBVIEW)] });
+  const app = await examine({ [SERIAL]: { sockets: { webview_devtools_remote_18279: 10 } } }, {
+    ...inApp, target: 'mine', config: { aliases: { mine: SERIAL } },
+  });
+  assert.deepEqual([app.red, inApp.evaluated], [[], [WEBVIEW]]);
+
+  const missing = await examine(phones, { ...fakeService(), target: 'R5CT9999' });
+  assert.deepEqual(missing.red, ['devices']);
+  assert.match(missing.of('devices').detail, new RegExp(`R5CT9999.*${SERIAL}`));
 });
 
 test('a phone that the service has not examined yet is waited for', { concurrency: true }, async (t) => {
@@ -721,6 +745,7 @@ test('a service started without what is to be checked → service red', async ()
   const config = { timeouts: { ...DEFAULTS.timeouts, commandMs: 6000 } };
   for (const [option, setting, devices] of [
     ['--no-local', { target: 'local:default' }, [ready()]],
+    ['--no-local', { target: 'local' }, [ready()]],
     ['--no-android', {}, [PC]],
   ] as const) {
     const service = fakeService({ devices: [[...devices]] });
@@ -821,7 +846,7 @@ test('cli: doctor --json prints data.checks and exits with doctorExitCode', asyn
   if (!chromeOrSkip(t)) return;
   mkdirSync(join(dir, 'site'));
   await call('up', '--serve', 'site');
-  const pc = await check('--target', 'local:default');
+  const pc = await check('-t', 'local');
   assert.deepEqual([pc.red, pc.skipped, pc.code], [[], PHONE_IDS, 0]);
   assert.ok(pc.of('serve_reachable').detail.includes(join(dir, 'site')), pc.of('serve_reachable').detail);
 

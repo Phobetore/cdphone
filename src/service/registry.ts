@@ -1,5 +1,6 @@
 import { hintFor, toToolError, ToolError } from '../core/errors.js';
 import { firstFreePort } from '../core/ports.js';
+import { isWebView } from '../drivers/android.js';
 import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from '../drivers/types.js';
 
 export interface ListedTarget extends TargetDescriptor {
@@ -70,7 +71,10 @@ export class Registry {
     return { devices: this.#devices(), targets };
   }
 
-  /** Without a selector, gives the only phone that is ready, and never the browser of this PC. */
+  /**
+   * Gives the target with this alias or this id, or the browser of the device with this serial number. Without a
+   * selector, gives the only phone that is ready, and never the browser of this PC.
+   */
   resolve(selector?: string): TargetDescriptor {
     if (selector === undefined) return this.#onlyPhone();
     const { aliases } = this.opts;
@@ -151,26 +155,32 @@ export class Registry {
   #onlyPhone(): TargetDescriptor {
     const targets = this.#targets().filter(isOnPhone);
     const [target] = targets;
-    if (targets.length > 1) {
-      const candidates = targets.map(({ id }) => id);
-      throw new ToolError('target_ambiguous', `Several targets are ready: ${candidates.join(', ')}`, {
-        details: { candidates },
-      });
-    }
+    if (targets.length > 1) throw ambiguous(targets);
     if (target) return target;
 
     const rank = ({ state }: DeviceStatus) => CLOSEST_TO_READY.indexOf(state);
     const [device] = this.#devices().filter(isOnPhone).sort((a, b) => rank(a) - rank(b));
-    if (device) throw problemOf(device);
+    if (device) {
+      const problem = problemOf(device);
+      if (problem.code !== 'adb_not_found') throw problem;
+      // Whoever has no adb may well have no phone either.
+      throw new ToolError(problem.code, problem.message, { hint: problem.hint + this.#adviceForPc });
+    }
     const lost = [...this.#seen.values()].findLast(isOnPhone);
     if (lost) throw disconnected(lost);
-    const pc = this.#targets().find((found) => !isOnPhone(found));
     const { message, hint } = this.#has('android')
       ? { message: 'No phone is connected', hint: hintFor('no_device') }
       : startedWithout('android');
-    throw new ToolError('no_device', message, {
-      hint: pc ? `${hint} Or pass "--target ${pc.id}" to use the browser of this PC.` : hint,
-    });
+    throw new ToolError('no_device', message, { hint: hint + this.#adviceForPc });
+  }
+
+  /** How to do without a phone, when the service looks at the browser of this PC. */
+  get #adviceForPc(): string {
+    const pc = this.#devices().find((device) => !isOnPhone(device));
+    if (!pc) return '';
+    const [first, ...others] = this.#targets().filter((target) => !isOnPhone(target));
+    const isEnough = !first || (others.length === 0 && !pc.error);
+    return ` Or pass "--target ${isEnough ? pc.serial : first.id}" to use the browser of this PC.`;
   }
 
   #has(name: Driver['name']): boolean {
@@ -179,19 +189,19 @@ export class Registry {
 
   #find(id: string): TargetDescriptor {
     const targets = this.#targets();
-    const target = targets.find((found) => found.id === id);
+    const target = targets.find((found) => found.id === id) ?? this.#browserOf(id);
     if (target) return target;
 
-    const device = this.#devices().find(({ serial }) => id.startsWith(`${serial}:`));
+    const device = this.#devices().find(({ serial }) => id === serial || id.startsWith(`${serial}:`));
     // A PC that is ready has an error when only some of its browsers could start.
     if (device && (device.state !== 'ready' || device.error)) throw problemOf(device);
-    const seen = this.#seen.get(id);
+    const seen = this.#seen.get(id) ?? [...this.#seen.values()].findLast(({ serial }) => serial === id);
     if (device && seen) {
       throw new ToolError('browser_not_running', `The browser of ${id} is not open on the phone`, {
         hint: 'Open this browser on the phone, then run the command again.',
       });
     }
-    if (!device && id.startsWith('local:')) {
+    if (!device && (id === 'local' || id.startsWith('local:'))) {
       if (!this.#has('local')) {
         const { message, hint } = startedWithout('local');
         throw new ToolError('target_not_found', message, { hint });
@@ -205,6 +215,31 @@ export class Registry {
       details: { known: targets.map((found) => found.id) },
     });
   }
+
+  /**
+   * The only browser of a device, or undefined when none of its targets is ready. Any application can have a WebView,
+   * so these only count when there is no browser.
+   */
+  #browserOf(serial: string): TargetDescriptor | undefined {
+    const targets = this.#targets().filter((target) => target.serial === serial);
+    const browsers = targets.filter(({ id }) => !isWebView(id));
+    const [target, ...others] = browsers.length > 0 ? browsers : targets;
+    if (others.length > 0) throw ambiguous(targets);
+    const device = this.#devices().find((found) => found.serial === serial);
+    if (target && device?.error) {
+      // Another browser of this PC may start later, and the same command would then have to choose.
+      const { code, message, hint } = device.error;
+      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "--target ${target.id}".` });
+    }
+    return target;
+  }
+}
+
+function ambiguous(targets: TargetDescriptor[]): ToolError {
+  const candidates = targets.map(({ id }) => id);
+  return new ToolError('target_ambiguous', `Several targets are ready: ${candidates.join(', ')}`, {
+    details: { candidates },
+  });
 }
 
 function isOnPhone({ driver }: { driver: Driver['name'] }): boolean {

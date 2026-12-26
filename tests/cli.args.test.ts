@@ -19,11 +19,12 @@ const refuses = (argv: string[], message: RegExp, hint: RegExp) => assert.throws
   return true;
 }, argv.join(' '));
 
-test('eval with expression, --target and --timeout 2m', () => {
+test('eval with expression, --target or -t, and --timeout 2m', () => {
   const expected = { target: 'pixel7', timeoutMs: 120_000, json: false };
   for (const argv of [
     ['eval', '1 + 1', '--target', 'pixel7', '--timeout', '2m'],
     ['--target=pixel7', '--timeout=2m', 'eval', '1 + 1'],
+    ['eval', '-t', 'pixel7', '1 + 1', '--timeout', '2m'],
   ]) {
     assert.deepEqual(parseCli(argv), { command: 'eval', positionals: ['1 + 1'], flags: expected });
   }
@@ -65,7 +66,7 @@ test('the options of each command', () => {
 test('--help, -h and help give the usage, and --version the version', () => {
   for (const argv of [['--help'], ['-h'], ['help'], ['help', '--json']]) {
     const text = textAskedFor(argv) ?? '';
-    assert.match(text, /^Usage:\n  cdphone up [^]*cdphone touch pinch[^]*--timeout/, argv.join(' '));
+    assert.match(text, /^Usage:\n  cdphone up [^]*cdphone touch pinch[^]*--timeout[^]*-t local/, argv.join(' '));
   }
   for (const argv of [['shot', '--help'], ['--help', 'shot'], ['shot', '-h', '--out', 'a.png'], ['help', 'shot']]) {
     const text = textAskedFor(argv) ?? '';
@@ -125,6 +126,7 @@ test('an option that is unknown, out of place or without a value is refused', ()
     [['down', '--target', 'pc'], /no option --target/],
     [['status', '--target', 'pc'], /no option --target/],
     [['devices', '--target', 'pc'], /no option --target/],
+    [['devices', '-t', 'pc'], /no option --target/],
     [['up', '--serve='], /--serve/],
     [['eval', '1', '--target', ''], /--target/],
     [['eval', '1', '--timeout', '0'], /--timeout/],
