@@ -1,0 +1,690 @@
+import type { Adb } from '../adb/adb.js';
+import {
+  parseAwake, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, quoteForDeviceShell, slugForPackage,
+} from '../adb/parse.js';
+import { getVersion, type CdpVersion } from '../cdp/http.js';
+import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
+
+const STAY_ON = 'global stay_on_while_plugged_in';
+// Emulators of the same version all have the same "ro.serialno".
+const PHONE_ID = 'secure android_id';
+/** Printed after the answer to a command, to tell that the answer is whole. */
+const END = 'cdphone-end';
+// "dumpsys window" is slow enough to disturb what is being measured on the phone.
+const LOCK_CHECK_INTERVAL_MS = 10_000;
+const RETRY_DELAY_MS = 10_000;
+// A browser that Android has frozen in the background accepts connections, and never answers.
+const ANSWER_LIMIT_MS = 5000;
+/** How long a browser can go unnoticed once it answers, when it has just left a request without an answer. */
+export const NOTICE_LIMIT_MS = ANSWER_LIMIT_MS + RETRY_DELAY_MS;
+/** How long a scan waits for a phone, before it gives what it already knows of it. */
+const LOOK_LIMIT_MS = 2000;
+const FIRST_LOOK_LIMIT_MS = 10_000;
+/** A phone that is hard at work can leave a command or two without an answer, while its browser is fine. */
+const FAILURE_LIMIT = 3;
+
+const CAPABILITIES: Capabilities = {
+  cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real', thermal: true,
+};
+
+const NAMES = new Map([['chrome', 'Chrome'], ['brave', 'Brave'], ['samsung', 'Samsung Internet'], ['edge', 'Edge']]);
+
+interface AndroidOptions {
+  adb: Adb;
+  /** Ports of this PC that the phone can reach at the same port of its own localhost. */
+  reversePorts: number[];
+  /** Where the screen setting of each phone is kept while it is changed, by the identifier of the phone in Android. */
+  savedSettings?: { read(): Promise<Record<string, string>>; write(v: Record<string, string>): Promise<void> };
+  /** Where the ports that lead to the phones are kept while they are open, by "<serial> <name of the socket>". */
+  savedForwards?: { read(): Promise<Record<string, number>>; write(ports: Record<string, number>): Promise<void> };
+  /** A clock in milliseconds. */
+  now?: () => number;
+}
+
+interface Socket {
+  readonly name: string;
+  readonly inode: string;
+  /** The port of this PC that leads to it, or 0. */
+  port: number;
+  target?: TargetDescriptor;
+  retryAt: number;
+}
+
+/** The screen setting of one phone, which has two serial numbers when it is connected by USB and over Wi-Fi. */
+interface Screen {
+  /** The value from before cdphone changed it. */
+  original?: string;
+  /** Whether the phone may have another value now. */
+  isChanged: boolean;
+  /** The connections of a phone take turns: one must not read as original the value that the other has just set. */
+  turn: Promise<void>;
+}
+
+interface Phone {
+  readonly serial: string;
+  /** Whether the last scan found it plugged in. */
+  connected: boolean;
+  /** How many times it was lost. */
+  losses: number;
+  /** What the last look at it gave, since it was plugged in. Nothing until the first one ends. */
+  known?: Outcome;
+  /** How many looks have failed since the last good one. */
+  failures: number;
+  /** The look in progress, which can go on after the scan that began it. */
+  look?: Promise<void>;
+  readonly sockets: Map<string, Socket>;
+  readonly reversed: Set<number>;
+  /** Why some ports could not be opened, and when to try again. */
+  readonly refusals: Map<number, { error: ToolError; retryAt: number }>;
+  /** The last check that has succeeded. */
+  lockCheck?: { at: number; isLocked: boolean };
+  screen?: Screen;
+  staysOn: boolean;
+  stayOnRetryAt: number;
+  stayOnProblem?: string;
+}
+
+type Outcome = Pick<DeviceStatus, 'state' | 'hint' | 'error'> & { targets?: TargetDescriptor[] };
+
+export function createAndroidDriver(opts: AndroidOptions): Driver {
+  return new AndroidDriver(opts);
+}
+
+class AndroidDriver implements Driver {
+  readonly name = 'android';
+  readonly #adb: Adb;
+  readonly #now: () => number;
+  readonly #phones = new Map<string, Phone>();
+  /** By the identifier of the phone in Android. */
+  readonly #screens = new Map<string, Screen>();
+  #writing: Promise<void> = Promise.resolve();
+  #savingForwards: Promise<void> = Promise.resolve();
+  #scan: Promise<ScanResult> | undefined;
+  #stopped = false;
+
+  constructor(private readonly opts: AndroidOptions) {
+    this.#adb = opts.adb;
+    this.#now = opts.now ?? (() => performance.now());
+  }
+
+  async start(): Promise<void> {
+    // What is left here comes from a service that was killed: the phone then still has the value set by cdphone.
+    const saved = await this.opts.savedSettings?.read() ?? {};
+    for (const [id, value] of Object.entries(saved)) {
+      if (isSetting(value)) this.#screens.set(id, { original: value, isChanged: true, turn: Promise.resolve() });
+    }
+    await this.#closeLeftovers().catch(() => {});
+  }
+
+  /** The ports of a service that was killed stay open, and each of them leads to the browser of a phone. */
+  async #closeLeftovers(): Promise<void> {
+    const saved = Object.entries(await this.opts.savedForwards?.read() ?? {});
+    if (saved.length === 0) return;
+    const open = await this.#adb.listForwards();
+    await Promise.all(saved.map(async ([key, port]) => {
+      const [, serial = '', name = ''] = /^(.*) (\S+)$/.exec(key) ?? [];
+      // Another tool may have taken this port since.
+      if (open.includes(`${serial} tcp:${port} localabstract:${name}`)) await this.#adb.removeForward(serial, port);
+    }));
+  }
+
+  async scan(): Promise<ScanResult> {
+    if (this.#stopped) return { devices: [], targets: [] };
+    this.#scan ??= this.#scanAll().finally(() => { this.#scan = undefined; });
+    return this.#scan;
+  }
+
+  async acquire(id: string): Promise<TargetHandle> {
+    const { phone: { serial }, target } = this.#find(id);
+    const shell = (command: string) => this.#adb.shell(serial, command);
+    return {
+      descriptor: target,
+      cdpBase: async () => {
+        const { phone, socket } = this.#find(id);
+        return this.#openPort(phone, socket);
+      },
+      wake: async () => { await shell('input keyevent KEYCODE_WAKEUP'); },
+      isLocked: async () => {
+        const answer = await readWindow(this.#adb, serial);
+        return parseKeyguard(answer) === true || parseAwake(answer) === false;
+      },
+      openUrl: async (url) => {
+        const app = target.browser.package ? ` -p ${target.browser.package}` : '';
+        // Depending on the version of Android, a failure is an exit code or only a message on the error output.
+        const output = await shell(
+          `am start -a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app} 2>&1 || true`,
+        );
+        const problem = /^(?:Error|Exception|java\.).*$/m.exec(output)?.[0];
+        if (problem) throw new ToolError('navigation_failed', `${id} did not open ${url.slice(0, 200)}: ${problem}`);
+      },
+      deviceInfo: () => this.#deviceInfo(serial),
+      screenCapture: () => this.#adb.screencap(serial),
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    await this.#scan?.catch(() => {});
+    const phones = [...this.#phones.values()];
+    // A look in progress can still change the setting of its phone.
+    await Promise.all(phones.map(({ look }) => look));
+    const [problems] = await Promise.all([this.#restoreScreens(phones), this.#closePorts(phones)]);
+    await this.#saveForwards();
+    this.#phones.clear();
+    const [first] = problems;
+    if (!first) return;
+    const hints = new Set(problems.map(({ hint }) => hint));
+    throw new ToolError(first.code, problems.map(({ message }) => message).join('\n'), { hint: [...hints].join(' ') });
+  }
+
+  async #scanAll(): Promise<ScanResult> {
+    const listed = await this.#adb.devices();
+    const ready = listed.filter(({ state }) => state === 'device').map(({ serial }) => this.#phoneOf(serial));
+    for (const phone of this.#phones.values()) {
+      if (ready.includes(phone)) phone.connected = true;
+      else disconnect(phone);
+    }
+    await this.#lookAt(ready);
+    const results = listed.map((device) => {
+      const { targets = [], ...outcome } = device.state === 'device'
+        ? this.#phoneOf(device.serial).known ?? failed(notAnswering(device.serial))
+        : notReady(device.state);
+      // adb replaces every space of the model with an underscore.
+      const label = device.model?.replaceAll('_', ' ') ?? device.serial;
+      const status: DeviceStatus = { serial: device.serial, label, driver: 'android', ...outcome };
+      return { status, targets };
+    });
+    return { devices: results.map(({ status }) => status), targets: results.flatMap(({ targets }) => targets) };
+  }
+
+  #phoneOf(serial: string): Phone {
+    const phone = this.#phones.get(serial) ?? newPhone(serial);
+    this.#phones.set(serial, phone);
+    return phone;
+  }
+
+  /** Updates what is known of these phones. A phone that is slow to answer goes on being looked at afterwards. */
+  async #lookAt(phones: Phone[]): Promise<void> {
+    const looks = phones.map((phone) => (
+      phone.look ??= this.#look(phone).finally(() => { phone.look = undefined; })
+    ));
+    await withTimeout(Promise.all(looks), LOOK_LIMIT_MS, 'The look').catch(() => {});
+    // The first look takes longer. As long as no phone can be used yet, waiting for one does not delay another.
+    if (looks.length > 0 && !phones.some(({ known }) => known)) {
+      await withTimeout(Promise.race(looks), FIRST_LOOK_LIMIT_MS, 'The first look').catch(() => {});
+    }
+  }
+
+  /** Never rejects: a failure is what is then known of the phone. */
+  async #look(phone: Phone): Promise<void> {
+    const { losses } = phone;
+    let outcome: Outcome;
+    let failures = 0;
+    try {
+      outcome = await this.#stateOf(phone);
+    } catch (e) {
+      outcome = failed(toToolError(e));
+      failures = phone.failures + 1;
+    }
+    // If a scan found the phone unplugged in the meantime, what was read no longer holds.
+    const isCurrent = phone.losses === losses;
+    const { known } = phone;
+    if (!isCurrent || outcome.state === 'offline') forget(phone);
+    if (!isCurrent) return;
+    phone.failures = failures;
+    // Without its targets, every script and command that uses the phone is cut off. What adb itself says of the phone
+    // is another state, and counts at once.
+    const isPassing = outcome.state === 'unavailable' && known?.state === 'ready' && failures < FAILURE_LIMIT;
+    phone.known = isPassing
+      ? { ...known, hint: `The last look at the phone has failed, and cdphone tries again: ${outcome.error?.message}` }
+      : outcome;
+  }
+
+  async #stateOf(phone: Phone): Promise<Outcome> {
+    const portProblems = await this.#openReversePorts(phone);
+    await this.#keepScreenOn(phone);
+
+    if (await this.#isLocked(phone)) {
+      const next = phone.stayOnProblem ?? 'Its screen then stays on while it is plugged in.';
+      return { state: 'locked', hint: `Unlock the phone once, then wait 10 seconds. ${next}` };
+    }
+    const targets = await this.#findTargets(phone);
+    if (targets.length === 0) {
+      const hint = phone.sockets.size === 0
+        ? hintFor('browser_not_running')
+        : silentBrowserHint('the phone');
+      return { state: 'no_browser', hint };
+    }
+    const hint = [phone.stayOnProblem, ...portProblems].filter((problem) => problem !== undefined).join(' ');
+    return { state: 'ready', targets, ...(hint && { hint }) };
+  }
+
+  async #keepScreenOn(phone: Phone): Promise<void> {
+    if (phone.staysOn || this.#now() < phone.stayOnRetryAt) return;
+    try {
+      phone.screen ??= await this.#screenOf(phone.serial);
+      await this.#changeSetting(phone.serial, phone.screen);
+      phone.staysOn = true;
+      phone.stayOnProblem = undefined;
+    } catch (e) {
+      const { message } = rethrowIfUnreachable(e);
+      phone.stayOnRetryAt = this.#now() + RETRY_DELAY_MS;
+      phone.stayOnProblem = `The screen of the phone may turn off: ${message}`;
+    }
+  }
+
+  async #screenOf(serial: string): Promise<Screen> {
+    const answer = await this.#readSetting(serial, PHONE_ID, (value) => /^\w+$/.test(value));
+    const id = answer === 'null' ? serial : answer;
+    const screen = this.#screens.get(id) ?? { isChanged: false, turn: Promise.resolve() };
+    this.#screens.set(id, screen);
+    return screen;
+  }
+
+  #changeSetting(serial: string, screen: Screen): Promise<void> {
+    screen.turn = screen.turn.catch(() => {}).then(async () => {
+      if (screen.original === undefined) await this.#saveOriginal(serial, screen);
+      screen.isChanged = true;
+      try {
+        await this.#adb.shell(serial, 'svc power stayon usb');
+      } catch (e) {
+        // A phone that refuses normally keeps its own value, and then has nothing to get back.
+        if (toToolError(e).code === 'internal') {
+          const value = await this.#readSetting(serial, STAY_ON, isSetting).catch(() => undefined);
+          screen.isChanged = value !== screen.original;
+        }
+        throw e;
+      }
+    });
+    return screen.turn;
+  }
+
+  // Saved before the setting is changed: if cdphone is killed, the next start still knows the value to restore.
+  async #saveOriginal(serial: string, screen: Screen): Promise<void> {
+    screen.original = await this.#readSetting(serial, STAY_ON, isSetting);
+    try {
+      await this.#writeOriginals();
+    } catch (e) {
+      screen.original = undefined;
+      throw e;
+    }
+  }
+
+  async #readSetting(serial: string, name: string, isValid: (value: string) => boolean): Promise<string> {
+    const value = (await this.#adb.shell(serial, `settings get ${name}`)).trim();
+    if (!isValid(value)) throw new Error(`"settings get ${name}" answered "${value}"`);
+    return value;
+  }
+
+  // One write at a time, so that the last one holds every phone.
+  #writeOriginals(): Promise<void> {
+    this.#writing = this.#writing.catch(() => {}).then(() => {
+      const originals: Record<string, string> = {};
+      for (const [id, { original }] of this.#screens) if (original !== undefined) originals[id] = original;
+      return this.opts.savedSettings?.write(originals);
+    });
+    return this.#writing;
+  }
+
+  // At each scan, because adb drops these ports without a word when the connection is lost, even for less time than
+  // between two scans. Opening a port again does not disturb the connections that use it.
+  async #openReversePorts(phone: Phone): Promise<(string | undefined)[]> {
+    return allDone(this.opts.reversePorts.map(async (port) => {
+      const refusal = phone.refusals.get(port);
+      const error = refusal && this.#now() < refusal.retryAt ? refusal.error : await this.#openReversePort(phone, port);
+      // adb does this without any program of the phone: the phone does not respond at all.
+      if (error?.code === 'timeout') throw error;
+      return error && `The phone cannot reach port ${port} of this PC: ${error.message}`;
+    }));
+  }
+
+  async #openReversePort(phone: Phone, port: number): Promise<ToolError | undefined> {
+    const { serial, reversed, refusals, known } = phone;
+    try {
+      await this.#adb.reverse(serial, port, port);
+      reversed.add(port);
+      refusals.delete(port);
+      return undefined;
+    } catch (e) {
+      const error = rethrowIfUnreachable(e);
+      // One command without an answer does not tell that a phone which was ready has stopped responding.
+      const isPassing = error.code === 'timeout' && known?.state === 'ready';
+      if (!isPassing) refusals.set(port, { error, retryAt: this.#now() + RETRY_DELAY_MS });
+      return error;
+    }
+  }
+
+  async #isLocked(phone: Phone): Promise<boolean> {
+    const now = this.#now();
+    if (!phone.lockCheck || now >= phone.lockCheck.at + LOCK_CHECK_INTERVAL_MS) {
+      phone.lockCheck = undefined;
+      phone.lockCheck = { at: now, isLocked: await this.#readLock(phone.serial) };
+    }
+    return phone.lockCheck.isLocked;
+  }
+
+  async #readLock(serial: string): Promise<boolean> {
+    try {
+      return parseKeyguard(await readWindow(this.#adb, serial)) === true;
+    } catch (e) {
+      const { code, message, hint } = toToolError(e);
+      throw new ToolError(code, message, {
+        hint: `Wait a few seconds: cdphone then checks again whether the phone is locked. If this goes on: ${hint}`,
+        retryable: true,
+      });
+    }
+  }
+
+  async #findTargets(phone: Phone): Promise<TargetDescriptor[]> {
+    const { serial, sockets } = phone;
+    const inodes = await readSockets(this.#adb, serial);
+    const closed = [...sockets.values()].filter(({ name, inode }) => inodes.get(name) !== inode);
+    for (const { name } of closed) sockets.delete(name);
+    await Promise.all(closed.map((socket) => this.#closePort(phone, socket).catch(() => {})));
+    if (closed.length > 0) await this.#saveForwards();
+
+    for (const [name, inode] of inodes) {
+      if (!sockets.has(name)) sockets.set(name, { name, inode, port: 0, retryAt: -Infinity });
+    }
+    await allDone([...sockets.values()].map((socket) => this.#identify(phone, socket)));
+    return [...sockets.values()].flatMap(({ target }) => target ?? []);
+  }
+
+  async #identify(phone: Phone, socket: Socket): Promise<void> {
+    if (socket.target || this.#now() < socket.retryAt) return;
+    try {
+      const version = await getVersion(await this.#openPort(phone, socket), ANSWER_LIMIT_MS);
+      const target = describe(phone.serial, socket.name, version, await this.#packageOf(phone, socket, version));
+      // Two processes of one application can each have a socket.
+      const isTaken = [...phone.sockets.values()].some((other) => other.target?.id === target.id);
+      socket.target = isTaken ? { ...target, id: `${target.id}:${pidOf(socket) ?? socket.name}` } : target;
+    } catch (e) {
+      rethrowIfUnreachable(e);
+      socket.retryAt = this.#now() + RETRY_DELAY_MS;
+    }
+  }
+
+  async #packageOf(phone: Phone, socket: Socket, version: CdpVersion): Promise<string | undefined> {
+    const pid = pidOf(socket);
+    const name = version['Android-Package']
+      ?? (pid && await this.#adb.shell(phone.serial, `cat /proc/${pid}/cmdline`))
+      ?? (socket.name === 'chrome_devtools_remote' ? 'com.android.chrome' : '');
+    // Leaves out the name of a process, as in "com.example.app:web", and whatever a shell could take for a command.
+    return /^[\w.]+/.exec(name)?.[0];
+  }
+
+  /** Works on a port already open too: adb may have dropped it since, with the connection to the phone. */
+  async #openPort({ serial }: Phone, socket: Socket): Promise<string> {
+    const { port } = socket;
+    try {
+      socket.port = await this.#adb.forward(serial, socket.port, socket.name);
+    } catch (e) {
+      if (socket.port === 0 || toToolError(e).code !== 'port_in_use') throw e;
+      socket.port = await this.#adb.forward(serial, 0, socket.name);
+    }
+    if (socket.port !== port) await this.#saveForwards();
+    return `http://127.0.0.1:${socket.port}`;
+  }
+
+  async #closePort({ serial }: Phone, socket: Socket): Promise<void> {
+    if (socket.port === 0) return;
+    await this.#adb.removeForward(serial, socket.port);
+    socket.port = 0;
+  }
+
+  /** One write at a time, so that the last one holds every port. The phones can be used even if it fails. */
+  #saveForwards(): Promise<void> {
+    this.#savingForwards = this.#savingForwards.then(async () => {
+      const ports: Record<string, number> = {};
+      for (const { serial, sockets } of this.#phones.values()) {
+        for (const { name, port } of sockets.values()) if (port !== 0) ports[`${serial} ${name}`] = port;
+      }
+      await this.opts.savedForwards?.write(ports);
+    }).catch(() => {});
+    return this.#savingForwards;
+  }
+
+  #find(id: string): { phone: Phone; socket: Socket; target: TargetDescriptor } {
+    for (const phone of this.#phones.values()) {
+      const { serial, connected, known } = phone;
+      if (!id.startsWith(`${serial}:`)) continue;
+      if (!connected || known?.state === 'offline') throw unplugged(serial, known?.hint);
+      if (!known) throw notAnswering(serial);
+      const { state, hint, error } = known;
+      if (state === 'unauthorized') {
+        throw new ToolError('device_unauthorized', `The phone ${serial} has not authorized this PC`, { hint });
+      }
+      if (state === 'locked') throw new ToolError('device_locked', `The phone ${serial} is locked`, { hint });
+      for (const socket of phone.sockets.values()) {
+        if (socket.target?.id === id) return { phone, socket, target: socket.target };
+      }
+      // Last, because a browser found by an earlier look can still answer.
+      if (error) throw new ToolError(error.code, error.message, error);
+      throw new ToolError('browser_not_running', `The browser of ${id} is not open on the phone`, {
+        hint: 'Open this browser on the phone, then run the command again.',
+      });
+    }
+    throw new ToolError('target_not_found', `There is no target ${id}`);
+  }
+
+  async #deviceInfo(serial: string): Promise<Record<string, unknown>> {
+    const [getprop, surfaceFlinger, density, size] = await Promise.all(
+      ['getprop', 'dumpsys SurfaceFlinger', 'wm density', 'wm size'].map((command) => this.#adb.shell(serial, command)),
+    ) as [string, string, string, string];
+    const properties = parseProperties(getprop);
+    return {
+      manufacturer: properties.get('ro.product.manufacturer'),
+      model: properties.get('ro.product.model'),
+      androidVersion: properties.get('ro.build.version.release'),
+      sdk: Number(properties.get('ro.build.version.sdk')),
+      // The first one exists since Android 12.
+      soc: properties.get('ro.soc.model') || properties.get('ro.board.platform'),
+      hardware: properties.get('ro.hardware'),
+      gles: parseGlesLine(surfaceFlinger),
+      // A value changed by the user comes on a second line, after the physical one.
+      density: Number(/(\d+)\s*$/.exec(density)?.[1]),
+      size: /(\d+x\d+)\s*$/.exec(size)?.[1],
+    };
+  }
+
+  /** Returns the problems met, once every phone has been tried. */
+  async #restoreScreens(phones: Phone[]): Promise<ToolError[]> {
+    const screens = new Map<Screen, string[]>();
+    for (const { screen, serial } of phones) if (screen) screens.set(screen, [...screens.get(screen) ?? [], serial]);
+    const results = await Promise.allSettled(
+      [...screens].map(([screen, serials]) => this.#restoreScreen(screen, serials)),
+    );
+    return results.flatMap((result) => (result.status === 'rejected' ? toToolError(result.reason) : []));
+  }
+
+  // A phone that keeps the value set by cdphone also keeps its saved one, for the next time it is plugged in.
+  async #restoreScreen(screen: Screen, serials: string[]): Promise<void> {
+    const { original, isChanged } = screen;
+    if (original === undefined) return;
+    if (isChanged) {
+      const command = original === 'null' ? `settings delete ${STAY_ON}` : `settings put ${STAY_ON} ${original}`;
+      const problem = await this.#shellOnAny(serials, command);
+      if (problem) {
+        const consequence = `The phone ${serials.join(', ')} may keep its screen on while it is plugged in`;
+        throw new ToolError(problem.code, `${consequence}. Its setting was not restored: ${problem.message}`, {
+          hint: 'Plug the phone in, run "cdphone up", then "cdphone down". If this fails again, change "Stay awake" in '
+            + 'the developer options of the phone.',
+        });
+      }
+    }
+    screen.original = undefined;
+    await this.#writeOriginals();
+  }
+
+  /** Tries the connections of a phone until the command succeeds on one. Returns the last problem if none works. */
+  async #shellOnAny(serials: string[], command: string): Promise<ToolError | undefined> {
+    let problem: ToolError | undefined;
+    for (const serial of serials) {
+      try {
+        await this.#adb.shell(serial, command);
+        return undefined;
+      } catch (e) {
+        problem = toToolError(e);
+      }
+    }
+    return problem;
+  }
+
+  // Failures do not matter here: adb drops what is left of these ports when the phone is unplugged.
+  async #closePorts(phones: Phone[]): Promise<void> {
+    await Promise.allSettled(phones.flatMap((phone) => [
+      ...[...phone.reversed].map((port) => this.#adb.removeReverse(phone.serial, port)),
+      ...[...phone.sockets.values()].map((socket) => this.#closePort(phone, socket)),
+    ]));
+  }
+}
+
+/** The answer of "dumpsys window", for parseKeyguard and parseAwake. */
+export async function readWindow(adb: Adb, serial: string): Promise<string> {
+  // Without its last word, the answer was cut short by the loss of the phone, which adb does not report. It is
+  // empty while the phone is starting, and incomplete when dumpsys itself gives up, on a phone that is only busy.
+  const answer = (await adb.shell(serial, `dumpsys window && echo ${END}`)).trim();
+  if (!answer.endsWith(END) || answer === END || answer.includes(' DUMP TIMEOUT ')) {
+    throw new ToolError('timeout', `The phone ${serial} did not say whether it is locked`, {
+      hint: hintFor('device_offline'),
+      retryable: true,
+    });
+  }
+  return answer;
+}
+
+/** The DevTools sockets open on the phone: their inodes, by name. */
+export async function readSockets(adb: Adb, serial: string): Promise<Map<string, string>> {
+  const table = await adb.shell(serial, 'cat /proc/net/unix');
+  // This file is never empty, but a command cut short by the loss of the phone can end without an error.
+  if (!table.trim()) throw unplugged(serial);
+  return parseDevtoolsInodes(table);
+}
+
+/** Whether this DevTools socket is that of a page inside an application, and not of a browser. */
+export function isWebViewSocket(name: string): boolean {
+  return name.startsWith('webview_devtools_remote');
+}
+
+/** The same, from the id of the target. A WebView shows the page that its application chose, and opens no tab. */
+export function isWebView(id: string): boolean {
+  return id.includes(':webview:');
+}
+
+/** What to do about a browser whose socket is open on this phone, and that gives no answer there. */
+export function silentBrowserHint(phone: string): string {
+  return `A browser is open on ${phone}, but does not answer. Bring it to the front, then wait 10 seconds.`;
+}
+
+function newPhone(serial: string): Phone {
+  return {
+    serial,
+    connected: false,
+    losses: 0,
+    failures: 0,
+    sockets: new Map(),
+    reversed: new Set(),
+    refusals: new Map(),
+    staysOn: false,
+    stayOnRetryAt: -Infinity,
+  };
+}
+
+function disconnect(phone: Phone): void {
+  phone.connected = false;
+  phone.losses++;
+  forget(phone);
+}
+
+/** Forgets what a new connection can change. The ports stay known, so that they are asked for again. */
+function forget(phone: Phone): void {
+  phone.known = undefined;
+  phone.refusals.clear();
+  for (const socket of phone.sockets.values()) {
+    socket.target = undefined;
+    socket.retryAt = -Infinity;
+  }
+}
+
+function unplugged(serial: string, hint?: string): ToolError {
+  return new ToolError('device_offline', `The phone ${serial} is no longer connected`, { hint, retryable: true });
+}
+
+function notAnswering(serial: string): ToolError {
+  return new ToolError('timeout', `The phone ${serial} has not answered yet`, {
+    hint: 'Wait a few seconds, then run the command again. If this goes on, unplug the phone and plug it back in.',
+    retryable: true,
+  });
+}
+
+function failed(error: ToolError): Outcome {
+  const { code, hint } = error;
+  if (code === 'device_unauthorized') return { state: 'unauthorized', hint };
+  if (code === 'device_offline') return { state: 'offline', hint };
+  return { state: 'unavailable', hint, error: error.toBody() };
+}
+
+/** What a state given by adb, other than "device", means for the user. */
+export function notReady(state: string): Outcome {
+  switch (state) {
+    case 'unauthorized':
+      return { state, hint: hintFor('device_unauthorized') };
+    case 'no permissions':
+      return {
+        state: 'unauthorized',
+        hint: 'This user may not open the USB device of the phone. Install the udev rules for Android, on Debian and '
+          + 'Ubuntu with "sudo apt install android-sdk-platform-tools-common", then plug the phone in again.',
+      };
+    case 'offline':
+      return { state, hint: hintFor('device_offline') };
+    case 'authorizing':
+    case 'connecting':
+      return {
+        state: 'offline',
+        hint: 'The phone is still connecting. Accept the USB debugging request if it shows one, then try again.',
+      };
+    default:
+      return {
+        state: 'offline',
+        hint: `adb gives the state of the phone as "${state}". Restart the phone normally, then plug it in again.`,
+      };
+  }
+}
+
+function describe(serial: string, socket: string, { Browser }: CdpVersion, app: string | undefined): TargetDescriptor {
+  const isInApp = isWebViewSocket(socket);
+  const prefix = socket.replace(/_devtools_remote.*$/, '');
+  const slug = isInApp ? `webview:${app ?? prefix}` : slugForPackage(app ?? prefix);
+  const [product = '', version = ''] = Browser.split('/');
+  const name = isInApp ? 'WebView' : NAMES.get(slug) ?? product;
+  return {
+    id: `${serial}:${slug}`,
+    driver: 'android',
+    serial,
+    browser: { slug, name, version, ...(app !== undefined && { package: app }) },
+    capabilities: CAPABILITIES,
+  };
+}
+
+function pidOf({ name }: Socket): string | undefined {
+  return /_(\d+)$/.exec(name)?.[1];
+}
+
+/** The values of stay_on_while_plugged_in are numbers, or "null" when it was never set. */
+function isSetting(value: string): boolean {
+  return /^(?:\d+|null)$/.test(value);
+}
+
+/** Like Promise.all, but when one fails, waits for the others too: nothing goes on once a scan has ended. */
+async function allDone<T>(promises: Promise<T>[]): Promise<T[]> {
+  await Promise.allSettled(promises);
+  return Promise.all(promises);
+}
+
+/** For a step that the phone can do without, unless the phone itself is out of reach. */
+function rethrowIfUnreachable(e: unknown): ToolError {
+  const error = toToolError(e);
+  if (error.code === 'device_offline' || error.code === 'device_unauthorized') throw error;
+  return error;
+}

@@ -1,0 +1,67 @@
+import { connect, createServer, type AddressInfo, type Server } from 'node:net';
+import { ToolError } from './errors.js';
+
+const HOST = '127.0.0.1';
+const LAST_PORT = 65_535;
+const PROBE_LIMIT_MS = 1000;
+
+/**
+ * Whether a program already answers to "localhost" on this port. Listening is not enough to know: Windows lets a
+ * program listen on 127.0.0.1 while another one has the same port on ::1 or on every address, and a browser may
+ * reach either of them.
+ */
+export async function isTaken(port: number): Promise<boolean> {
+  const answers = await Promise.all([HOST, '::1'].map((host) => new Promise<boolean>((done) => {
+    const socket = connect({ host, port, timeout: PROBE_LIMIT_MS });
+    const settle = (answered: boolean) => () => {
+      socket.destroy();
+      done(answered);
+    };
+    socket.on('connect', settle(true)).on('error', settle(false)).on('timeout', settle(false));
+  })));
+  return answers.includes(true);
+}
+
+/** The first port, from the given one up, where a server can listen on 127.0.0.1 and be the only one on localhost. */
+export async function firstFreePort(from: number): Promise<number> {
+  for (let port = from; port <= LAST_PORT; port++) {
+    if (!await isTaken(port) && await canListen(port)) return port;
+  }
+  throw new ToolError('port_in_use', `No port is free from ${from} to ${LAST_PORT}`);
+}
+
+/** Opens a server to this PC only, and returns its port. Port 0 lets the system choose a free one. */
+export async function listenOnLocalhost(server: Server, port: number): Promise<number> {
+  if (port !== 0 && await isTaken(port)) throw inUse(port);
+  try {
+    await new Promise<void>((done, reject) => {
+      // Never removed: without a listener, a connection that cannot be accepted later would end the process.
+      server.on('error', reject);
+      server.listen(port, HOST, done);
+    });
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === 'EADDRINUSE') throw inUse(port);
+    if (code !== 'EACCES') throw e;
+    throw new ToolError('port_in_use', `The system refuses to open port ${port}`, {
+      hint: 'This port is reserved by the system or by another program. Choose another one in cdphone.config.json.',
+    });
+  }
+  return (server.address() as AddressInfo).port;
+}
+
+function inUse(port: number): ToolError {
+  return new ToolError('port_in_use', `Port ${port} is already in use`);
+}
+
+/** Windows reserves whole ranges of ports, where nothing answers. */
+function canListen(port: number): Promise<boolean> {
+  return new Promise((done, reject) => {
+    const server = createServer();
+    server.on('error', (e: NodeJS.ErrnoException) => {
+      if (e.code === 'EADDRINUSE' || e.code === 'EACCES') done(false);
+      else reject(e);
+    });
+    server.listen(port, HOST, () => server.close(() => done(true)));
+  });
+}

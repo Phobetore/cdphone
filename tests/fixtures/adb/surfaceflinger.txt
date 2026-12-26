@@ -1,0 +1,21 @@
+Build configuration: [sf PRESENT_TIME_OFFSET=0 FORCE_HWC_FOR_RBG_TO_YUV=1 MAX_VIRT_DISPLAY_DIM=4096 RUNNING_WITHOUT_SYNC_FRAMEWORK=0 NUM_FRAMEBUFFER_SURFACE_BUFFERS=3] [libui] [libgui]
+
+Display identification data:
+Display 4630946861623396481 (HWC display 0): port=129 pnpId=QCM displayName=""
+
+Display 4630946861623396481 HWC layers:
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Layer name
+           Z |  Window Type |  Comp Type |  Transform |   Disp Frame (LTRB) |          Source Crop (LTRB) |     Frame Rate (Explicit) (Seamlessness) [Focused]
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+ com.android.chrome/com.google.android.apps.chrome.Main#0
+  rel      0 |            1 |     DEVICE |          0 |    0    0 1080 2340 |    0.0    0.0 1080.0 2340.0 |                                              [*]
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+SurfaceFlinger global state:
+------------RE GLES------------
+EGL implementation : 1.5
+EGL_ANDROID_front_buffer_auto_refresh EGL_ANDROID_get_native_client_buffer EGL_ANDROID_presentation_time EGL_KHR_image
+GLES: Qualcomm, Adreno (TM) 730, OpenGL ES 3.2 V@0615.65 (GIT@3ca3a34f72, I8c5f95be32, 1662550425) (Date:09/07/22)
+GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_EGL_sync GL_OES_vertex_half_float GL_OES_framebuffer_object
+RenderEngine supports protected context: 1

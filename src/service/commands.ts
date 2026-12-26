@@ -1,0 +1,295 @@
+import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Budget } from '../core/budget.js';
+import type { Config } from '../core/config.js';
+import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { pngSize } from '../core/png.js';
+import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
+import type { Gesture } from '../pages/page-session.js';
+import type { StaticServer } from '../serve/static.js';
+import { loadBuiltin, runTrial } from '../trial/runner.js';
+import type { CurrentPage } from './current-page.js';
+import { disconnected, type ListedTarget, type Registry } from './registry.js';
+
+export type Body = Record<string, unknown>;
+
+/** The request that a command comes from. */
+export interface Call {
+  /** Aborted once the client has gone. */
+  signal: AbortSignal;
+  /** To be told the target of the command as soon as it is known. */
+  noteTarget(id: string): void;
+}
+
+/** Gives the "data" of the answer. */
+export type Command = (body: Body, call: Call) => Promise<unknown>;
+
+export interface CommandContext {
+  config: Config;
+  /** Where the relative paths start. */
+  cwd: string;
+  registry: Registry;
+  files: StaticServer | undefined;
+  listTargets(): ListedTarget[];
+  pageOf(id: string): CurrentPage;
+  isStopping(): boolean;
+  log: (line: string) => void;
+}
+
+interface Work {
+  handle: TargetHandle;
+  page: CurrentPage;
+  budget: Budget;
+}
+
+const WAKE_LIMIT_MS = 5000;
+const SLOW_CAPTURE_MS = 2000;
+/** How long a command that failed waits to know whether its phone is still there. */
+const CHECK_LIMIT_MS = 3000;
+const CHECK_INTERVAL_MS = 200;
+/** What a command can fail with when its phone has just been unplugged. */
+const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found'];
+
+const isText = (v: unknown): v is string => typeof v === 'string';
+const isFlag = (v: unknown): v is boolean => typeof v === 'boolean';
+const isNumber = (v: unknown): v is number => Number.isFinite(v);
+const isLimit = (v: unknown): v is number => isNumber(v) && v > 0;
+const isDuration = (v: unknown): v is number => isNumber(v) && v >= 0;
+const isPoint = (v: unknown): v is [number, number] => Array.isArray(v) && v.length === 2 && v.every(isNumber);
+const isCondition = (v: unknown): v is string | boolean => isText(v) || isFlag(v);
+const isSource = (v: unknown): v is 'page' | 'screen' => v === 'page' || v === 'screen';
+
+const GESTURES: { [K in Gesture['kind']]: Record<string, (v: unknown) => boolean> } = {
+  tap: { x: isNumber, y: isNumber },
+  hold: { x: isNumber, y: isNumber, ms: isDuration },
+  swipe: { from: isPoint, to: isPoint, ms: isDuration },
+  pinch: { center: isPoint, startDistance: isNumber, endDistance: isNumber, ms: isDuration },
+};
+
+const isGesture = (v: unknown): v is Gesture => {
+  if (typeof v !== 'object' || v === null) return false;
+  const gesture = v as Body;
+  const { kind } = gesture;
+  if (!isText(kind) || !Object.hasOwn(GESTURES, kind)) return false;
+  return Object.entries(GESTURES[kind as Gesture['kind']]).every(([key, accepts]) => accepts(gesture[key]));
+};
+
+/** The commands that act on one target. */
+export function createTargetCommands(ctx: CommandContext): Record<string, Command> {
+  const { config: { timeouts }, registry } = ctx;
+
+  return {
+    open: async (body, call) => {
+      const url = addressOf(body, ctx);
+      const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
+      return onTarget('open', body, call, ({ handle, page, budget }) => page.open(handle, url, waitFor, budget));
+    },
+
+    eval: async (body, call) => {
+      const expression = read(body, 'expression', isText, 'the code to run');
+      if (expression === undefined) throw missing('expression');
+      const awaitPromise = read(body, 'awaitPromise', isFlag, 'true or false');
+      return onTarget('eval', body, call, async ({ handle, page, budget }) => {
+        const session = await page.use(handle, budget);
+        return session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal });
+      });
+    },
+
+    shot: async (body, call) => {
+      const source = read(body, 'source', isSource, '"page" or "screen"') ?? 'page';
+      const canShow = ({ capabilities }: TargetDescriptor) => capabilities.screenshot.includes(source);
+      const check = (target: TargetDescriptor) => {
+        if (canShow(target)) return;
+        const targets = ctx.listTargets().filter(canShow).map(({ id }) => id);
+        throw new ToolError('unsupported_on_target', `${target.id} cannot give an image of the ${source}`, {
+          hint: `Choose another target, or another source: ${target.capabilities.screenshot.join(', ')}.`,
+          details: { targets },
+        });
+      };
+      return onTarget('shot', body, call, async ({ handle, page, budget }) => {
+        const { signal } = budget;
+        const image = await capture(handle, budget, async () => {
+          if (source === 'screen') {
+            return withTimeout(handle.screenCapture(), budget.left, 'Capturing the screen', signal);
+          }
+          const session = await page.use(handle, budget);
+          return session.screenshot({ timeoutMs: budget.left, signal });
+        });
+        return { pngBase64: image.toString('base64'), ...pngSize(image) };
+      }, check);
+    },
+
+    console: async (body, call) => {
+      const since = read(body, 'since', isNumber, 'a number');
+      const current = ctx.pageOf(targetOf(body, call).id);
+      // Reading what is already here does not disturb the phone, even several times per second.
+      if (current.hasConsole) return current.console(since);
+      return onTarget('console', body, call, async ({ handle, page, budget }) => {
+        await page.use(handle, budget);
+        return page.console(since);
+      });
+    },
+
+    info: async (body, call) => (
+      onTarget('info', body, call, async ({ handle, page, budget }) => {
+        const { signal } = budget;
+        const describePage = async () => {
+          const trial = await loadBuiltin('core.page-info');
+          const session = await page.use(handle, budget);
+          return (await runTrial(session, trial, {}, { timeoutMs: budget.left, signal })).result;
+        };
+        const [device, described] = await Promise.all([
+          withTimeout(handle.deviceInfo(), budget.left, 'Reading the description of the device', signal),
+          describePage(),
+        ]);
+        const target = ctx.listTargets().find(({ id }) => id === handle.descriptor.id);
+        return { target: target ?? { ...handle.descriptor, gatewayPort: null }, device, page: described };
+      })
+    ),
+
+    touch: async (body, call) => {
+      const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
+      if (gesture === undefined) throw missing('gesture');
+      return onTarget('touch', body, call, async ({ handle, page, budget }) => {
+        const session = await page.use(handle, budget);
+        await session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal });
+        return {};
+      });
+    },
+  };
+
+  async function onTarget<T>(
+    name: string,
+    body: Body,
+    call: Call,
+    work: (w: Work) => Promise<T>,
+    check?: (target: TargetDescriptor) => void,
+  ): Promise<T> {
+    const timeoutMs = read(body, 'timeoutMs', isLimit, 'a number of milliseconds above 0')
+      ?? (name === 'open' ? timeouts.openMs : timeouts.commandMs);
+    const target = targetOf(body, call);
+    check?.(target);
+    const budget = new Budget(`The command "${name}"`, timeoutMs, { signal: call.signal });
+    try {
+      const handle = await registry.handle(target.id);
+      await wake(handle, budget);
+      return await work({ handle, page: ctx.pageOf(target.id), budget });
+    } catch (e) {
+      call.signal.throwIfAborted();
+      const error = await explain(toToolError(e), target, budget);
+      // Each step only knows the time left by the previous ones, which is not the one that the user has chosen.
+      if (error.code !== 'timeout' || !budget.isSpent) throw error;
+      const { message, hint, retryable, details } = error;
+      throw new ToolError('timeout', message.replace(/\d+ ms$/, `${timeoutMs} ms`), { hint, retryable, details });
+    }
+  }
+
+  function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
+    const target = registry.resolve(read(body, 'target', isText, 'the id or the alias of a target'));
+    noteTarget(target.id);
+    return target;
+  }
+
+  async function wake(handle: TargetHandle, budget: Budget): Promise<void> {
+    try {
+      const { left, signal } = budget;
+      await withTimeout(handle.wake(), Math.min(WAKE_LIMIT_MS, left / 2), 'Waking the phone', signal);
+    } catch (e) {
+      budget.signal?.throwIfAborted();
+      const error = toToolError(e);
+      if (error.code === 'device_offline' || error.code === 'device_unauthorized') throw error;
+      // Some phones refuse this command, and their screen may well be on.
+      ctx.log(`${handle.descriptor.id}: the device could not be woken: ${error.message}`);
+    }
+  }
+
+  /** A phone that is gone first shows as a lost connection, or as no answer at all. */
+  async function explain(error: ToolError, target: TargetDescriptor, budget: Budget): Promise<ToolError> {
+    if (ctx.isStopping()) return new ToolError('service_not_running', 'The service was stopped during the command');
+    const { code, message, hint } = error;
+    if (target.driver === 'local') {
+      if (code !== 'browser_not_running' || hint !== hintFor(code)) return error;
+      return new ToolError(code, message, {
+        hint: 'cdphone starts the browser of this PC again within a few seconds. Run the command again.',
+        retryable: true,
+      });
+    }
+    if (!MAY_BE_UNPLUGGED.includes(code)) return error;
+    if (!budget.isSpent && await isUnplugged(target, Math.min(CHECK_LIMIT_MS, budget.left))) {
+      return disconnected(target);
+    }
+    try {
+      registry.resolve(target.id);
+      return error;
+    } catch (e) {
+      return toToolError(e);
+    }
+  }
+
+  /**
+   * Scans again, and gives true as soon as the phone is known to be gone. The scan alone could take seconds to tell it,
+   * when another phone does not answer.
+   */
+  async function isUnplugged({ id }: TargetDescriptor, limitMs: number): Promise<boolean> {
+    let isOver = false;
+    const scan = withTimeout(registry.refresh(), limitMs, 'The scan').then(() => false, () => false);
+    const watch = async () => {
+      while (!isOver) {
+        try {
+          // This makes adb look for this phone only.
+          await (await registry.handle(id)).cdpBase();
+        } catch (e) {
+          if (toToolError(e).code === 'device_offline') return true;
+        }
+        await sleep(CHECK_INTERVAL_MS);
+      }
+      return false;
+    };
+    const result = await Promise.race([scan, watch()]);
+    isOver = true;
+    return result;
+  }
+}
+
+/** A phone that is locked gives no image, or fails for a reason that does not mention it. */
+async function capture(handle: TargetHandle, budget: Budget, take: () => Promise<Buffer>): Promise<Buffer> {
+  const image = take();
+  try {
+    return await withTimeout(image, Math.min(SLOW_CAPTURE_MS, budget.left / 2), 'The capture');
+  } catch (e) {
+    const { code } = toToolError(e);
+    if (code !== 'timeout' && code !== 'internal') throw e;
+  }
+  const { left, signal } = budget;
+  const locked = withTimeout(handle.isLocked(), left, 'Looking at the lock screen', signal).catch(() => false);
+  // The image can still come first, when the phone is only slow.
+  const hasNoImage = await Promise.race([locked, image.then(() => false, () => locked)]);
+  if (!hasNoImage) return image;
+  throw new ToolError('device_locked', `The screen of ${handle.descriptor.id} is locked or off: it gives no image`);
+}
+
+function addressOf(body: Body, { cwd, files }: CommandContext): string {
+  const url = read(body, 'url', isText, 'an address');
+  const file = read(body, 'file', isText, 'the path of a file');
+  if (url !== undefined && file !== undefined) {
+    throw new ToolError('bad_usage', 'Give either "url" or "file", not both');
+  }
+  if (url !== undefined) return url;
+  if (file === undefined) throw missing('url');
+  if (files) return files.urlFor(resolve(cwd, file));
+  throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
+    hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a directory that contains this file.',
+  });
+}
+
+/** A property of the body, which may be absent. */
+function read<T>(body: Body, key: string, accepts: (v: unknown) => v is T, expected: string): T | undefined {
+  const value = body[key];
+  if (value === undefined || value === null) return undefined;
+  if (accepts(value)) return value;
+  throw new ToolError('bad_usage', `"${key}" must be ${expected}`);
+}
+
+function missing(key: string): ToolError {
+  return new ToolError('bad_usage', `"${key}" is missing`);
+}

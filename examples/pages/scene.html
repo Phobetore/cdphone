@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene</title>
+<style>
+  html, body, canvas { display: block; width: 100%; height: 100%; margin: 0; overflow: hidden; }
+</style>
+<canvas></canvas>
+<script type="module">
+  const VERTEX = `#version 300 es
+    out vec2 place;
+    void main() {
+      // One triangle that covers the whole canvas.
+      place = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;
+      gl_Position = vec4(place * 2.0 - 1.0, 0.0, 1.0);
+    }`;
+  // The colour is 102, 153, 51 at the centre, whatever the size of the canvas, from 210 pixels up. A gradient from 0
+  // to 1 would give 127.5 there, which each GPU rounds in its own way.
+  const FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec2 place;
+    out vec4 colour;
+    void main() {
+      colour = vec4(0.8 * place.x, 0.2 + 0.8 * place.y, 0.2, 1.0);
+    }`;
+
+  const canvas = document.querySelector('canvas');
+  const touches = [];
+  addEventListener('touchstart', ({ changedTouches }) => {
+    for (const { clientX, clientY } of changedTouches) touches.push([clientX, clientY]);
+  });
+
+  async function start() {
+    const gl = canvas.getContext('webgl2');
+    if (!gl) throw new Error('This browser has no WebGL2');
+    draw(gl);
+    // Read before the browser shows the frame, which empties the buffer.
+    const pixel = new Uint8Array(4);
+    gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    const unmasked = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = gl.getParameter(unmasked ? unmasked.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    console.log(`Drawn by ${renderer}, ${canvas.width}x${canvas.height}`);
+    return { renderer, pixel: [...pixel] };
+  }
+
+  function draw(gl) {
+    canvas.width = canvas.clientWidth * devicePixelRatio;
+    canvas.height = canvas.clientHeight * devicePixelRatio;
+    const program = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  const started = start();
+  window.__cdphone = {
+    ready: started.then(() => {}),
+    /** The chip that draws, the pixel at the centre of the canvas, and the place of each touch. */
+    diagnostics: async () => ({ ...await started, touches }),
+  };
+</script>
+</html>

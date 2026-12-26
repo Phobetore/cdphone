@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { CdpClient } from '../src/cdp/client.js';
+import { getVersion } from '../src/cdp/http.js';
+import { DEFAULTS, type Config } from '../src/core/config.js';
+import { launchChrome } from '../src/drivers/local-chrome.js';
+import { createLocalDriver } from '../src/drivers/local.js';
+import type { Driver } from '../src/drivers/types.js';
+import { chromeOrSkip } from './helpers/chrome.js';
+import { cleanUp } from './helpers/cleanup.js';
+import { failsWith } from './helpers/errors.js';
+import { fakeOrphan } from './helpers/fake-browser.js';
+import { isRunning, profilesAreGone, stopsWithin, tempDir } from './helpers/system.js';
+
+const timeoutMs = 10_000;
+
+/** A driver that is stopped at the end of the test, or undefined when the test is skipped for want of a browser. */
+function localDriver(
+  t: TestContext,
+  opts: { backends?: string[]; profileRoot?: string; launchTimeoutMs?: number; sweepTimeoutMs?: number } = {},
+) {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return undefined;
+  const profileRoot = opts.profileRoot ?? join(tempDir(t), 'profiles');
+  const cfg: Config['local'] = { ...DEFAULTS.local, chromePath, backends: opts.backends ?? ['default'] };
+  const { launchTimeoutMs = 30_000, sweepTimeoutMs } = opts;
+  const driver = createLocalDriver(cfg, { profileRoot, launchTimeoutMs, sweepTimeoutMs });
+  cleanUp(t, () => driver.stop());
+  return { driver, cfg, profileRoot };
+}
+
+const baseOf = async (driver: Driver, id = 'local:default') => (await driver.acquire(id)).cdpBase();
+
+async function ask<T>(base: string, method: string): Promise<T> {
+  const { webSocketDebuggerUrl = '' } = await getVersion(base, timeoutMs);
+  const client = await CdpClient.connect(webSocketDebuggerUrl, { timeoutMs });
+  try {
+    return await client.send<T>(method);
+  } finally {
+    await client.close();
+  }
+}
+
+async function pidOf(base: string): Promise<number> {
+  const { processInfo } = await ask<{ processInfo: { type: string; id: number }[] }>(base, 'SystemInfo.getProcessInfo');
+  return processInfo.find(({ type }) => type === 'browser')?.id ?? assert.fail('no browser process');
+}
+
+test('scan lists local:default with a Chrome version, ready', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver } = setup;
+  await driver.start();
+  const { devices, targets } = await driver.scan();
+  assert.deepEqual(devices, [{ serial: 'local', label: 'This PC', driver: 'local', state: 'ready' }]);
+  assert.equal(targets.length, 1);
+  const [target] = targets;
+  assert.match(target?.browser.name ?? '', /Chrome|Edg/);
+  assert.match(target?.browser.version ?? '', /^\d+\.\d+\.\d+\.\d+$/);
+  assert.deepEqual(target, {
+    id: 'local:default',
+    driver: 'local',
+    serial: 'local',
+    browser: { slug: 'default', name: target?.browser.name, version: target?.browser.version },
+    capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic', thermal: false },
+  });
+});
+
+test('two backends give two targets with distinct cdpBase', async (t) => {
+  const setup = localDriver(t, { backends: ['default', 'swiftshader'] });
+  if (!setup) return;
+  const { driver } = setup;
+  await driver.start();
+  const { devices, targets } = await driver.scan();
+  assert.equal(devices.length, 1);
+  assert.deepEqual(targets.map(({ id }) => id), ['local:default', 'local:swiftshader']);
+  const bases = await Promise.all(targets.map(({ id }) => baseOf(driver, id)));
+  assert.notEqual(bases[0], bases[1]);
+  const usesSwiftShader = bases.map(async (base) => (
+    (await ask<{ commandLine: string }>(base, 'SystemInfo.getInfo')).commandLine.includes('--use-angle=swiftshader')
+  ));
+  assert.deepEqual(await Promise.all(usesSwiftShader), [false, true]);
+});
+
+test('screenCapture and openUrl → unsupported_on_target', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver } = setup;
+  await driver.start();
+  const handle = await driver.acquire('local:default');
+  await assert.rejects(handle.screenCapture(), failsWith('unsupported_on_target', /local:default/));
+  await assert.rejects(handle.openUrl('http://localhost/'), failsWith('unsupported_on_target', /local:default/));
+  await handle.wake();
+  assert.equal(await handle.isLocked(), false);
+  assert.equal((await handle.deviceInfo()).arch, process.arch);
+  await assert.rejects(driver.acquire('local:vulkan'), failsWith('target_not_found', /local:vulkan/));
+});
+
+test('stop kills every launched Chrome', async (t) => {
+  const setup = localDriver(t, { backends: ['default', 'swiftshader'] });
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  await driver.start();
+  const pids = [await pidOf(await baseOf(driver)), await pidOf(await baseOf(driver, 'local:swiftshader'))];
+  assert.equal(readdirSync(profileRoot).length, 2);
+
+  await driver.stop();
+  assert.deepEqual(pids.map(isRunning), [false, false]);
+  await profilesAreGone(profileRoot);
+  assert.deepEqual(await driver.scan(), { devices: [], targets: [] });
+  await profilesAreGone(profileRoot);
+});
+
+test('stop during the start leaves no browser', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  const start = driver.start();
+  await driver.stop();
+  await start;
+  if (existsSync(profileRoot)) await profilesAreGone(profileRoot);
+});
+
+test('scan starts again a browser that has died, once', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  await driver.start();
+  const handle = await driver.acquire('local:default');
+  const before = await handle.cdpBase();
+  const pid = await pidOf(before);
+  await driver.scan();
+  assert.equal(await pidOf(await handle.cdpBase()), pid, 'a browser that answers is kept');
+
+  process.kill(pid, 'SIGKILL');
+  assert.ok(await stopsWithin(pid, 5000));
+  const [{ devices, targets }] = await Promise.all([driver.scan(), driver.scan()]);
+  assert.equal(devices[0]?.state, 'ready');
+  assert.equal(targets[0]?.id, 'local:default');
+  assert.notEqual(await pidOf(await handle.cdpBase()), pid);
+
+  await driver.stop();
+  await profilesAreGone(profileRoot);
+});
+
+test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver, cfg } = setup;
+  const { chromePath } = cfg;
+  cfg.chromePath = join(tempDir(t), 'missing.exe');
+  await driver.start();
+  const { devices: [status], targets } = await driver.scan();
+  assert.deepEqual(targets, []);
+  assert.equal(status?.state, 'unavailable');
+  assert.equal(status?.error?.code, 'chrome_not_found');
+  assert.equal(status?.hint, status?.error?.hint);
+  await assert.rejects(driver.acquire('local:default'), failsWith('chrome_not_found', /missing\.exe/));
+
+  cfg.chromePath = chromePath;
+  assert.equal((await driver.scan()).devices[0]?.state, 'unavailable');
+  // The clock goes on: a launch would otherwise never reach its time limit.
+  const { now } = Date;
+  const clock = t.mock.method(Date, 'now', () => now() + 30_000);
+  const later = await driver.scan();
+  clock.mock.restore();
+  assert.equal(later.devices[0]?.state, 'ready');
+  assert.equal(later.devices[0]?.error, undefined);
+});
+
+test('the time allowed for a launch covers both the port and the first answer', async (t) => {
+  const setup = localDriver(t, { launchTimeoutMs: 5000 });
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  const silent = createServer(() => {});
+  cleanUp(t, () => {
+    silent.close();
+    silent.closeAllConnections();
+  });
+  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  const { port } = silent.address() as AddressInfo;
+
+  // The browser seems to take 2 seconds to open its port, where it then never answers.
+  const { readFile } = fs;
+  const opensAt = performance.now() + 2000;
+  const mock = t.mock.method(fs, 'readFile', async (...args: Parameters<typeof readFile>) => {
+    if (!String(args[0]).endsWith('DevToolsActivePort')) return readFile(...args);
+    if (performance.now() < opensAt) throw new Error('not yet');
+    return `${port}\n/devtools/browser/00000000-0000-0000-0000-000000000000`;
+  });
+  syncBuiltinESMExports();
+  cleanUp(t, () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await driver.start();
+  const { devices: [status] } = await driver.scan();
+  assert.equal(status?.error?.code, 'timeout');
+  const [, limit] = /\/json\/version did not finish within (\d+) ms/.exec(status?.error?.message ?? '') ?? [];
+  assert.ok(Number(limit) < 4000, status?.error?.message);
+  await profilesAreGone(profileRoot);
+});
+
+test('start keeps the browsers that a scan has launched before it', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver } = setup;
+  await driver.scan();
+  const base = await baseOf(driver);
+  const pid = await pidOf(base);
+  await driver.start();
+  await sleep(500);
+  assert.ok(isRunning(pid), 'the driver closed its own browser');
+  assert.equal(await baseOf(driver), base);
+});
+
+test('start closes the browser of a driver that was killed, and keeps its own', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = tempDir(t);
+  const forgotten = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot,
+  });
+  cleanUp(t, () => forgotten.kill());
+  const setup = localDriver(t, { profileRoot });
+  if (!setup) return;
+  const { driver } = setup;
+  await driver.start();
+  const pid = await pidOf(await baseOf(driver));
+  assert.ok(await stopsWithin(forgotten.pid, timeoutMs));
+  await driver.start();
+  await driver.scan();
+  assert.equal(await pidOf(await baseOf(driver)), pid);
+});
+
+test('start does not wait for an orphan browser that is frozen, stop does', async (t) => {
+  const asked: string[] = [];
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  const { pid, profileRoot } = await fakeOrphan(t, async (method, browserPid) => {
+    asked.push(method);
+    await answered;
+    return { result: { processInfo: [{ type: 'browser', id: browserPid }] } };
+  });
+  // Longer than a launch can take.
+  const setup = localDriver(t, { profileRoot, sweepTimeoutMs: 60_000 });
+  if (!setup) return;
+  cleanUp(t, () => answer());
+  const { driver } = setup;
+  await driver.start();
+  // The sweep asks another question once it gives up on this one.
+  assert.ok(!asked.includes('Browser.close'), 'the start waited for the sweep');
+  assert.equal((await driver.scan()).targets.length, 1);
+  assert.ok(isRunning(pid));
+
+  let stopped = false;
+  const stop = driver.stop().then(() => { stopped = true; });
+  // A busy Windows PC is slow to release the files of a browser.
+  const deadline = Date.now() + 30_000;
+  while (readdirSync(profileRoot).length > 1) {
+    assert.ok(Date.now() < deadline, 'the profile of the driver is still there');
+    await sleep(20);
+  }
+  await sleep(100);
+  assert.ok(!stopped, 'stop did not wait for the sweep');
+
+  answer();
+  await stop;
+  assert.ok(await stopsWithin(pid, 1000));
+  await profilesAreGone(profileRoot);
+});

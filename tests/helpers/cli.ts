@@ -1,0 +1,99 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
+import type { Config } from '../../src/core/config.js';
+import type { Envelope, Fail, Ok } from '../../src/core/envelope.js';
+import { withTimeout } from '../../src/core/errors.js';
+import { sweepOrphanBrowsers } from '../../src/drivers/local-chrome.js';
+import { cleanUp, type Cleanable } from './cleanup.js';
+import { freePort } from './network.js';
+import { isRunning, stopsWithin, tempDir } from './system.js';
+
+const ROOT = join(import.meta.dirname, '..', '..');
+const MAIN = join(ROOT, 'dist', 'cli', 'main.js');
+const RUN_LIMIT_MS = 90_000;
+
+// "npm test" does it once for the whole suite: a test must not replace these files while another one runs them.
+if (!existsSync(MAIN)) throw new Error('These tests run what users run. Run "npm run build" first.');
+
+export interface Result { code: number | null; stdout: string; stderr: string }
+
+/**
+ * A directory where the commands run like those of a user, with a configuration that uses no fixed port and no adb, and
+ * a service of its own that is stopped at the end.
+ */
+export async function newProject(t: Cleanable, { local }: { local?: Partial<Config['local']> } = {}) {
+  const root = tempDir(t);
+  const [home, dir] = [join(root, 'home'), join(root, 'project')];
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({
+    serve: { port: 0 },
+    gateway: { basePort: await freePort() },
+    android: { adbPath: 'no-adb-here' },
+    local,
+  }));
+
+  const options = () => ({ cwd: dir, env: { ...process.env, CDPHONE_HOME: home } });
+  const start = (...args: string[]) => (
+    spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', 'pipe', 'pipe'] })
+  );
+  /** The same, with an open file in place of the pipe that carries the result. */
+  const startInto = (file: number, ...args: string[]) => (
+    spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', file, 'pipe'] })
+  );
+  const run = async (...args: string[]): Promise<Result> => {
+    const child = start(...args);
+    // Also waits for the end of the output, which a service that inherited it would keep open.
+    const ended = Promise.all([text(child.stdout), text(child.stderr), once(child, 'close')]);
+    const [stdout, stderr, [code]] = await withTimeout(ended, RUN_LIMIT_MS, `cdphone ${args.join(' ')}`);
+    return { stdout, stderr, code };
+  };
+  const answer = async (...args: string[]) => {
+    const result = await run(...args);
+    return { ...result, envelope: JSON.parse(result.stdout) as Envelope<any> };
+  };
+  /** The answer to a command that must succeed. */
+  const call = async (...args: string[]): Promise<Ok<any>> => {
+    const { code, envelope, stderr } = await answer(...args);
+    if (envelope.ok && code === 0) return envelope;
+    throw new Error(`cdphone ${args.join(' ')} exited with ${code}: ${JSON.stringify(envelope)} ${stderr}`);
+  };
+  /** The answer to a command that must fail. */
+  const failure = async (...args: string[]): Promise<Fail['error'] & { exitCode: number | null }> => {
+    const { code, envelope } = await answer(...args);
+    if (!envelope.ok) return { ...envelope.error, exitCode: code };
+    throw new Error(`cdphone ${args.join(' ')} succeeded: ${JSON.stringify(envelope)}`);
+  };
+  /** The process of the service, read from the files of this project only. */
+  const servicePid = (name = 'state.json'): number | undefined => {
+    const file = join(home, name);
+    const text = existsSync(file) && readFileSync(file, 'utf8');
+    if (!text) return undefined;
+    const content = JSON.parse(text) as number | { pid: number };
+    return typeof content === 'number' ? content : content.pid;
+  };
+
+  /** Makes the commands talk to a site that stands in for the service, as if it were the given process. */
+  const pretend = (site: string, pid = process.pid) => {
+    mkdirSync(home, { recursive: true });
+    const controlPort = Number(new URL(site).port);
+    const state = { pid, controlPort, token: 'a'.repeat(64), startedAt: '2026-01-02T03:04:05.000Z', version: '0.1.0' };
+    writeFileSync(join(home, 'state.json'), JSON.stringify(state));
+  };
+
+  cleanUp(t, async () => {
+    // A service whose start was given up ends by itself.
+    const abandoned = servicePid('starting.lock');
+    if (abandoned !== undefined) await stopsWithin(abandoned, RUN_LIMIT_MS);
+    const { code } = await run('down');
+    const pid = servicePid();
+    if (code !== 0 && pid !== undefined && pid !== process.pid && isRunning(pid)) {
+      process.kill(pid, 'SIGKILL');
+      await stopsWithin(pid, 10_000);
+    }
+    await sweepOrphanBrowsers(join(home, 'profiles'));
+  });
+  return { home, dir, start, startInto, run, answer, call, failure, servicePid, pretend };
+}

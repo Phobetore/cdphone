@@ -1,0 +1,240 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { readdirSync, type Dirent } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { CdpClient } from '../cdp/client.js';
+import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isFile } from '../core/files.js';
+
+export interface LaunchedChrome { port: number; base: string; pid: number; kill(): Promise<void> }
+
+export interface LaunchOptions {
+  chromePath: string;
+  headless: boolean;
+  /** A value of Chrome's --use-angle switch, or "default" to let the browser choose. */
+  backend: string;
+  timeoutMs: number;
+  /** Where the temporary profile is created. Defaults to the temporary directory of the system. */
+  profileRoot?: string;
+  /** More command-line switches. Only the tests use this. */
+  switches?: string[];
+}
+
+/** The service keeps the configuration and the environment that it was started with. */
+const RESTART = 'Then run "cdphone down" and "cdphone up".';
+const PROFILE_PREFIX = 'cdphone-chrome-';
+const POLL_MS = 25;
+const EXIT_LIMIT_MS = 3000;
+// Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy PC can
+// take longer than this: the profile then waits for the next sweep.
+const REMOVE_LIMIT_MS = 15_000;
+const REMOVE_RETRY_MS = 50;
+const SWEEP_LIMIT_MS = 10_000;
+const LOG_LENGTH = 4000;
+
+export function findChrome(explicit?: string | null): string {
+  if (explicit) {
+    if (isFile(explicit)) return explicit;
+    throw new ToolError('chrome_not_found', `There is no browser at ${explicit}`, {
+      hint: `Correct this path, or leave it out to use a browser installed on this PC. ${RESTART}`,
+    });
+  }
+  const fromEnv = process.env.CDPHONE_CHROME;
+  if (fromEnv) {
+    if (isFile(fromEnv)) return fromEnv;
+    throw new ToolError('chrome_not_found', `CDPHONE_CHROME is set, but there is no browser at ${fromEnv}`, {
+      hint: `Correct CDPHONE_CHROME, or unset it to use a browser installed on this PC. ${RESTART}`,
+    });
+  }
+  const found = usualLocations().find(isFile);
+  if (!found) throw new ToolError('chrome_not_found', 'No Chrome, Edge, Brave or Chromium was found on this PC');
+  return found;
+}
+
+function usualLocations(): string[] {
+  const inEach = (roots: (string | undefined)[], paths: string[][]) =>
+    paths.flatMap((path) => roots.filter((root) => root !== undefined).map((root) => join(root, ...path)));
+
+  switch (process.platform) {
+    case 'win32':
+      return inEach([process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA], [
+        ['Google', 'Chrome', 'Application', 'chrome.exe'],
+        ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
+        ['BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'],
+        ['Chromium', 'Application', 'chrome.exe'],
+      ]);
+    case 'darwin':
+      return inEach(['/Applications', join(homedir(), 'Applications')],
+        ['Google Chrome', 'Microsoft Edge', 'Brave Browser', 'Chromium']
+          .map((name) => [`${name}.app`, 'Contents', 'MacOS', name]));
+    default:
+      return inEach(['/usr/bin', '/usr/local/bin'], [
+        ['google-chrome-stable'], ['google-chrome'],
+        ['microsoft-edge-stable'], ['microsoft-edge'],
+        ['brave-browser'],
+        ['chromium'], ['chromium-browser'],
+      ]);
+  }
+}
+
+export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome> {
+  const root = resolve(opts.profileRoot ?? tmpdir());
+  await mkdir(root, { recursive: true });
+  const profile = await mkdtemp(join(root, PROFILE_PREFIX));
+
+  let child: ReturnType<typeof spawnBrowser>;
+  try {
+    child = spawnBrowser(opts, profile);
+  } catch (e) {
+    // Windows refuses a shortcut, a script or a damaged program here, without an "error" event.
+    await removeProfile(profile);
+    throw didNotStart(opts.chromePath, toToolError(e).message);
+  }
+
+  let log = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { log = (log + chunk).slice(-LOG_LENGTH); });
+  let failure: string | undefined;
+  child.on('error', (e) => { failure = e.message; });
+  // "close" comes after "exit", once the whole log has been read.
+  child.on('close', (code, signal) => { failure ??= `it stopped with ${signal ?? `exit code ${code}`}`; });
+  const exited = new Promise<void>((done) => {
+    child.on('exit', () => done());
+    child.on('error', () => { if (child.pid === undefined) done(); });
+  });
+
+  let stopping: Promise<void> | undefined;
+  const kill = () => stopping ??= stop(child, exited, profile);
+
+  const deadline = Date.now() + opts.timeoutMs;
+  while (failure === undefined && Date.now() < deadline) {
+    const active = await readActivePort(profile);
+    if (active && child.pid !== undefined) {
+      return { port: active.port, base: `http://127.0.0.1:${active.port}`, pid: child.pid, kill };
+    }
+    await sleep(POLL_MS);
+  }
+
+  // Read before kill, which itself makes the process stop.
+  const cause = failure;
+  await kill();
+  const details = { stderr: log.trim() };
+  if (cause !== undefined) throw didNotStart(opts.chromePath, cause, details);
+  throw new ToolError('timeout', `${opts.chromePath} did not open its debugging port within ${opts.timeoutMs} ms`, {
+    hint: 'Check that this program is a Chromium-based browser, or allow more time.',
+    details,
+  });
+}
+
+function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOptions, profile: string) {
+  return spawn(chromePath, [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    // Chrome started as administrator, and sometimes Edge, start themselves again and exit.
+    // The process started here would then no longer be the browser, and could not stop it.
+    '--do-not-de-elevate',
+    '--edge-skip-compat-layer-relaunch',
+    ...(headless ? ['--headless=new'] : []),
+    ...(backend === 'default' ? [] : [`--use-angle=${backend}`]),
+    ...switches,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
+function didNotStart(chromePath: string, cause: string, details?: { stderr: string }): ToolError {
+  return new ToolError('chrome_not_found', `${chromePath} did not start as a browser: ${cause}`, { details });
+}
+
+async function stop(child: ChildProcess, exited: Promise<void>, profile: string): Promise<void> {
+  for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+    child.kill(signal);
+    if (await settlesWithin(exited, EXIT_LIMIT_MS)) break;
+  }
+  await removeProfile(profile);
+}
+
+/**
+ * Closes the browsers left behind by a launcher that died, removes their profiles, and returns how many
+ * browsers were closed. A browser that does not close keeps its profile, where the next sweep finds its address.
+ * It closes every browser whose profile is in this directory at the time of the call, including those still in use, so
+ * the directory must not be shared. A browser launched there after the call is left alone.
+ */
+export async function sweepOrphanBrowsers(profileRoot: string, timeoutMs = SWEEP_LIMIT_MS): Promise<number> {
+  // Read synchronously: by the time an asynchronous read starts, the caller may have launched a browser.
+  const entries = listDirectory(profileRoot);
+  const outcomes = await Promise.all(entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(PROFILE_PREFIX))
+    .map(async ({ name }) => {
+      const profile = join(profileRoot, name);
+      const active = await readActivePort(profile);
+      // The path holds an identifier unique to each launch: another browser on the same port refuses it.
+      const outcome = active
+        ? await closeBrowser(`ws://127.0.0.1:${active.port}${active.path}`, timeoutMs)
+        : 'absent';
+      if (outcome !== 'stuck') await removeProfile(profile);
+      return outcome;
+    }));
+  return outcomes.filter((outcome) => outcome === 'closed').length;
+}
+
+function listDirectory(path: string): Dirent[] {
+  try {
+    return readdirSync(path, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+}
+
+async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<'absent' | 'closed' | 'stuck'> {
+  let client: CdpClient;
+  try {
+    client = await CdpClient.connect(wsUrl, { timeoutMs });
+  } catch (e) {
+    // A port that is open but silent may be that of a frozen browser.
+    return toToolError(e).code === 'timeout' ? 'stuck' : 'absent';
+  }
+  try {
+    // Browser.close is the second choice: a browser that is still starting may ignore it, or disconnect and never
+    // exit. The reply to it does not matter, only the end of the connection.
+    await killBrowser(client).catch(() => { client.send('Browser.close').catch(() => {}); });
+    return await settlesWithin(client.closed, timeoutMs) ? 'closed' : 'stuck';
+  } finally {
+    await client.close();
+  }
+}
+
+/** The browser gives its own process id over a connection still open, so the id cannot belong to another program. */
+async function killBrowser(client: CdpClient): Promise<void> {
+  const info = await client.send<{ processInfo: { type: string; id: number }[] }>('SystemInfo.getProcessInfo');
+  const browser = info.processInfo.find(({ type }) => type === 'browser');
+  if (!browser) throw new Error('no browser process in the reply');
+  process.kill(browser.id, 'SIGKILL');
+}
+
+async function readActivePort(profile: string): Promise<{ port: number; path: string } | null> {
+  const content = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+  const [, port, path] = /^(\d{1,5})\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(content) ?? [];
+  return port && path ? { port: Number(port), path } : null;
+}
+
+// Windows keeps the files locked for a moment after the browser has exited. A profile that still cannot
+// be removed is only a leftover temporary directory, not worth failing for.
+async function removeProfile(profile: string): Promise<void> {
+  const deadline = Date.now() + REMOVE_LIMIT_MS;
+  for (;;) {
+    try {
+      return await rm(profile, { recursive: true, force: true });
+    } catch {
+      if (Date.now() >= deadline) return;
+      await sleep(REMOVE_RETRY_MS);
+    }
+  }
+}
+
+function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+  return withTimeout(p, ms, '').then(() => true, () => false);
+}

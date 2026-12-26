@@ -1,0 +1,201 @@
+import { inspect } from 'node:util';
+
+export type ErrorCode =
+  | 'bad_usage' | 'config_invalid'
+  | 'adb_not_found' | 'chrome_not_found' | 'service_not_running' | 'port_in_use'
+  | 'no_device' | 'device_unauthorized' | 'device_offline' | 'device_locked'
+  | 'browser_not_running' | 'target_not_found' | 'target_ambiguous'
+  | 'timeout'
+  | 'page_exception' | 'page_crashed' | 'navigation_failed' | 'webgl_context_lost'
+  | 'unsupported_on_target' | 'trial_failed' | 'internal';
+
+export interface ErrorBody {
+  code: ErrorCode;
+  message: string;
+  hint: string;
+  retryable: boolean;
+  details?: unknown;
+}
+
+const INSTALL_ADB: { [platform in NodeJS.Platform]?: string } = {
+  win32: 'winget install Google.PlatformTools',
+  darwin: 'brew install android-platform-tools',
+};
+
+const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
+  trial_failed: {
+    exitCode: 1,
+    hint: 'The check ran to the end and reported a failure. Read its results to see which assertion failed.',
+  },
+
+  bad_usage: {
+    exitCode: 2,
+    hint: 'Check the command name, its arguments and its options.',
+  },
+  config_invalid: {
+    exitCode: 2,
+    hint: 'Fix cdphone.config.json, or remove it to use the default settings.',
+  },
+
+  adb_not_found: {
+    exitCode: 3,
+    hint: `Install adb with "${INSTALL_ADB[process.platform] ?? 'sudo apt install adb'}", then open a new terminal. `
+      + 'If it is already installed, add it to PATH, or set android.adbPath in cdphone.config.json.',
+  },
+  chrome_not_found: {
+    exitCode: 3,
+    hint: 'Install Chrome. Or set CDPHONE_CHROME to the path of a Chromium-based browser, then run "cdphone down" and '
+      + '"cdphone up".',
+  },
+  service_not_running: {
+    exitCode: 3,
+    hint: 'Start the service with "cdphone up".',
+  },
+  port_in_use: {
+    exitCode: 3,
+    hint: 'Stop the program that uses this port, or choose another port in cdphone.config.json.',
+  },
+
+  no_device: {
+    exitCode: 4,
+    hint: 'Connect a phone with a data cable and enable USB debugging.',
+  },
+  device_unauthorized: {
+    exitCode: 4,
+    hint: 'Unlock the phone and accept the USB debugging request.',
+  },
+  device_offline: {
+    exitCode: 4,
+    hint: 'Unplug the phone and plug it back in, then run the command again.',
+  },
+  device_locked: {
+    exitCode: 4,
+    hint: 'Unlock the phone, then run the command again.',
+  },
+  browser_not_running: {
+    exitCode: 4,
+    hint: 'Open Chrome on the phone, then run the command again.',
+  },
+  target_not_found: {
+    exitCode: 4,
+    hint: 'List the available targets with "cdphone devices".',
+  },
+  target_ambiguous: {
+    exitCode: 4,
+    hint: 'Choose one target with --target. "cdphone devices" lists them.',
+  },
+
+  timeout: {
+    exitCode: 5,
+    hint: 'Allow more time with --timeout, and check that the phone screen is on and the page still responds.',
+  },
+
+  page_exception: {
+    exitCode: 6,
+    hint: 'Fix the script error reported by the page. "cdphone console" shows what the page logged.',
+  },
+  page_crashed: {
+    exitCode: 6,
+    hint: 'Open the page again with "cdphone open". If it keeps crashing, it may be running out of memory.',
+  },
+  navigation_failed: {
+    exitCode: 6,
+    hint: 'Check the address, and that the device can reach it.',
+  },
+  webgl_context_lost: {
+    exitCode: 6,
+    hint: 'Open the page again with "cdphone open". If the context is lost again, reduce GPU memory use.',
+  },
+
+  unsupported_on_target: {
+    exitCode: 7,
+    hint: 'Run the command on another target. "cdphone devices" lists them.',
+  },
+
+  // Outside the 0-7 range so that scripts never mistake a bug in cdphone for a result.
+  internal: {
+    exitCode: 70,
+    hint: 'This is probably a bug in cdphone. Report it at https://github.com/Phobetore/cdphone/issues.',
+  },
+};
+
+export class ToolError extends Error {
+  override readonly name = 'ToolError';
+  readonly code: ErrorCode;
+  readonly hint: string;
+  readonly retryable: boolean;
+  readonly details?: unknown;
+
+  constructor(
+    code: ErrorCode,
+    message: string,
+    opts: { hint?: string; retryable?: boolean; details?: unknown } = {},
+  ) {
+    super(message);
+    this.code = code;
+    this.hint = opts.hint || catalogue[code].hint;
+    this.retryable = opts.retryable ?? false;
+    this.details = opts.details;
+  }
+
+  toBody(): ErrorBody {
+    const body: ErrorBody = {
+      code: this.code,
+      message: this.message,
+      hint: this.hint,
+      retryable: this.retryable,
+    };
+    if (this.details !== undefined) body.details = this.details;
+    return body;
+  }
+}
+
+/** The hint for a result that is too long. */
+export const LESS_DATA = 'Return less data at a time, for example one part of an array per call.';
+
+export function exitCodeFor(code: ErrorCode): number {
+  return catalogue[code].exitCode;
+}
+
+export function hintFor(code: ErrorCode): string {
+  return catalogue[code].hint;
+}
+
+export function toToolError(e: unknown): ToolError {
+  if (e instanceof ToolError) return e;
+  const wrapped = new ToolError('internal', describe(e));
+  wrapped.cause = e;
+  return wrapped;
+}
+
+function describe(e: unknown): string {
+  if (!(e instanceof Error)) return typeof e === 'string' ? e : inspect(e);
+  if (e.message) return e.message;
+  // Node reports a refused connection this way, without a message, when the host name has several addresses.
+  const attempts = e instanceof AggregateError ? e.errors.map(describe).join('; ') : '';
+  return attempts || (e as NodeJS.ErrnoException).code || e.name;
+}
+
+// setTimeout fires at once when given a longer delay.
+export const MAX_DELAY_MS = 2 ** 31 - 1;
+
+/** Once the signal is aborted, rejects with its reason. */
+export async function withTimeout<T>(p: Promise<T>, ms: number, what: string, signal?: AbortSignal): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  let giveUp = () => {};
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new ToolError('timeout', `${what} did not finish within ${ms} ms`)),
+      Math.min(ms, MAX_DELAY_MS),
+    );
+    giveUp = () => reject(signal?.reason);
+    signal?.addEventListener('abort', giveUp);
+    if (signal?.aborted) giveUp();
+  });
+  try {
+    return await Promise.race([limit, p]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', giveUp);
+  }
+}

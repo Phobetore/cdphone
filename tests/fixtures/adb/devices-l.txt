@@ -1,0 +1,5 @@
+List of devices attached
+R5CT1234ABC            device product:r0qsqw model:SM_S901U device:r0q transport_id:1
+9A251FFAZ000XY         unauthorized transport_id:2
+192.168.1.20:5555      offline product:redfin model:Pixel_5 device:redfin transport_id:3
+

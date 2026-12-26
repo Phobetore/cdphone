@@ -1,0 +1,34 @@
+{
+  "name": "cdphone",
+  "version": "0.1.0",
+  "description": "Drive the browser of a phone, or of this PC, from scripts through the Chrome DevTools Protocol",
+  "type": "module",
+  "license": "MIT",
+  "author": "Phobetore",
+  "repository": "github:Phobetore/cdphone",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "cdphone": "dist/cli/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "node --import tsx --test --test-timeout=300000 \"tests/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  }
+}

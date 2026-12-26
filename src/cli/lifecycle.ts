@@ -1,0 +1,343 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { closeSync, openSync, realpathSync } from 'node:fs';
+import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { Budget } from '../core/budget.js';
+import { loadConfig, type Config } from '../core/config.js';
+import { ToolError, toToolError, withTimeout, type ErrorBody } from '../core/errors.js';
+import {
+  cannotWrite, isAlive, isInUse, openStateDir, readState, retryWhileInUse, stateDir, type State,
+} from '../core/state.js';
+import { callService } from '../service/client.js';
+import { startedWithout } from '../service/registry.js';
+import type { ServiceStatus } from '../service/server.js';
+import type { Flags } from './args.js';
+
+export interface Started {
+  data: ServiceStatus & { alreadyRunning: boolean };
+  warnings?: string[];
+  /** When the service runs in this process, resolves once it has stopped. */
+  stopped?: Promise<void>;
+}
+
+interface Start { config: Config; cwd: string; budget: Budget }
+
+const SERVICE = fileURLToPath(new URL('../service/main.js', import.meta.url));
+const LOCK_FILE = 'starting.lock';
+const LOG_FILE = 'service.log';
+const LOG_LIMIT = 5_000_000;
+const POLL_MS = 50;
+// A phone that no longer answers can hold the service for 30 seconds, and a browser of this PC for 20 on Windows.
+const DOWN_LIMIT_MS = 60_000;
+/** Longer than any start. After that, the number in the lock is that of another program. */
+const LOCK_LIMIT_MS = 120_000;
+
+/** Starts the service, unless one is already running. */
+export async function up(flags: Flags): Promise<Started> {
+  const cwd = process.cwd();
+  const config = await loadConfig(cwd, {
+    serve: { dir: flags.serve },
+    local: { enabled: flags.noLocal ? false : undefined },
+    android: { enabled: flags.noAndroid ? false : undefined },
+  });
+  const dir = await openStateDir();
+  const lock = join(dir, LOCK_FILE);
+  const log = join(dir, LOG_FILE);
+  // If nothing can be written there, says so now. Taking the lock would look like waiting for another command.
+  closeSync(openLog(log));
+  const seeLog = flags.foreground ? '' : `Read ${log} to see what the service was doing. `;
+  const start = {
+    step: 'Starting the service',
+    hint: `${seeLog}To allow more time, use --timeout, or set timeouts.upMs in cdphone.config.json.`,
+  };
+  const removal = {
+    step: `Removing ${lock}, which another program has open,`,
+    hint: 'This file was left by a command that has ended. Close the program that has this file open, '
+      + 'then run this command again.',
+  };
+  const budget = new Budget(start.step, flags.timeoutMs ?? config.timeouts.upMs, start);
+
+  // Two services would take the phones and the browsers from each other, so only one command at a time starts one.
+  for (;;) {
+    const outcome = await takeLock(lock);
+    const isLocked = outcome === 'taken';
+    // What to say if the time runs out from here.
+    Object.assign(budget, outcome === 'stuck' ? removal : start);
+    try {
+      const running = await findService(budget);
+      if (running) {
+        const warnings = checkRequest(running, flags, config);
+        return { data: { alreadyRunning: true, ...running }, warnings };
+      }
+      if (isLocked) return await (flags.foreground ? startHere : startApart)({ config, cwd, budget });
+    } finally {
+      if (isLocked) await releaseLock(lock, process.pid, budget);
+    }
+    await sleep(Math.min(POLL_MS, budget.left));
+  }
+}
+
+interface Stopped { wasRunning: boolean; warnings?: string[] }
+
+/**
+ * Resolves once the process of the service has ended. If a service is starting when this is called, waits for it, then
+ * stops it too. A start that begins later is left alone: it was asked for after this.
+ */
+export async function down(flags: Flags): Promise<Stopped> {
+  const lock = join(stateDir(), LOCK_FILE);
+  const budget = new Budget('Stopping the service', flags.timeoutMs ?? DOWN_LIMIT_MS);
+  let warnings: string[] | undefined;
+  const start = await currentStart(lock);
+  let isStarting = start !== undefined;
+  for (;;) {
+    const state = await readState();
+    // While a start waits for the previous service to end, this is still the previous one.
+    const told = state && await stopService(state, budget);
+    if (told) warnings = [...warnings ?? [], ...told];
+    if (!isStarting) return warnings ? { wasRunning: true, warnings } : { wasRunning: false };
+    budget.hint = 'The service is still starting: run "cdphone down" again to wait for it.';
+    await sleep(Math.min(POLL_MS, budget.left));
+    // Looked at before the state: a start that ends in between has written its state by then.
+    isStarting = await currentStart(lock) === start;
+  }
+}
+
+/** Gives the warnings of the service once its process has ended, or undefined if nothing answers as the service. */
+async function stopService({ pid }: State, budget: Budget): Promise<string[] | undefined> {
+  budget.hint = 'The service may still be stopping: run "cdphone down" again to wait for it. '
+    + `If it never ends, end the process ${pid}.`;
+  try {
+    const answer = await callService<{ warnings: string[] }>('shutdown', {}, { timeoutMs: budget.left });
+    if (!answer.ok) throw new ToolError(answer.error.code, answer.error.message, answer.error);
+    while (isAlive(pid)) await sleep(Math.min(POLL_MS, budget.left));
+    return answer.data.warnings;
+  } catch (e) {
+    const { code } = toToolError(e);
+    if (code === 'service_not_running') return undefined;
+    throw code === 'timeout' ? budget.spent() : e;
+  }
+}
+
+/** What the service says of itself, or undefined if there is none. */
+async function findService(budget: Budget): Promise<ServiceStatus | undefined> {
+  for (;;) {
+    try {
+      const answer = await callService<ServiceStatus>('status', {}, { timeoutMs: budget.left });
+      if (answer.ok) return answer.data;
+    } catch (e) {
+      const { code } = toToolError(e);
+      if (code === 'service_not_running') return undefined;
+      throw code === 'timeout' ? budget.spent() : e;
+    }
+    // It is stopping, and still has its ports and its browsers.
+    await sleep(Math.min(POLL_MS, budget.left));
+  }
+}
+
+/**
+ * Refuses the options that the running service does not follow, rather than ignoring them. Gives what it leaves out,
+ * which nobody has asked for by name.
+ */
+function checkRequest({ serve, drivers }: ServiceStatus, flags: Flags, config: Config): string[] {
+  const refuse = (what: string) => {
+    throw new ToolError('bad_usage', `The service is already running, and ${what}`, {
+      hint: 'Run "cdphone down", then this command again.',
+    });
+  };
+  if (flags.serve !== undefined && realPath(config.serve.dir) !== realPath(serve?.dir ?? null)) {
+    refuse(serve ? `serves ${serve.dir}` : 'serves no directory');
+  }
+  if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this PC');
+  if (flags.noAndroid && drivers.includes('android')) refuse('uses the phones');
+  const missing = (['local', 'android'] as const).filter((name) => config[name].enabled && !drivers.includes(name));
+  return missing.map((name) => {
+    const { message, hint } = startedWithout(name);
+    return `${message}. ${hint}`;
+  });
+}
+
+function realPath(path: string | null): string | null {
+  try {
+    return path && realpathSync.native(path);
+  } catch {
+    return path;
+  }
+}
+
+async function startHere({ config, cwd, budget }: Start): Promise<Started> {
+  const { launchService } = await import('../service/launch.js');
+  const starting = launchService({ config, cwd });
+  try {
+    const { stopped } = await withTimeout(starting, budget.left, budget.step);
+    const data = await findService(budget);
+    if (!data) throw stoppedEarly();
+    return { data: { alreadyRunning: false, ...data }, stopped };
+  } catch (e) {
+    await starting.then((service) => service.stop(), () => {});
+    throw toToolError(e).code === 'timeout' ? budget.spent() : e;
+  }
+}
+
+async function startApart({ config, cwd, budget }: Start): Promise<Started> {
+  const dir = await openStateDir();
+  const lock = join(dir, LOCK_FILE);
+  await limitLog(join(dir, LOG_FILE));
+  const { child, failure } = spawnService({ config, cwd, dir });
+  try {
+    // If this command ends before the service is ready, the next one waits for the end of the service too.
+    await giveLock(lock, child.pid, budget);
+    for (;;) {
+      const running = await findService(budget);
+      if (running) {
+        await letGo(child, budget);
+        await releaseLock(lock, child.pid, budget);
+        return { data: { alreadyRunning: false, ...running } };
+      }
+      const error = await Promise.race([failure, sleep(Math.min(POLL_MS, budget.left))]);
+      if (error) throw error;
+    }
+  } catch (e) {
+    // This makes the service stop.
+    if (child.connected) child.disconnect();
+    throw e;
+  }
+}
+
+function spawnService({ config, cwd, dir }: { config: Config; cwd: string; dir: string }) {
+  const logPath = join(dir, LOG_FILE);
+  const log = openLog(logPath);
+  const { CDPHONE_CHROME: chrome } = process.env;
+  const child = spawn(process.execPath, [SERVICE], {
+    // Windows does not let anyone remove or rename a directory where a program runs, and the service, or the adb server
+    // that it starts, can run for days.
+    cwd: dir,
+    detached: true,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...(chrome && { CDPHONE_CHROME: resolve(cwd, chrome) }),
+      CDPHONE_HOME: dir,
+      CDPHONE_SERVICE_OPTS: JSON.stringify({ config, cwd }),
+    },
+    stdio: ['ignore', log, log, 'ipc'],
+  });
+  closeSync(log);
+  /** Why the service has ended. */
+  const failure = new Promise<ToolError>((resolve) => {
+    let reason: ToolError | undefined;
+    const hint = `Read ${logPath} to see what happened.`;
+    child.on('message', (body: ErrorBody) => { reason = new ToolError(body.code, body.message, body); });
+    child.on('error', ({ message }) => {
+      resolve(new ToolError('internal', `The service cannot be started: ${message}`, { hint }));
+    });
+    child.on('close', (code, signal) => {
+      if (code === 0) return resolve(stoppedEarly());
+      const how = signal ?? `exit code ${code}`;
+      resolve(reason ?? new ToolError('internal', `The service has ended before it was ready (${how})`, { hint }));
+    });
+  });
+  return { child, failure };
+}
+
+/** Keeps one previous log. To be called while no service writes in it. */
+async function limitLog(path: string): Promise<void> {
+  const size = await stat(path).then((log) => log.size, () => 0);
+  // If another program prevents it, this log goes on, and the next start tries again.
+  if (size > LOG_LIMIT) await rename(path, `${path}.1`).catch(() => {});
+}
+
+function openLog(path: string): number {
+  try {
+    return openSync(path, 'a', 0o600);
+  } catch (e) {
+    throw cannotWrite(e);
+  }
+}
+
+/** By "cdphone down", for example. */
+function stoppedEarly(): ToolError {
+  return new ToolError('service_not_running', 'The service was stopped before "cdphone up" had its answer');
+}
+
+/** Lets the service outlive this command. */
+async function letGo(child: ChildProcess, budget: Budget): Promise<void> {
+  const parted = once(child, 'disconnect');
+  child.send('ready');
+  await withTimeout(parted, budget.left, budget.step);
+  child.unref();
+}
+
+/**
+ * The lock is a file that contains the number of the process that holds it. It is "stuck" when this process has ended,
+ * but another program prevents the file from being removed.
+ */
+async function takeLock(file: string): Promise<'taken' | 'waiting' | 'stuck'> {
+  try {
+    await writeFile(file, String(process.pid), { flag: 'wx', mode: 0o600 });
+    return 'taken';
+  } catch (e) {
+    // For a moment, Windows refuses access to a file that is being removed.
+    if (!['EEXIST', 'EPERM', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw cannotWrite(e);
+  }
+  if (await stateOf(file) !== 'abandoned') return 'waiting';
+  try {
+    await rm(file, { force: true });
+  } catch (e) {
+    if (!isInUse(e)) throw cannotWrite(e);
+    // Not tried again here: by then, the lock may be that of another command.
+    return 'stuck';
+  }
+  return 'waiting';
+}
+
+async function stateOf(lock: string): Promise<'free' | 'held' | 'abandoned'> {
+  try {
+    const [holder, { mtimeMs }] = await Promise.all([readFile(lock, 'utf8'), stat(lock)]);
+    if (Date.now() - mtimeMs > LOCK_LIMIT_MS) return 'abandoned';
+    // Empty when it has just been created.
+    return holder === '' || isAlive(Number(holder)) ? 'held' : 'abandoned';
+  } catch (e) {
+    // Another program can prevent it from being read.
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'free' : 'held';
+  }
+}
+
+/** Identifies the start that holds the lock, if any. It stays the same once the service has the lock of its command. */
+async function currentStart(lock: string): Promise<string | undefined> {
+  if (await stateOf(lock) !== 'held') return undefined;
+  try {
+    // The number alone is not enough: on Linux, a new file can get that of the file it replaces.
+    const { ino, birthtimeNs } = await stat(lock, { bigint: true });
+    return `${ino} ${birthtimeNs}`;
+  } catch {
+    // It is being removed.
+    return undefined;
+  }
+}
+
+/** How long to wait for another program to close the lock. Once the time is up, there is still one attempt. */
+const patience = (budget: Budget) => (budget.isSpent ? 0 : budget.left);
+
+async function giveLock(file: string, pid: number | undefined, budget: Budget): Promise<void> {
+  try {
+    await retryWhileInUse(() => writeFile(file, String(pid)), patience(budget));
+  } catch (e) {
+    throw cannotWrite(e);
+  }
+}
+
+/**
+ * Removes the lock if it is that of the given process, or of one that has ended. It thus stays with a service that this
+ * command has given up on, or with another command. If it cannot be removed, that does no harm: the next command finds
+ * the service, or sees that the holder has ended.
+ */
+async function releaseLock(file: string, pid: number | undefined, budget: Budget): Promise<void> {
+  const release = async () => {
+    const holder = Number(await readFile(file, 'utf8'));
+    if (holder === pid || !isAlive(holder)) await rm(file, { force: true });
+  };
+  await retryWhileInUse(release, patience(budget)).catch(() => {});
+}

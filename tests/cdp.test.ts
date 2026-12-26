@@ -1,0 +1,478 @@
+import assert from 'node:assert/strict';
+import { pbkdf2 } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { connect, createServer, type AddressInfo, type Server } from 'node:net';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { CdpClient } from '../src/cdp/client.js';
+import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
+import { ToolError } from '../src/core/errors.js';
+import { findChrome, launchChrome, sweepOrphanBrowsers } from '../src/drivers/local-chrome.js';
+import { chromeOrSkip, sharedChrome } from './helpers/chrome.js';
+import { cleanUp } from './helpers/cleanup.js';
+import { failsWith } from './helpers/errors.js';
+import { fakeBrowser, fakeOrphan } from './helpers/fake-browser.js';
+import { isRunning, profilesAreGone, setEnv, stopsWithin, tempDir } from './helpers/system.js';
+
+const timeoutMs = 10_000;
+
+async function openPage(t: TestContext) {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return undefined;
+  const target = await newTarget(chrome.base, 'about:blank', timeoutMs);
+  const client = await CdpClient.connect(target.webSocketDebuggerUrl, { timeoutMs });
+  cleanUp(t, () => client.close());
+  return { base: chrome.base, target, client };
+}
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return (server.address() as AddressInfo).port;
+}
+
+/** Accepts connections and never answers, like a forwarded port whose phone is gone. */
+async function silentPort(t: TestContext): Promise<number> {
+  const server = createServer((socket) => socket.on('error', () => {}).resume());
+  cleanUp(t, () => server.close());
+  return listen(server);
+}
+
+/**
+ * A port that refuses connections. It is that of a connected client: the system could give a free port to another
+ * program, or to the very connection that tries to reach it, which would then reach itself.
+ */
+async function closedPort(t: TestContext): Promise<number> {
+  const client = connect(await silentPort(t), '127.0.0.1');
+  cleanUp(t, () => client.destroy());
+  await once(client, 'connect');
+  return client.localPort ?? assert.fail('the client has no port');
+}
+
+test('getVersion reports a Browser string', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  assert.equal(chrome.base, `http://127.0.0.1:${chrome.port}`);
+  const version = await getVersion(chrome.base, timeoutMs);
+  assert.match(version.Browser, /Chrome|Edg/);
+  assert.match(version.webSocketDebuggerUrl ?? '', /^ws:/);
+});
+
+test('newTarget then listTargets then closeTarget', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const { base } = chrome;
+  const ids = async () => (await listTargets(base, timeoutMs)).map((target) => target.id);
+
+  const created = await newTarget(base, 'about:blank', timeoutMs);
+  assert.equal(created.type, 'page');
+  assert.match(created.webSocketDebuggerUrl, /^ws:/);
+  assert.ok((await ids()).includes(created.id));
+
+  await activateTarget(base, created.id, timeoutMs);
+  await closeTarget(base, created.id, timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  while ((await ids()).includes(created.id)) {
+    assert.ok(Date.now() < deadline, 'the closed target is still listed');
+    await sleep(20);
+  }
+  await assert.rejects(closeTarget(base, created.id, timeoutMs), failsWith('target_not_found'));
+});
+
+test('newTarget keeps the query, the fragment and the special characters of an address', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const url = "http://127.0.0.1:1/caf%C3%A9%20d'or?a=1&b=2%26#top";
+  const created = await newTarget(chrome.base, url, timeoutMs);
+  cleanUp(t, () => closeTarget(chrome.base, created.id, timeoutMs));
+  assert.equal(created.url, url);
+});
+
+test('HTTP calls fail clearly when the port is closed or silent', async (t) => {
+  // "localhost" has an IPv4 and an IPv6 address on most computers.
+  for (const host of ['127.0.0.1', 'localhost']) {
+    await assert.rejects(
+      getVersion(`http://${host}:${await closedPort(t)}`, timeoutMs),
+      failsWith('browser_not_running', /ECONNREFUSED/),
+    );
+  }
+  await assert.rejects(getVersion(`http://127.0.0.1:${await silentPort(t)}`, 200), failsWith('timeout'));
+});
+
+test('an invalid address is refused as bad_usage', async () => {
+  for (const address of ['', 'not an address', '127.0.0.1:9222', 'ftp://127.0.0.1/', 'http://127.0.0.1:99999']) {
+    await assert.rejects(getVersion(address, timeoutMs), failsWith('bad_usage', /address/), address);
+    await assert.rejects(CdpClient.connect(address, { timeoutMs }), failsWith('bad_usage', /address/), address);
+  }
+  const halfAnEmoji = 'http://127.0.0.1/\ud83d';
+  await assert.rejects(newTarget('http://127.0.0.1:1', halfAnEmoji, timeoutMs), failsWith('bad_usage', /address/));
+  await assert.rejects(closeTarget('http://127.0.0.1:1', '\ud83d', timeoutMs), failsWith('bad_usage'));
+});
+
+test('send Runtime.evaluate returns 2 for 1+1', async (t) => {
+  const page = await openPage(t);
+  if (!page) return;
+  const { result } = await page.client.send<{ result: { value: number } }>('Runtime.evaluate', { expression: '1+1' });
+  assert.equal(result.value, 2);
+});
+
+test('an error reply rejects with the message of the browser', async (t) => {
+  const page = await openPage(t);
+  if (!page) return;
+  await assert.rejects(page.client.send('Nope.nope'), failsWith('internal', /Nope\.nope.*wasn't found/));
+});
+
+test('events are delivered and unsubscribing stops them', async (t) => {
+  const page = await openPage(t);
+  if (!page) return;
+  const { client } = page;
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  const collect = (into: string[]) => (params: { args: { value: string }[] }) => {
+    into.push(params.args[0]?.value ?? '');
+  };
+  client.on('Runtime.consoleAPICalled', collect(kept));
+  const unsubscribe = client.on('Runtime.consoleAPICalled', collect(dropped));
+
+  // Chrome sends the console event before the reply, so nothing has to be waited for.
+  await client.send('Runtime.enable');
+  await client.send('Runtime.evaluate', { expression: 'console.log("first")' });
+  unsubscribe();
+  await client.send('Runtime.evaluate', { expression: 'console.log("second")' });
+
+  assert.deepEqual(kept, ['first', 'second']);
+  assert.deepEqual(dropped, ['first']);
+});
+
+test('send rejects with timeout when the page never answers', async (t) => {
+  const page = await openPage(t);
+  if (!page) return;
+  const started = Date.now();
+  await assert.rejects(
+    page.client.send(
+      'Runtime.evaluate',
+      { expression: 'new Promise(() => {})', awaitPromise: true },
+      { timeoutMs: 200 },
+    ),
+    failsWith('timeout', /Runtime\.evaluate/),
+  );
+  assert.ok(Date.now() - started < 2000);
+  await page.client.send('Runtime.evaluate', { expression: '1' });
+});
+
+test('pending calls reject when the socket closes', async (t) => {
+  const page = await openPage(t);
+  if (!page) return;
+  const { base, client, target } = page;
+  const forever = { expression: 'new Promise(() => {})', awaitPromise: true };
+
+  const pending = assert.rejects(client.send('Runtime.evaluate', forever), failsWith('browser_not_running'));
+  await closeTarget(base, target.id, timeoutMs);
+  await pending;
+  assert.equal(typeof (await client.closed).code, 'number');
+  await assert.rejects(client.send('Runtime.evaluate', forever), failsWith('browser_not_running'));
+  await client.close();
+});
+
+test('close rejects pending calls, even when the other side no longer answers', async (t) => {
+  const port = await fakeBrowser(t, (socket) => socket.pause());
+  const client = await CdpClient.connect(`ws://127.0.0.1:${port}`, { timeoutMs });
+  const pending = assert.rejects(client.send('Page.enable'), failsWith('browser_not_running'));
+  const started = Date.now();
+  await client.close();
+  assert.ok(Date.now() - started < 5000);
+  await pending;
+});
+
+test('a reply larger than 100 MiB arrives whole', async (t) => {
+  const size = 110 * 1024 * 1024;
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id } = JSON.parse(String(data)) as { id: number };
+    socket.send(JSON.stringify({ id, result: 'x'.repeat(size) }));
+  }));
+  const client = await CdpClient.connect(`ws://127.0.0.1:${port}`, { timeoutMs });
+  cleanUp(t, () => client.close());
+  assert.equal((await client.send<string>('Any.method')).length, size);
+});
+
+test('a reply larger than 256 MiB fails for good, with advice', async (t) => {
+  const port = await fakeBrowser(t, (socket) => {
+    // The client hangs up before the end of the message.
+    socket.on('error', () => {});
+    socket.on('message', () => {
+      const part = Buffer.alloc(64 * 1024 * 1024, 'x');
+      for (let sent = 0; sent <= 4; sent++) socket.send(part, { binary: false, fin: sent === 4 });
+    });
+  });
+  const client = await CdpClient.connect(`ws://127.0.0.1:${port}`, { timeoutMs });
+  cleanUp(t, () => client.close());
+  await assert.rejects(client.send('Any.method'), (e) => failsWith('page_exception', /Any\.method.*256 MiB/)(e)
+    && !(e as ToolError).retryable && /less data/.test((e as ToolError).hint));
+  await assert.rejects(client.send('Any.method'), failsWith('browser_not_running', /closed/));
+});
+
+test('nothing a browser sends stops the process or the connection', async (t) => {
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id } = JSON.parse(String(data)) as { id: number };
+    const odd = [null, 7, 'text', [], {}, { id: 999, result: 1 }, { method: 'error' }];
+    const messages = [...odd, { method: 'Some.event', params: id }, { id, result: 'done' }];
+    for (const message of messages) socket.send(JSON.stringify(message));
+  }));
+  const client = await CdpClient.connect(`ws://127.0.0.1:${port}`, { timeoutMs });
+  cleanUp(t, () => client.close());
+
+  const received: unknown[] = [];
+  client.on('Some.event', () => { throw new Error('a handler that throws'); });
+  client.on('Some.event', async () => { throw new Error('a handler whose promise fails'); });
+  client.on('Some.event', (params) => { received.push(params); });
+  assert.equal(await client.send('Any.method'), 'done');
+  assert.equal(received.join(), '1');
+
+  client.on('error', () => { received.push('error'); });
+  assert.equal(await client.send('Any.method'), 'done');
+  assert.equal(received.join(), '1,error,2');
+});
+
+test('connect fails clearly for a closed port, a silent port and an unknown page', async (t) => {
+  await assert.rejects(
+    CdpClient.connect(`ws://127.0.0.1:${await closedPort(t)}/devtools/page/1`, { timeoutMs }),
+    failsWith('browser_not_running', /ECONNREFUSED/),
+  );
+  await assert.rejects(
+    CdpClient.connect(`ws://127.0.0.1:${await silentPort(t)}/devtools/page/1`, { timeoutMs: 200 }),
+    failsWith('timeout'),
+  );
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  await assert.rejects(
+    CdpClient.connect(`ws://127.0.0.1:${chrome.port}/devtools/page/unknown`, { timeoutMs }),
+    failsWith('target_not_found'),
+  );
+});
+
+/** The service that runs keeps the path and the environment that it was started with. */
+const restarts = /run "cdphone down" and "cdphone up"\.$/;
+
+test('findChrome throws chrome_not_found for a missing explicit path', (t) => {
+  const missing = join(tempDir(t), 'chrome.exe');
+  setEnv(t, { CDPHONE_CHROME: process.execPath });
+  assert.throws(() => findChrome(missing), (e) => failsWith('chrome_not_found')(e)
+    && (e as ToolError).message.includes(missing) && restarts.test((e as ToolError).hint));
+});
+
+test('findChrome takes the explicit path, then CDPHONE_CHROME, and never falls back from a wrong one', (t) => {
+  const dir = tempDir(t);
+  const explicit = join(dir, 'explicit');
+  writeFileSync(explicit, '');
+
+  setEnv(t, { CDPHONE_CHROME: process.execPath });
+  assert.equal(findChrome(explicit), explicit);
+  assert.equal(findChrome(), process.execPath);
+  assert.equal(findChrome(null), process.execPath);
+
+  process.env.CDPHONE_CHROME = dir;
+  assert.throws(() => findChrome(), (e) => failsWith('chrome_not_found', /CDPHONE_CHROME/)(e)
+    && restarts.test((e as ToolError).hint));
+  assert.match(new ToolError('chrome_not_found', 'No browser').hint, restarts);
+});
+
+test('findChrome looks for Chrome, then Edge, Brave and Chromium', {
+  skip: process.platform !== 'win32' && 'the usual locations can only be moved on Windows',
+}, (t) => {
+  const dir = tempDir(t);
+  const roots = { PROGRAMFILES: join(dir, 'a'), 'PROGRAMFILES(X86)': join(dir, 'b'), LOCALAPPDATA: join(dir, 'c') };
+  setEnv(t, { CDPHONE_CHROME: undefined, ...roots });
+  assert.throws(() => findChrome(), failsWith('chrome_not_found'));
+
+  const leastPreferredFirst = [
+    join(roots.LOCALAPPDATA, 'Chromium', 'Application', 'chrome.exe'),
+    join(roots.PROGRAMFILES, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+    join(roots['PROGRAMFILES(X86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join(roots.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    join(roots.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ];
+  for (const path of leastPreferredFirst) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, '');
+    assert.equal(findChrome(), path);
+  }
+});
+
+test('launching a binary that is not a browser fails within timeoutMs', async (t) => {
+  const profileRoot = tempDir(t);
+  const started = Date.now();
+  await assert.rejects(
+    launchChrome({ chromePath: process.execPath, headless: true, backend: 'default', timeoutMs, profileRoot }),
+    (e) => failsWith('chrome_not_found', /exit code 9/)(e)
+      && /bad option/.test(JSON.stringify((e as ToolError).details)),
+  );
+  assert.ok(Date.now() - started < timeoutMs);
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('launching a file that cannot be executed rejects and leaves no profile', async (t) => {
+  const profileRoot = tempDir(t);
+  for (const name of ['chrome.exe', 'chrome.cmd']) {
+    const chromePath = join(tempDir(t), name);
+    writeFileSync(chromePath, 'not a program');
+    await assert.rejects(
+      launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot }),
+      (e) => failsWith('chrome_not_found', /spawn/)(e) && (e as ToolError).message.includes(chromePath),
+    );
+    assert.deepEqual(readdirSync(profileRoot), []);
+  }
+});
+
+test('launching a missing file rejects and leaves no profile', async (t) => {
+  const profileRoot = tempDir(t);
+  const chromePath = join(tempDir(t), 'missing.exe');
+  await assert.rejects(
+    launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot }),
+    failsWith('chrome_not_found', /ENOENT/),
+  );
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('a launch that runs out of time leaves no process and no profile', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = tempDir(t);
+  for (const limit of [1, 30, 60]) {
+    await assert.rejects(
+      launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: limit, profileRoot }),
+      failsWith('timeout'),
+    );
+    await profilesAreGone(profileRoot);
+  }
+});
+
+test('launchChrome applies the backend, and kill stops the process and removes the profile', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = join(tempDir(t), 'profils été');
+  const chrome = await launchChrome({
+    chromePath, headless: true, backend: 'swiftshader', timeoutMs: 30_000, profileRoot,
+  });
+  cleanUp(t, () => chrome.kill());
+  assert.equal(readdirSync(profileRoot).length, 1);
+
+  const page = await newTarget(chrome.base, 'about:blank', timeoutMs);
+  const client = await CdpClient.connect(page.webSocketDebuggerUrl, { timeoutMs });
+  const { result } = await client.send<{ result: { value: string } }>('Runtime.evaluate', {
+    expression: `(() => {
+      const gl = document.createElement('canvas').getContext('webgl');
+      return gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
+    })()`,
+  });
+  assert.match(result.value, /SwiftShader/);
+
+  assert.ok(isRunning(chrome.pid));
+  await Promise.all([chrome.kill(), chrome.kill()]);
+  assert.ok(!isRunning(chrome.pid));
+  await profilesAreGone(profileRoot);
+  await client.closed;
+});
+
+test('sweepOrphanBrowsers closes a forgotten browser and removes its profile', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = tempDir(t);
+  const { pid, kill } = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot,
+  });
+  cleanUp(t, kill);
+
+  assert.equal(await sweepOrphanBrowsers(profileRoot, 100_000), 1);
+  assert.ok(await stopsWithin(pid, 5000));
+  await profilesAreGone(profileRoot);
+});
+
+test('sweepOrphanBrowsers stops a browser that disconnects when told to close, but never exits', async (t) => {
+  const { pid, profileRoot } = await fakeOrphan(t, (method, browserPid, disconnect) => {
+    if (method === 'SystemInfo.getProcessInfo') {
+      return { result: { processInfo: [{ type: 'renderer', id: process.pid }, { type: 'browser', id: browserPid }] } };
+    }
+    disconnect();
+    return { result: {} };
+  });
+  assert.equal(await sweepOrphanBrowsers(profileRoot), 1);
+  assert.ok(await stopsWithin(pid, 5000));
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('sweepOrphanBrowsers tells a browser to close when it does not give its process id', async (t) => {
+  const { pid, profileRoot } = await fakeOrphan(t, (method, browserPid) => {
+    if (method !== 'Browser.close') return { error: { code: -32601, message: `'${method}' wasn't found` } };
+    process.kill(browserPid);
+    return { result: {} };
+  });
+  assert.equal(await sweepOrphanBrowsers(profileRoot), 1);
+  assert.ok(await stopsWithin(pid, 5000));
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('sweepOrphanBrowsers keeps the profile of a browser that does not close, for the next sweep', async (t) => {
+  let obeys = false;
+  const { pid, profileRoot } = await fakeOrphan(t, (method, browserPid) => {
+    if (method !== 'Browser.close') return { error: { code: -32601, message: `'${method}' wasn't found` } };
+    if (obeys) process.kill(browserPid);
+    return { result: {} };
+  });
+  const frozen = join(profileRoot, 'cdphone-chrome-frozen');
+  mkdirSync(frozen);
+  writeFileSync(
+    join(frozen, 'DevToolsActivePort'),
+    `${await silentPort(t)}\n/devtools/browser/00000000-0000-0000-0000-000000000000`,
+  );
+  const profiles = readdirSync(profileRoot);
+
+  assert.equal(await sweepOrphanBrowsers(profileRoot, 1000), 0);
+  assert.ok(isRunning(pid));
+  assert.deepEqual(readdirSync(profileRoot), profiles);
+  assert.deepEqual(readdirSync(frozen), ['DevToolsActivePort']);
+
+  obeys = true;
+  assert.equal(await sweepOrphanBrowsers(profileRoot, 1000), 1);
+  assert.ok(await stopsWithin(pid, 5000));
+  assert.deepEqual(readdirSync(profileRoot), ['cdphone-chrome-frozen']);
+});
+
+test('sweepOrphanBrowsers spares a browser that took over the port of a dead one', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const profileRoot = tempDir(t);
+  const leftover = (name: string, activePort?: string) => {
+    const dir = join(profileRoot, name);
+    mkdirSync(dir);
+    if (activePort !== undefined) writeFileSync(join(dir, 'DevToolsActivePort'), activePort);
+  };
+  leftover('cdphone-chrome-reused', `${chrome.port}\n/devtools/browser/00000000-0000-0000-0000-000000000000`);
+  leftover('cdphone-chrome-dead', `${await closedPort(t)}\n/devtools/browser/00000000-0000-0000-0000-000000000000`);
+  leftover('cdphone-chrome-corrupt', 'not a port\n@evil.example/');
+  leftover('cdphone-chrome-interrupted');
+  leftover('something else');
+
+  assert.equal(await sweepOrphanBrowsers(profileRoot), 0);
+  assert.deepEqual(readdirSync(profileRoot), ['something else']);
+  await getVersion(chrome.base, timeoutMs);
+});
+
+test('sweepOrphanBrowsers leaves alone a profile created after it was called', async (t) => {
+  const profileRoot = tempDir(t);
+  mkdirSync(join(profileRoot, 'cdphone-chrome-before'));
+  // Node reads files in 4 threads by default. With all of them busy, a read would start too late.
+  const busy = Array.from({ length: 8 }, () => promisify(pbkdf2)('', '', 500_000, 64, 'sha512'));
+  const sweep = sweepOrphanBrowsers(profileRoot);
+  mkdirSync(join(profileRoot, 'cdphone-chrome-after'));
+  assert.equal(await sweep, 0);
+  assert.deepEqual(readdirSync(profileRoot), ['cdphone-chrome-after']);
+  await Promise.all(busy);
+});
+
+test('sweepOrphanBrowsers accepts a directory that does not exist yet', async (t) => {
+  const profileRoot = join(tempDir(t), 'profiles');
+  assert.equal(await sweepOrphanBrowsers(profileRoot), 0);
+  assert.ok(!existsSync(profileRoot));
+});
