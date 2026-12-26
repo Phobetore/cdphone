@@ -75,17 +75,22 @@ const COMMANDS: Record<string, { usage: string[]; options: Option[] }> = {
   },
 };
 
+const EXAMPLES = `Examples:
+  cdphone open https://example.com            opens this page on the phone
+  cdphone shot                                saves an image of it
+  cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
+
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
 
-/** What to print when the arguments ask for the usage or for the version, and not for a command. */
+/** What to print instead of running a command: the usage, which also answers an empty command line, or the version. */
 export function textAskedFor(argv: string[]): string | undefined {
   const { values, positionals: [command, subject] } = split(argv);
   if (values.version) return version;
   const isHelp = command === 'help';
-  if (!isHelp && !values.help) return undefined;
+  if (!isHelp && !values.help && argv.length > 0) return undefined;
   const name = isHelp ? subject : command;
-  return usageText(name === undefined ? undefined : commandNamed(name).usage);
+  return name === undefined ? `${EXAMPLES}\n\n${usageText()}` : usageText(commandNamed(name).usage);
 }
 
 export function parseCli(argv: string[]): Parsed {

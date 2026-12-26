@@ -63,10 +63,17 @@ test('the options of each command', () => {
   }
 });
 
-test('--help, -h and help give the usage, and --version the version', () => {
-  for (const argv of [['--help'], ['-h'], ['help'], ['help', '--json']]) {
+test('no argument, --help, -h and help give three examples and the usage, and --version the version', () => {
+  for (const argv of [[], ['--help'], ['-h'], ['help'], ['help', '--json']]) {
     const text = textAskedFor(argv) ?? '';
-    assert.match(text, /^Usage:\n  cdphone up [^]*cdphone touch pinch[^]*--timeout[^]*-t local/, argv.join(' '));
+    const [examples = '', usage = ''] = text.split('\n\n');
+    assert.match(examples, /^Examples:(\n  cdphone \S+.*){3}$/, argv.join(' '));
+    assert.match(usage, /^Usage:\n  cdphone up [^]*cdphone touch pinch[^]*--timeout[^]*-t local/, argv.join(' '));
+    // Each example is what it says: a command that can be typed as it is.
+    for (const line of examples.split('\n').slice(1)) {
+      const [command = ''] = line.trim().split(/ {2,}/);
+      assert.doesNotThrow(() => parseCli(command.split(' ').slice(1)), command);
+    }
   }
   for (const argv of [['shot', '--help'], ['--help', 'shot'], ['shot', '-h', '--out', 'a.png'], ['help', 'shot']]) {
     const text = textAskedFor(argv) ?? '';
@@ -77,7 +84,7 @@ test('--help, -h and help give the usage, and --version the version', () => {
   assert.equal(textAskedFor(['--version']), version);
 
   // An expression, or a file, can have these names.
-  for (const argv of [['eval', 'help'], ['open', 'help'], ['eval', '--', '--help'], ['status'], []]) {
+  for (const argv of [['eval', 'help'], ['open', 'help'], ['eval', '--', '--help'], ['status'], ['--json']]) {
     assert.equal(textAskedFor(argv), undefined, argv.join(' '));
   }
   assert.equal(parseCli(['eval', '--', '--help']).positionals[0], '--help');

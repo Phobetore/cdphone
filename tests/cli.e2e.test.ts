@@ -1041,9 +1041,11 @@ test('open refuses what is neither a file nor an address', async (t) => {
 
 test('the usage and the version go to stdout as plain text', async (t) => {
   const { run } = await newProject(t);
-  const help = await run('--help');
-  assert.deepEqual([help.code, help.stderr], [0, '']);
-  assert.match(help.stdout, /^Usage:\n  cdphone up /);
+  for (const args of [[], ['--help']]) {
+    const help = await run(...args);
+    assert.deepEqual([help.code, help.stderr], [0, '']);
+    assert.match(help.stdout, /^Examples:\n  cdphone open [^]*\nUsage:\n  cdphone up /);
+  }
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
   assert.deepEqual(await run('--version'), { code: 0, stdout: `${version}\n`, stderr: '' });
 });
@@ -1066,7 +1068,7 @@ test('stdout carries only the result ; logs go to stderr', async (t) => {
   if (!project) return;
   const { run } = project;
   for (const args of [
-    ['status'], ['devices'], ['up', '--no-android'], ['eval', '1', ...target], ['eval', '1'], ['launch'], [],
+    ['status'], ['devices'], ['up', '--no-android'], ['eval', '1', ...target], ['eval', '1'], ['launch'], ['--json'],
   ]) {
     const { stdout, stderr } = await run(...args);
     assert.match(stdout, /^\{.*\}\n$/, args.join(' '));
