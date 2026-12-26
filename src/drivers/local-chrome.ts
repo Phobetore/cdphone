@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readdirSync, type Dirent } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, type Dirent } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -33,6 +33,7 @@ const REMOVE_LIMIT_MS = 15_000;
 const REMOVE_RETRY_MS = 50;
 const SWEEP_LIMIT_MS = 10_000;
 const LOG_LENGTH = 4000;
+const CORE_FILTER = '/proc/self/coredump_filter';
 
 export function findChrome(explicit?: string | null): string {
   if (explicit) {
@@ -128,7 +129,7 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
 }
 
 function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOptions, profile: string) {
-  return spawn(chromePath, [
+  const start = () => spawn(chromePath, [
     '--remote-debugging-port=0',
     `--user-data-dir=${profile}`,
     '--no-first-run',
@@ -142,6 +143,28 @@ function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOp
     ...switches,
     'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  return process.platform === 'linux' ? withoutCores(start) : start();
+}
+
+/**
+ * When a process crashes, Linux can hand its memory to a program such as systemd-coredump or Apport. For a page, this can
+ * take more than a minute, and Chrome only learns of the crash afterwards. The program started here, and all those that
+ * it starts, keep their memory: only the crash itself is reported.
+ */
+function withoutCores<T>(start: () => T): T {
+  let restore = () => {};
+  try {
+    const filter = readFileSync(CORE_FILTER, 'utf8').trim();
+    writeFileSync(CORE_FILTER, '0');
+    restore = () => writeFileSync(CORE_FILTER, `0x${filter}`);
+  } catch {
+    // Not every kernel has this setting, and a container can protect it.
+  }
+  try {
+    return start();
+  } finally {
+    restore();
+  }
 }
 
 function didNotStart(chromePath: string, cause: string, details?: { stderr: string }): ToolError {

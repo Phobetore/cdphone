@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { pbkdf2 } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -373,6 +373,30 @@ test('launchChrome applies the backend, and kill stops the process and removes t
   assert.ok(!isRunning(chrome.pid));
   await profilesAreGone(profileRoot);
   await client.closed;
+});
+
+test('a page that crashes does not hand its memory to another program, which would delay the news', {
+  skip: process.platform !== 'linux' && 'only Linux does that',
+}, async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  // The parts of the memory that the kernel would hand over, as a set of bits.
+  const filterOf = (pid: number | 'self') => parseInt(readFileSync(`/proc/${pid}/coredump_filter`, 'utf8'), 16);
+  const before = filterOf('self');
+  assert.notEqual(before, 0);
+  const chrome = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot: tempDir(t),
+  });
+  cleanUp(t, () => chrome.kill());
+  assert.equal(filterOf('self'), before);
+  await newTarget(chrome.base, 'about:blank', timeoutMs);
+  const { webSocketDebuggerUrl } = await getVersion(chrome.base, timeoutMs);
+  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  cleanUp(t, () => browser.close());
+  type Info = { processInfo: { id: number; type: string }[] };
+  const { processInfo } = await browser.send<Info>('SystemInfo.getProcessInfo');
+  assert.ok(processInfo.some(({ type }) => type === 'renderer'));
+  for (const { id, type } of processInfo) assert.equal(filterOf(id), 0, type);
 });
 
 test('sweepOrphanBrowsers closes a forgotten browser and removes its profile', async (t) => {
