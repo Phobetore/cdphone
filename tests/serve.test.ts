@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   fstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
 } from 'node:fs';
@@ -30,6 +31,12 @@ async function serve(t: TestContext, files: Record<string, string | Buffer> = {}
   const server = await startStaticServer({ root, port: 0 });
   cleanUp(t, () => server.close());
   return { root, server, base: `http://localhost:${server.port}` };
+}
+
+/** The name that Windows also gives to a long one, such as RUNNER~1, or the same name when it gives none. */
+function shortName(path: string): string {
+  const command = `for %I in ("${path}") do @echo %~snxI`;
+  return spawnSync('cmd.exe', ['/d', '/c', command], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
 }
 
 const get = (url: string) => fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
@@ -255,6 +262,46 @@ test('a directory served through a link works', async (t) => {
     assert.equal(await (await get(url)).text(), 'page');
     const missing = () => server.urlFor(join(dir, 'missing.html'));
     assert.throws(missing, failsWith('bad_usage', /^File not found: .*missing\.html/));
+  }
+});
+
+test('a missing file is told from one outside the directory, whichever way the two are named', async (t) => {
+  const { root } = await serve(t, { 'page.html': 'page', '../private/secret': 'SECRET' });
+  const top = dirname(root);
+  const [first, second] = [join(top, 'first'), join(top, 'second')];
+  for (const link of [first, second]) symlinkSync(top, link, 'junction');
+  symlinkSync(join(top, 'private'), join(root, 'out'), 'junction');
+  const server = await startStaticServer({ root: join(first, 'site'), port: 0 });
+  cleanUp(t, () => server.close());
+
+  for (const way of [second, first, top]) {
+    assert.equal(server.urlFor(join(way, 'site', 'page.html')), `http://localhost:${server.port}/page.html`);
+    for (const name of ['missing.html', join('missing', 'page.html')]) {
+      const path = join(way, 'site', name);
+      assert.throws(() => server.urlFor(path), (e) => failsWith('bad_usage', /^File not found/)(e)
+        && (e as ToolError).message.includes(path));
+    }
+    for (const name of [join('private', 'missing'), join('missing', 'page.html'), join('site', 'out', 'missing')]) {
+      assert.throws(() => server.urlFor(join(way, name)), failsWith('bad_usage', /is outside the served directory/));
+    }
+  }
+});
+
+test('a directory and its files can be named with their short names', {
+  skip: process.platform !== 'win32' && 'only Windows gives short names',
+}, async (t) => {
+  const { root } = await serve(t, { 'a long name/page.html': 'page' });
+  const long = join(root, 'a long name');
+  const short = join(root, shortName(long));
+  if (short === long) return t.skip('this disk gives no short names');
+  for (const [served, named] of [[short, long], [long, short]] as const) {
+    const server = await startStaticServer({ root: served, port: 0 });
+    cleanUp(t, () => server.close());
+    const url = server.urlFor(join(named, 'page.html'));
+    assert.equal(url, `http://localhost:${server.port}/page.html`);
+    assert.equal(await (await get(url)).text(), 'page');
+    assert.throws(() => server.urlFor(join(named, 'missing.html')), failsWith('bad_usage', /^File not found/));
+    assert.throws(() => server.urlFor(join(root, 'missing.html')), failsWith('bad_usage', /outside/));
   }
 });
 

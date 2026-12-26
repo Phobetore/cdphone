@@ -1,7 +1,7 @@
-import { realpathSync, type Stats } from 'node:fs';
+import { existsSync, realpathSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
-import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError } from '../core/errors.js';
 import { listenOnLocalhost } from '../core/ports.js';
@@ -171,23 +171,28 @@ function fail(res: ServerResponse, e: unknown): void {
 function servedPath(root: string, filePath: string): string {
   const file = resolve(filePath);
   const realFile = realPathOf(file);
-  const realRoot = realPathOf(root) ?? root;
-  if (realFile === undefined && (isInside(root, file) || isInside(realRoot, file))) {
-    throw new ToolError('bad_usage', `File not found: ${file}`, { hint: 'Check the path of this file.' });
-  }
-  if (realFile === undefined || !isInside(realRoot, realFile)) {
-    throw new ToolError('bad_usage', `${realFile ?? file} is outside the served directory ${root}`, {
+  const realRoot = realPathOf(root);
+  if (!isInside(realRoot, realFile)) {
+    throw new ToolError('bad_usage', `${realFile} is outside the served directory ${root}`, {
       hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a parent directory that contains this file.',
     });
+  }
+  if (!existsSync(file)) {
+    throw new ToolError('bad_usage', `File not found: ${file}`, { hint: 'Check the path of this file.' });
   }
   return isInside(root, file) ? relative(root, file) : relative(realRoot, realFile);
 }
 
-function realPathOf(path: string): string | undefined {
+/**
+ * The real path of a file, without links or the short names of Windows, such as RUNNER~1. The part that does not exist
+ * stays as it is.
+ */
+function realPathOf(path: string): string {
   try {
     return realpathSync.native(path);
   } catch {
-    return undefined;
+    const parent = dirname(path);
+    return parent === path ? path : join(realPathOf(parent), basename(path));
   }
 }
 
