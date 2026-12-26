@@ -123,6 +123,8 @@ function isNotServed(details: unknown): boolean {
 
 function checkAddress(text: string): string {
   if (/^(?:https?|data|about):/i.test(text)) return text;
+  // The usual address of a development server, which rarely has a certificate.
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(text)) return `http://${text}`;
   if (/^(?:localhost|[\w.-]+:\d+|\d+(?:\.\d+){3})(?:[:/?#]|$)/i.test(text)) {
     throw new ToolError('bad_usage', `"${text}" is not a complete address`, { hint: `Write "http://${text}".` });
   }

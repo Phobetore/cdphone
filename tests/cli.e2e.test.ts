@@ -994,6 +994,30 @@ test('open a file that the running service does not serve gives the commands to 
   await follow(/outside the served directory/, [['up', '--serve', join(dir, 'other')]]);
 });
 
+test('open takes an address of this PC without http://, unless a file has this name', async (t) => {
+  const { dir, call, pretend } = await newProject(t);
+  let received: unknown;
+  pretend(await serve(t, { '/v1/open': (req, res) => {
+    void json(req).then((body) => {
+      received = body;
+      res.end(JSON.stringify({ ok: true, durationMs: 1, data: { url: 'x', status: 200 } }));
+    });
+  } }));
+  const place = async (argument: string) => {
+    await call('open', argument, '--timeout', '5s');
+    const { timeoutMs: _, ...rest } = received as Record<string, unknown>;
+    return rest;
+  };
+  for (const address of [
+    'localhost:5173', 'LOCALHOST:80/', '127.0.0.1:8080/x', '[::1]:3000', 'localhost:5173?a=1', '[::1]:3000/a#b',
+  ]) {
+    assert.deepEqual(await place(address), { url: `http://${address}` });
+  }
+  // Windows takes the part after the colon for a stream of this file, which is there all the same.
+  writeFileSync(join(dir, 'localhost:5173'), '');
+  assert.deepEqual(await place('localhost:5173'), { file: join(dir, 'localhost:5173') });
+});
+
 test('open refuses what is neither a file nor an address', async (t) => {
   const project = await sharedProject(t);
   if (!project) return;
@@ -1002,7 +1026,8 @@ test('open refuses what is neither a file nor an address', async (t) => {
     ['missing.html', `File not found: ${join(dir, 'missing.html')}`, /http:\/\//],
     ['site', `${join(dir, 'site')} is a directory`, /index\.html/],
     ['ftp://example.com/a', 'File not found', /http:\/\//],
-    ['localhost:8080', '"localhost:8080" is not', /"http:\/\/localhost:8080"/],
+    ['example.com:8080', '"example.com:8080" is not', /"http:\/\/example\.com:8080"/],
+    ['127.0.0.10:80', '"127.0.0.10:80" is not', /"http:\/\/127\.0\.0\.10:80"/],
     ['192.168.1.5:3000/a?b=1', '"192.168.1.5:3000/a?b=1" is not', /"http:\/\/192\.168\.1\.5:3000\/a\?b=1"/],
     ['localhost', '"localhost" is not', /"http:\/\/localhost"/],
   ] as const) {
