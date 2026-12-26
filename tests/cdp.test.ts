@@ -375,6 +375,48 @@ test('launchChrome applies the backend, and kill stops the process and removes t
   await client.closed;
 });
 
+const withShell = { skip: process.platform === 'win32' && 'needs a browser made of a shell script' };
+
+/** Launches a script that stands in for a browser. It first runs these lines, which can use its own directory. */
+async function launchScript(t: TestContext, ...lines: string[]) {
+  const profileRoot = tempDir(t);
+  const chromePath = join(profileRoot, 'browser');
+  writeFileSync(chromePath, [
+    '#!/bin/sh',
+    `cd '${profileRoot}'`,
+    ...lines,
+    'for option; do case $option in --user-data-dir=*) profile=${option#*=};; esac; done',
+    'printf "1\\n/devtools/browser/0" > "$profile/DevToolsActivePort"',
+    'exec sleep 1000',
+  ].join('\n'), { mode: 0o755 });
+  const chrome = await launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot });
+  cleanUp(t, () => chrome.kill());
+  const helper = Number(readFileSync(join(profileRoot, 'helper'), 'utf8'));
+  cleanUp(t, () => { if (isRunning(helper)) process.kill(helper, 'SIGKILL'); });
+  assert.ok(isRunning(helper));
+  return { chrome, helper };
+}
+
+test('kill also ends the processes that the browser has started', withShell, async (t) => {
+  const { chrome, helper } = await launchScript(t, 'sleep 1000 &', 'echo $! > helper');
+  await chrome.kill();
+  assert.ok(await stopsWithin(helper, 5000));
+});
+
+test('after kill, a program that the browser leaves behind holds nothing of this process', withShell, async (t) => {
+  const pipes = () => process.getActiveResourcesInfo().filter((name) => name === 'PipeWrap').length;
+  const before = pipes();
+  // Like the updater of Chrome on macOS, it has a process group of its own, and the output of the browser.
+  const start = 'const { spawn } = require("node:child_process"); '
+    + 'const child = spawn("sleep", ["1000"], { detached: true, stdio: ["ignore", "ignore", "inherit"] }); '
+    + 'child.unref(); console.log(child.pid);';
+  const { chrome, helper } = await launchScript(t, `'${process.execPath}' -e '${start}' > helper`);
+  assert.equal(pipes(), before + 1);
+  await chrome.kill();
+  assert.ok(isRunning(helper));
+  for (const end = Date.now() + 5000; pipes() > before; await sleep(20)) assert.ok(Date.now() < end, 'a pipe is left');
+});
+
 test('a page that crashes does not hand its memory to another program, which would delay the news', {
   skip: process.platform !== 'linux' && 'only Linux does that',
 }, async (t) => {

@@ -142,7 +142,11 @@ function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOp
     ...(backend === 'default' ? [] : [`--use-angle=${backend}`]),
     ...switches,
     'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  ], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    // A process group of its own, which can be ended as a whole.
+    detached: process.platform !== 'win32',
+  });
   return process.platform === 'linux' ? withoutCores(start) : start();
 }
 
@@ -176,7 +180,21 @@ async function stop(child: ChildProcess, exited: Promise<void>, profile: string)
     child.kill(signal);
     if (await settlesWithin(exited, EXIT_LIMIT_MS)) break;
   }
+  endGroup(child.pid);
+  // On macOS, Chrome starts its updater, which outlives it and holds this pipe too. Node would wait for its end.
+  child.stderr?.destroy();
   await removeProfile(profile);
+}
+
+/** The processes of a browser can outlive it for a while, or for good, and write in its profile again. */
+function endGroup(leader: number | undefined): void {
+  // Windows has no such groups, and -1 would stand for every process of the user.
+  if (process.platform === 'win32' || leader === undefined || leader <= 1) return;
+  try {
+    process.kill(-leader, 'SIGKILL');
+  } catch {
+    // None is left.
+  }
 }
 
 /**
@@ -230,12 +248,16 @@ async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<'absent' 
   }
 }
 
-/** The browser gives its own process id over a connection still open, so the id cannot belong to another program. */
+/**
+ * Ends a browser and the processes that it has started. It gives its own process id over a connection still open, so the
+ * id cannot belong to another program.
+ */
 async function killBrowser(client: CdpClient): Promise<void> {
   const info = await client.send<{ processInfo: { type: string; id: number }[] }>('SystemInfo.getProcessInfo');
   const browser = info.processInfo.find(({ type }) => type === 'browser');
   if (!browser) throw new Error('no browser process in the reply');
   process.kill(browser.id, 'SIGKILL');
+  endGroup(browser.id);
 }
 
 async function readActivePort(profile: string): Promise<{ port: number; path: string } | null> {
