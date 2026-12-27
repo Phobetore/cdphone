@@ -98,6 +98,9 @@ class AndroidDriver implements Driver {
   readonly #phones = new Map<string, Phone>();
   /** By the identifier of the phone in Android. */
   readonly #screens = new Map<string, Screen>();
+  readonly #reversePorts: Set<number>;
+  /** The opening of a port on the phones that were there when it was added. */
+  #reversing: Promise<unknown> = Promise.resolve();
   #writing: Promise<void> = Promise.resolve();
   #savingForwards: Promise<void> = Promise.resolve();
   #scan: Promise<ScanResult> | undefined;
@@ -105,6 +108,7 @@ class AndroidDriver implements Driver {
 
   constructor(private readonly opts: AndroidOptions) {
     this.#adb = opts.adb;
+    this.#reversePorts = new Set(opts.reversePorts);
     this.#now = opts.now ?? (() => performance.now());
   }
 
@@ -163,9 +167,17 @@ class AndroidDriver implements Driver {
     };
   }
 
+  async reverse(port: number): Promise<void> {
+    this.#reversePorts.add(port);
+    const phones = [...this.#phones.values()].filter(({ connected }) => connected);
+    // The next look at the phone tries again, and tells what goes wrong.
+    this.#reversing = Promise.allSettled(phones.map((phone) => this.#openReversePort(phone, port)));
+    await this.#reversing;
+  }
+
   async stop(): Promise<void> {
     this.#stopped = true;
-    await this.#scan?.catch(() => {});
+    await Promise.all([this.#reversing, this.#scan?.catch(() => {})]);
     const phones = [...this.#phones.values()];
     // A look in progress can still change the setting of its phone.
     await Promise.all(phones.map(({ look }) => look));
@@ -330,7 +342,7 @@ class AndroidDriver implements Driver {
   // At each scan, because adb drops these ports without a word when the connection is lost, even for less time than
   // between two scans. Opening a port again does not disturb the connections that use it.
   async #openReversePorts(phone: Phone): Promise<(string | undefined)[]> {
-    return allDone(this.opts.reversePorts.map(async (port) => {
+    return allDone([...this.#reversePorts].map(async (port) => {
       const refusal = phone.refusals.get(port);
       const error = refusal && this.#now() < refusal.retryAt ? refusal.error : await this.#openReversePort(phone, port);
       // adb does this without any program of the phone: the phone does not respond at all.

@@ -4,11 +4,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { ToolError, toToolError } from '../core/errors.js';
-import { folderOf, holds, isDirectory, isFile } from '../core/files.js';
+import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
 import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
+import type { ServiceStatus } from '../service/server.js';
 import type { Flags, Parsed } from './args.js';
-import { findOrStart, startBudget } from './lifecycle.js';
+import { findOrStart, leftOut, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
 
 export interface Output {
@@ -39,13 +40,10 @@ export async function runOnService(
   const ask = connect(command, flags, config, out);
   const [first = ''] = positionals;
   switch (command) {
-    case 'open': {
-      if (!isFile(first)) return open({ url: checkAddress(first) }, flags, ask, out);
-      const file = resolve(first);
-      // Only for a service started here: one that runs keeps what it serves.
-      config.serve.dir ??= folderOf(file);
-      return adviseToServe(await open({ file }, flags, ask, out), file, config.serve.dir, argv);
-    }
+    case 'open':
+      return isFile(first)
+        ? openFile(resolve(first), config, argv, (place) => open(place, flags, ask, out))
+        : open({ url: checkAddress(first) }, flags, ask, out);
     case 'eval':
       return ask({
         expression: flags.file === undefined ? first : await readScript(flags.file),
@@ -99,22 +97,63 @@ function connect(command: string, flags: Flags, config: Config, out: Output): As
   };
 }
 
-type Place = { file: string } | { url: string };
+/** With a file, "serve" is what to serve when nothing is yet. */
+type Place = { file: string; serve?: Config['serve'] } | { url: string };
 
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
-  const answer = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
+  const { note, ...answer } = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
+  if (note) out.note(note);
   if (answer.ok && (answer.data.status ?? 0) >= 400) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
   }
   return answer;
 }
 
-/** When the service cannot serve this file, says what to type. A new service would serve the given directory. */
-function adviseToServe(answer: Envelope<unknown>, file: string, dir: string, argv: string[]): Envelope<unknown> {
+/**
+ * Opens a file from the directory that the service serves. When there is none, this is the one of the configuration, or
+ * else that of the file, unless this would let other programs read far more than the user has in mind.
+ */
+async function openFile(
+  file: string,
+  config: Config,
+  argv: string[],
+  send: (place: Place) => Promise<Envelope<unknown>>,
+): Promise<Envelope<unknown>> {
+  const { serve } = config;
+  const folder = folderOf(file);
+  if (serve.dir === null && !isTooWide(folder)) Object.assign(serve, { dir: folder, isImplicit: true });
+  if (serve.dir === null && !await findStatus()) {
+    // A service would have nothing to serve.
+    throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
+      hint: adviseToServe(file, config, argv),
+    });
+  }
+  const answer = await send(serve.dir === null ? { file } : { file, serve });
   if (answer.ok || !isNotServed(answer.error.details)) return answer;
-  const commands = [['down'], ...(holds(dir, file) ? [] : [['up', '--serve', folderOf(file)]]), argv];
-  const hint = ['Run these commands:', ...commands.map((args) => commandLine(args))].join('\n  ');
-  return { ...answer, error: { ...answer.error, hint } };
+  return { ...answer, error: { ...answer.error, hint: adviseToServe(file, config, argv, await findStatus()) } };
+}
+
+/** The commands to type for this file to be served, with the options of the service that runs, if any. */
+function adviseToServe(file: string, config: Config, argv: string[], running?: ServiceStatus): string {
+  const { serve: { dir } } = config;
+  const folder = folderOf(file);
+  const mustName = dir === null || !holds(dir, file);
+  const options = [
+    ...(running ? leftOut(running, config).map((name) => `--no-${name}`) : []),
+    ...(mustName ? ['--serve', folder] : []),
+  ];
+  const commands = [...(running ? [['down']] : []), ...(options.length > 0 ? [['up', ...options]] : []), argv];
+  const title = mustName && isTooWide(folder)
+    ? `Serving ${folder} would let other programs read everything in it. Put this file in a directory of its own. `
+      + 'Or, to serve it all anyway, run these commands:'
+    : 'Run these commands:';
+  return [title, ...commands.map((args) => commandLine(args))].join('\n  ');
+}
+
+/** What the running service says of itself, or undefined when none answers. */
+async function findStatus(): Promise<ServiceStatus | undefined> {
+  const answer = await callService<ServiceStatus>('status', {}, { timeoutMs: ANSWER_MARGIN_MS }).catch(() => undefined);
+  return answer?.ok ? answer.data : undefined;
 }
 
 function isNotServed(details: unknown): boolean {

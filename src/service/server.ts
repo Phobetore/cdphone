@@ -18,7 +18,7 @@ import type { Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
 import { startStaticServer, type StaticServer } from '../serve/static.js';
 import { STOPPING } from './client.js';
-import { createTargetCommands, type Body, type Command } from './commands.js';
+import { createTargetCommands, type Body, type Call, type Command, type ToServe } from './commands.js';
 import { CurrentPage } from './current-page.js';
 import { Registry, type ListedTarget } from './registry.js';
 
@@ -37,7 +37,8 @@ export interface ServiceStatus {
   pid: number;
   startedAt: string;
   controlPort: number;
-  serve: { dir: string; port: number } | null;
+  /** "isImplicit" is set when the directory is only that of a file to open. What is hidden in it is then refused. */
+  serve: { dir: string; port: number; isImplicit?: true } | null;
   /** What it looks at, even when it finds nothing there. */
   drivers: Driver['name'][];
   targets: ListedTarget[];
@@ -71,8 +72,8 @@ class Refusal extends ToolError {
 
 export async function startService(opts: ServiceOptions): Promise<RunningService> {
   const { config } = opts;
-  const { dir, port } = config.serve;
-  const files = dir === null ? undefined : await startStaticServer({ root: dir, port });
+  const { dir, ...how } = config.serve;
+  const files = dir === null ? undefined : await startStaticServer({ root: dir, ...how });
   const drivers = opts.drivers ?? createDrivers(config, files ? [files.port] : [], opts.adbExec);
   const service = new Service({ ...opts, drivers }, files, await readPorts());
   try {
@@ -129,6 +130,8 @@ class Service implements RunningService {
   /** Kept when a target goes away, for its console to go on when it comes back. */
   readonly #pages = new Map<string, CurrentPage>();
   readonly #ending = new AbortController();
+  #files: StaticServer | undefined;
+  #serving: Promise<unknown> = Promise.resolve();
   #reconciling: Promise<void> = Promise.resolve();
   #release: Promise<string[]> | undefined;
   #closing: Promise<void> | undefined;
@@ -136,10 +139,11 @@ class Service implements RunningService {
 
   constructor(
     private readonly opts: ServiceOptions & { drivers: Driver[] },
-    private readonly files: StaticServer | undefined,
+    files: StaticServer | undefined,
     ports: Record<string, number>,
   ) {
     const { config, cwd, drivers, log } = opts;
+    this.#files = files;
     this.stopped = new Promise((resolve) => { this.#noteStopped = resolve; });
     this.#registry = new Registry(drivers, {
       aliases: config.aliases,
@@ -153,7 +157,7 @@ class Service implements RunningService {
         config,
         cwd,
         registry: this.#registry,
-        files,
+        serve: (wanted, call) => this.#serve(wanted, call),
         listTargets,
         pageOf: (id) => this.#pageOf(id),
         isStopping: () => this.#isStopping,
@@ -164,7 +168,7 @@ class Service implements RunningService {
         pid: process.pid,
         startedAt: this.#startedAt,
         controlPort: this.controlPort,
-        serve: files ? { dir: files.root, port: files.port } : null,
+        serve: this.#served,
         drivers: [...new Set(drivers.map(({ name }) => name))],
         targets: listTargets(),
       }),
@@ -253,6 +257,32 @@ class Service implements RunningService {
     ));
   }
 
+  get #served(): ServiceStatus['serve'] {
+    if (!this.#files) return null;
+    const { root, port, isImplicit } = this.#files;
+    return { dir: root, port, ...(isImplicit && { isImplicit }) };
+  }
+
+  /** Never replaces what is served: a page may still be loading files from there. */
+  #serve(wanted: ToServe | undefined, call: Call): Promise<StaticServer | undefined> {
+    // One at a time: two commands can each bring a directory.
+    const files = this.#serving.then(async () => {
+      if (this.#files || !wanted) return this.#files;
+      if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
+      const { dir, ...how } = wanted;
+      const started = await startStaticServer({ root: dir, ...how });
+      this.#files = started;
+      const { root, port } = started;
+      this.opts.log(`${root} is served at http://localhost:${port}/`);
+      call.note(`The service now serves ${root}, until "cdphone down".`);
+      const opened = Promise.all(this.opts.drivers.map((driver) => driver.reverse?.(port)));
+      await withTimeout(opened, REFRESH_LIMIT_MS, 'Opening the port on the phones').catch(() => {});
+      return started;
+    });
+    this.#serving = files.catch(() => {});
+    return files;
+  }
+
   #pageOf(id: string): CurrentPage {
     const page = this.#pages.get(id) ?? new CurrentPage((line) => this.opts.log(`${id}: ${line}`));
     this.#pages.set(id, page);
@@ -282,7 +312,8 @@ class Service implements RunningService {
     await this.#reconciling;
     await Promise.all([...this.#pages.values()].map((page) => page.release()));
     await Promise.all([...this.#gateways.values()].map((gateway) => gateway.close()));
-    await this.files?.close();
+    await this.#serving;
+    await this.#files?.close();
     await Promise.all(this.opts.drivers.map((driver) => attempt(() => (
       withTimeout(driver.stop(), DRIVER_STOP_LIMIT_MS, `Stopping the ${driver.name} driver`)
     ))));
@@ -313,6 +344,7 @@ class Service implements RunningService {
   async #run(req: IncomingMessage, res: ServerResponse): Promise<{ status: number; body: string }> {
     const startedAt = Date.now();
     let target: string | undefined;
+    let note: string | undefined;
     const client = new AbortController();
     // Also emitted once the answer is sent, when nothing is left to end.
     res.on('close', () => client.abort(new ToolError('timeout', 'The client no longer waits for this command')));
@@ -327,10 +359,15 @@ class Service implements RunningService {
       // The service ends once this answer is sent, or its client gone.
       if (name === 'shutdown') res.on('close', () => { void this.stop(); });
       else if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
-      const data = await command(body, { signal: client.signal, noteTarget: (id) => { target = id; } });
-      return { status: 200, body: toText(ok(data, { target, startedAt })) };
+      const data = await command(body, {
+        signal: client.signal,
+        noteTarget: (id) => { target = id; },
+        note: (message) => { note = message; },
+      });
+      return { status: 200, body: toText(ok(data, { target, startedAt, note })) };
     } catch (e) {
-      return { status: e instanceof Refusal ? e.status : 200, body: JSON.stringify(fail(e, { target, startedAt })) };
+      const status = e instanceof Refusal ? e.status : 200;
+      return { status, body: JSON.stringify(fail(e, { target, startedAt, note })) };
     }
   }
 

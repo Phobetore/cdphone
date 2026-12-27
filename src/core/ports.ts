@@ -2,7 +2,7 @@ import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { ToolError } from './errors.js';
 
 const HOST = '127.0.0.1';
-const LAST_PORT = 65_535;
+export const LAST_PORT = 65_535;
 const PROBE_LIMIT_MS = 1000;
 
 /**

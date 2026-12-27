@@ -55,6 +55,11 @@ export interface Driver {
   scan(): Promise<ScanResult>;
   acquire(id: string): Promise<TargetHandle>;
   /**
+   * From now on, makes a port of this PC answer at the same port of the localhost of every device. A device that
+   * refuses it says so in its status. Absent when the browsers run on this PC.
+   */
+  reverse?(port: number): Promise<void>;
+  /**
    * Releases every device, whatever goes wrong with one of them. It then rejects if a phone could not get its own
    * settings back: the driver has stopped all the same, and the user has to be told.
    */

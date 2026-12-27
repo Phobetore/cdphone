@@ -387,6 +387,15 @@ test('down then status exits 3 with service_not_running and a hint naming "cdpho
 
 /** The only line that a command writes on the error output when it starts the service. */
 const STARTING = /^Starting the service, which [^\n]*stays in the background until "cdphone down"\.\n$/;
+/** The same, when "open" gives a directory to a service that served nothing. */
+const SERVING = /^The service now serves [^\n]*, until "cdphone down"\.\n$/;
+
+/** Writes a page in a directory of the project, and gives its path from there. */
+function writePage(dir: string, folder: string, title = folder): string {
+  mkdirSync(join(dir, folder), { recursive: true });
+  writeFileSync(join(dir, folder, 'page.html'), `<title>${title}</title><script>console.log('hello')</script>`);
+  return join(folder, 'page.html');
+}
 
 test('open then shot work without "up", and only the first one says that it starts the service', async (t) => {
   if (!chromeOrSkip(t)) return;
@@ -443,14 +452,41 @@ test('status, down, doctor and a command that is wrong do not start the service'
 
 test('commands run at the same time without a service all succeed, and one of them starts it', async (t) => {
   if (!chromeOrSkip(t)) return;
-  const { answer } = await newProject(t);
-  const answers = await Promise.all([
-    answer('devices'), answer('eval', '1 + 1', '-t', 'local'), answer('info', '-t', 'local'),
+  const { dir, answer } = await newProject(t);
+  const page = writePage(dir, 'site');
+  const [opened, ...others] = await Promise.all([
+    answer('open', page, '-t', 'local'), answer('devices'), answer('eval', '1 + 1', '-t', 'local'),
+    answer('info', '-t', 'local'),
   ]);
-  assert.deepEqual(answers.map(({ code, envelope }) => [code, envelope.ok]), [[0, true], [0, true], [0, true]]);
-  const [line, ...others] = answers.map(({ stderr }) => stderr).filter(Boolean);
-  assert.match(line ?? '', STARTING);
-  assert.deepEqual(others, []);
+  for (const { code, stdout } of [opened, ...others]) assert.equal(code, 0, stdout);
+  // Whichever starts the service, the directory of the page is served, and named once.
+  const lines = others.map(({ stderr }) => stderr).filter(Boolean);
+  const isFirst = STARTING.test(opened.stderr);
+  assert.equal(lines.length, isFirst ? 0 : 1);
+  assert.match(isFirst ? opened.stderr : lines[0]!, STARTING);
+  assert.match(opened.stderr, isFirst ? STARTING : SERVING);
+  assert.ok(opened.stderr.includes(` serves ${join(dir, 'site')}`), opened.stderr);
+});
+
+test('a page can be opened while the console is followed, although nothing was served', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, answer, call, start } = await newProject(t);
+  const page = writePage(dir, 'site');
+  const child = start('console', '--follow', '-t', 'local');
+  cleanUp(t, () => child.kill('SIGKILL'));
+  const notes = createInterface(child.stderr)[Symbol.asyncIterator]();
+  assert.match(`${(await withTimeout(notes.next(), timeoutMs, 'The start')).value}\n`, STARTING);
+  const lines = createInterface(child.stdout)[Symbol.asyncIterator]();
+
+  const opened = await answer('open', page, '-t', 'local');
+  assert.equal(opened.code, 0, opened.stdout);
+  assert.match(opened.stderr, SERVING);
+  assert.ok(opened.stderr.includes(` ${join(dir, 'site')},`), opened.stderr);
+  const { value: line } = await withTimeout(lines.next(), timeoutMs, 'The entry');
+  assert.equal(JSON.parse(line as string).text, 'hello');
+  assert.equal((await call('status')).data.serve.dir, join(dir, 'site'));
+  // The directory is only told once.
+  assert.equal((await answer('open', page, '-t', 'local')).stderr, '');
 });
 
 test('--timeout limits the start of the service and the command together', async (t) => {
@@ -962,13 +998,92 @@ test('open a file without a service serves its directory, or that of the configu
   }
 });
 
+test('a service that serves nothing serves the directory of the first file, or the configured one', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, answer, call } = await newProject(t);
+  const page = writePage(dir, join('my site', 'a'));
+  const port = await freePort();
+  for (const [settings, served, path] of [
+    [{ port }, { dir: join(dir, 'my site', 'a'), port, isImplicit: true }, '/page.html'],
+    [{ dir: 'my site', port }, { dir: join(dir, 'my site'), port }, '/a/page.html'],
+  ] as const) {
+    await call('up', '--no-android');
+    // Written once the service runs: the command that asks for the file says how to serve it.
+    writeConfig(dir, { serve: settings });
+    const { envelope, stderr } = await answer('open', page, '-t', 'local');
+    assert.ok(envelope.ok, JSON.stringify(envelope));
+    assert.equal(envelope.data.url, `http://localhost:${port}${path}`);
+    assert.equal(stderr, `The service now serves ${served.dir}, until "cdphone down".\n`);
+    assert.deepEqual((await call('status')).data.serve, served);
+    await call('down');
+    writeConfig(dir, { serve: { port: 0 } });
+  }
+});
+
+test('open does not serve the home directory unless it is named, and says how to do it', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { home, dir, call, failure, servicePid } = await newProject(t);
+  setEnv(t, { HOME: dir, USERPROFILE: dir });
+  const page = writePage(dir, '.', 'at home');
+  writePage(dir, 'site');
+  mkdirSync(join(dir, '.ssh'));
+  writeFileSync(join(dir, '.ssh', 'id'), 'SECRET');
+  const open = ['open', page, '-t', 'local'];
+  const refuses = async (...commands: string[][]) => {
+    const { code, exitCode, message, hint } = await failure(...open);
+    assert.deepEqual([code, exitCode], ['bad_usage', 2]);
+    assert.ok(message.includes(join(dir, 'page.html')), message);
+    const [title = '', ...lines] = hint.split('\n');
+    assert.match(title, /in a directory of its own/);
+    assert.ok(title.includes(`${dir} `), title);
+    assert.deepEqual(lines, commands.map((args) => `  ${commandLine(args)}`));
+  };
+  const name = ['up', '--serve', dir];
+  await refuses(name, open);
+  assert.equal(existsSync(home), false, 'nothing has started');
+
+  await call('devices');
+  await refuses(['down'], name, open);
+  assert.equal((await call('status')).data.serve, null);
+  await call('open', join('site', 'page.html'), '-t', 'local');
+  await refuses(['down'], name, open);
+
+  await call('down');
+  await call(...name);
+  const pid = servicePid();
+  await call(...open);
+  assert.equal(servicePid(), pid);
+  assert.equal((await call('eval', 'fetch("/.ssh/id").then((r) => r.text())', '-t', 'local')).data.value, 'SECRET');
+});
+
+test('a page opened without naming its directory cannot read what is hidden beside it', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, call, failure } = await newProject(t);
+  const page = writePage(dir, 'site');
+  writeFileSync(join(dir, 'site', '.env'), 'SECRET');
+  writeFileSync(join(dir, 'site', 'data.txt'), 'data');
+  const read = async (name: string) => (
+    (await call('eval', `fetch("/${name}").then(async (r) => [r.status, await r.text()])`, '-t', 'local')).data.value
+  );
+  for (const isStarted of [false, true]) {
+    if (isStarted) await call('up');
+    await call('open', page, '-t', 'local');
+    assert.deepEqual(await read('data.txt'), [200, 'data']);
+    assert.deepEqual(await read('.env'), [403, '403 Forbidden']);
+    // Whoever names this directory now expects to get all of it.
+    const { code, message, hint } = await failure('up', '--serve', 'site');
+    assert.equal(code, 'bad_usage');
+    assert.ok(message.endsWith(`${join(dir, 'site')} without what is hidden in it`), message);
+    assert.match(hint, /cdphone down/);
+    assert.equal((await call('up')).data.serve.isImplicit, true);
+    await call('down');
+  }
+});
+
 test('open a file that the running service does not serve gives the commands to type', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { dir, call, failure } = await newProject(t);
-  for (const name of ['site', 'other']) {
-    mkdirSync(join(dir, name));
-    writeFileSync(join(dir, name, 'page.html'), `<title>${name}</title>`);
-  }
+  for (const name of ['site', 'other']) writePage(dir, name);
   const open = ['open', 'other/page.html', '-t', 'local', '--timeout', '60s'];
   /** Checks the advice, then follows it. */
   const follow = async (message: RegExp, between: string[][] = []) => {
@@ -983,14 +1098,16 @@ test('open a file that the running service does not serve gives the commands to 
     await call(...open);
     assert.equal((await call('eval', 'document.title', '-t', 'local')).data.value, 'other');
   };
-  await call('devices');
-  await follow(/^No directory is served/);
-  await call('down');
-  await call('up', '--serve', 'site');
+  await call('open', 'site/page.html', '-t', 'local');
   await follow(/outside the served directory/);
   await call('down');
+  // The devices that were left out stay so.
+  await call('up', '--no-android', '--serve', 'site');
+  await follow(/outside the served directory/, [['up', '--no-android']]);
+  assert.deepEqual((await call('status')).data.drivers, ['local']);
+  await call('down');
   // Without "up --serve", the service would serve the directory of the configuration again.
-  writeConfig(dir, { serve: { dir: 'site' } });
+  writeConfig(dir, { serve: { dir: 'site' }, android: { enabled: false } });
   await follow(/outside the served directory/, [['up', '--serve', join(dir, 'other')]]);
 });
 
@@ -1015,7 +1132,8 @@ test('open takes an address of this PC without http://, unless a file has this n
   }
   // Windows takes the part after the colon for a stream of this file, which is there all the same.
   writeFileSync(join(dir, 'localhost:5173'), '');
-  assert.deepEqual(await place('localhost:5173'), { file: join(dir, 'localhost:5173') });
+  const serveIt = { dir, port: 0, isImplicit: true };
+  assert.deepEqual(await place('localhost:5173'), { file: join(dir, 'localhost:5173'), serve: serveIt });
 });
 
 test('open refuses what is neither a file nor an address', async (t) => {

@@ -219,6 +219,68 @@ test('open a file while nothing is served → bad_usage hinting up --serve', asy
   assert.match(hint, /cdphone up --serve <dir>/);
 });
 
+test('a service that serves nothing serves the first directory that a command proposes, and no other', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { service, ask, call, failure, target, valueOf } = running;
+  const root = tempDir(t);
+  const pageIn = (name: string) => {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'page.html'), `<title>${name}</title>`);
+    return { target, file: join(dir, 'page.html'), serve: { dir, port: 0 }, timeoutMs };
+  };
+  const [first, second] = [pageIn('first'), pageIn('second')];
+
+  for (const serveIt of [{ dir: 1, port: 0 }, { dir: root }, { dir: root, port: 65_536 }, 'www']) {
+    const { code, message } = await failure('open', { ...first, serve: serveIt });
+    assert.deepEqual([code, message.includes('"serve"')], ['bad_usage', true], message);
+  }
+  // A directory that cannot be served leaves the place to the next one.
+  assert.equal((await failure('open', { ...first, serve: { dir: join(root, 'missing'), port: 0 } })).code, 'bad_usage');
+  assert.equal((await call('status')).serve, null);
+
+  const answers = await Promise.all([first, second].map((body) => ask('open', body)));
+  const { serve: served } = await call('status');
+  const chosen = served.dir === first.serve.dir ? 0 : 1;
+  const [accepted, refused] = [answers[chosen]!, answers[1 - chosen]!];
+  assert.ok(accepted.ok, JSON.stringify(accepted));
+  assert.equal(accepted.note, `The service now serves ${served.dir}, until "cdphone down".`);
+  assert.equal(await valueOf('document.title'), ['first', 'second'][chosen]);
+  assert.ok(!refused.ok);
+  assert.deepEqual([refused.error.code, refused.error.details], ['bad_usage', { served: served.dir }]);
+  assert.equal(refused.note, undefined);
+
+  await service.stop();
+  assert.equal(await isTaken(served.port), false);
+});
+
+test('a directory served later is told even when its page does not open, and reaches the phones', async (t) => {
+  const phone = await phoneService(t);
+  if (!phone) return;
+  const { service, fake, ask, call, valueOf } = phone;
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'page.html'), '<title>on the phone</title>');
+  const body = { file: join(dir, 'page.html'), serve: { dir, port: 0 }, timeoutMs };
+  const missing = await ask('open', { ...body, target: 'B' });
+  assert.equal(!missing.ok && missing.error.code, 'target_not_found');
+  assert.match(missing.note ?? '', /^The service now serves /);
+
+  const { serve: { port } } = await call('status');
+  const reverse = `${SERIAL} tcp:${port} tcp:${port}`;
+  // The page would otherwise be asked for before the phone can reach it.
+  assert.deepEqual([...fake.reverses], [reverse]);
+  await call('open', body);
+  assert.equal(await valueOf('document.title'), 'on the phone');
+
+  // Also after a connection that was lost.
+  fake.dropPorts(SERIAL);
+  await call('devices');
+  assert.deepEqual([...fake.reverses], [reverse]);
+  await service.stop();
+  assert.deepEqual([...fake.reverses], []);
+});
+
 test('info returns device and page.webgl2.renderer', async (t) => {
   const running = await localService(t, { local: { backends: ['swiftshader'] } });
   if (!running) return;

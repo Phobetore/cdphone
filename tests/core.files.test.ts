@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { test } from 'node:test';
-import { folderOf, holds } from '../src/core/files.js';
-import { tempDir } from './helpers/system.js';
+import { folderOf, holds, isTooWide } from '../src/core/files.js';
+import { setEnv, tempDir } from './helpers/system.js';
 
 test('a file is in its directory and in those above, however they are written', (t) => {
   const root = tempDir(t);
@@ -39,4 +39,19 @@ test('the directory of a link to a file is where it leads, when this is elsewher
   assert.equal(folderOf(below), site);
   // The file server does not follow a link that leaves its directory.
   assert.equal(folderOf(elsewhere), folderOf(realpathSync.native(page)));
+});
+
+test('the home directory, those above it and the root of a drive are too wide to be served without a word', (t) => {
+  const root = tempDir(t);
+  const [home, other] = [join(root, 'users', 'me'), join(root, 'users', 'you')];
+  for (const dir of [join(home, 'site'), other]) mkdirSync(dir, { recursive: true });
+  symlinkSync(home, join(root, 'link'), 'junction');
+  setEnv(t, { HOME: home, USERPROFILE: home });
+  for (const dir of [home, join(home, 'site', '..'), join(root, 'users'), root, join(root, 'link'), parse(root).root]) {
+    assert.equal(isTooWide(dir), true, dir);
+  }
+  for (const dir of [join(home, 'site'), other]) assert.equal(isTooWide(dir), false, dir);
+  if (process.platform === 'win32') {
+    for (const dir of [home.toUpperCase(), 'Z:\\', '\\\\server\\share\\']) assert.equal(isTooWide(dir), true, dir);
+  }
 });

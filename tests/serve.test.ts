@@ -228,6 +228,49 @@ test('path traversal is refused', async (t) => {
   assert.equal((await send(server.port, '/..name.txt')).body, 'inside');
 });
 
+test('a directory that nobody has named keeps what is hidden in it, except the file that is opened', async (t) => {
+  const { root, server: named } = await serve(t, {
+    'index.html': 'home',
+    'file.name.txt': 'plain',
+    '.env': 'SECRET',
+    '.git/config': 'SECRET',
+    'a/.cache/index.html': 'SECRET',
+    '.draft.html': 'draft',
+    '.store/lib/lib.js': 'lib',
+  });
+  // As some package managers do it.
+  symlinkSync(join(root, '.store', 'lib'), join(root, 'lib'), 'junction');
+  const server = await startStaticServer({ root, port: 0, isImplicit: true });
+  cleanUp(t, () => server.close());
+
+  const secrets = [
+    '/.env', '/%2eenv', '/a/../.env', '/a/..%5c.env', '/.git/config', '/.git', '/a/.cache/', '/a/.cache', '/.missing',
+    // The short names that Windows can give to them.
+    ...(process.platform === 'win32' ? ['/ENV~1', '/GIT~1/config', '/a/CACHE~1/index.html', '/.env::$DATA'] : []),
+  ];
+  for (const path of [...secrets, '/.draft.html']) {
+    const { status, body } = await send(server.port, path);
+    assert.equal(status, 403, path);
+    assert.doesNotMatch(body, /SECRET|draft/, path);
+  }
+  for (const [path, content] of [
+    ['/', 'home'], ['/a/../index.html', 'home'], ['/file.name.txt', 'plain'], ['/lib/lib.js', 'lib'],
+  ] as const) {
+    assert.equal((await send(server.port, path)).body, content, path);
+  }
+
+  const url = server.urlFor(join(root, '.draft.html'));
+  assert.equal(await (await get(url)).text(), 'draft');
+  // What this page needs is beside it, and would be refused.
+  assert.throws(() => server.urlFor(join(root, 'a', '.cache', 'index.html')), (e) => {
+    assert.deepEqual((e as ToolError).details, { served: root });
+    return failsWith('bad_usage', /hidden/)(e);
+  });
+  assert.equal((await send(server.port, '/.env')).status, 403);
+  // Whoever names a directory gets all of it.
+  assert.equal((await send(named.port, '/.env')).body, 'SECRET');
+});
+
 test('a link is followed inside the directory, and refused when it leads out of it', async (t) => {
   const { server, root } = await serve(t, {
     'v2/page.html': 'v2',

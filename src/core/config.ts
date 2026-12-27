@@ -3,7 +3,12 @@ import { join, resolve } from 'node:path';
 import { ToolError } from './errors.js';
 
 export interface Config {
-  serve: { dir: string | null; port: number };
+  serve: {
+    dir: string | null;
+    port: number;
+    /** Set when nobody has named this directory: it is that of a file to open. The configuration file cannot set it. */
+    isImplicit?: boolean;
+  };
   gateway: { basePort: number; metricsOverride: 'ignore' | 'pass' | 'refuse'; raw: boolean };
   local: { enabled: boolean; backends: string[]; chromePath: string | null; headless: boolean };
   android: { enabled: boolean; adbPath: string | null };

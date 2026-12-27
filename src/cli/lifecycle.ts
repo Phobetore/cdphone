@@ -12,6 +12,7 @@ import { realPathOf } from '../core/files.js';
 import {
   cannotWrite, isAlive, isInUse, openStateDir, readState, retryWhileInUse, stateDir, type State,
 } from '../core/state.js';
+import type { Driver } from '../drivers/types.js';
 import { callService } from '../service/client.js';
 import { startedWithout } from '../service/registry.js';
 import type { ServiceStatus } from '../service/server.js';
@@ -163,7 +164,8 @@ async function findService(budget: Budget): Promise<ServiceStatus | undefined> {
  * Refuses the options that the running service does not follow, rather than ignoring them. Gives what it leaves out,
  * which nobody has asked for by name.
  */
-function checkRequest({ serve, drivers }: ServiceStatus, flags: Flags, config: Config): string[] {
+function checkRequest(status: ServiceStatus, flags: Flags, config: Config): string[] {
+  const { serve, drivers } = status;
   const refuse = (what: string) => {
     throw new ToolError('bad_usage', `The service is already running, and ${what}`, {
       hint: 'Run "cdphone down", then this command again.',
@@ -173,13 +175,18 @@ function checkRequest({ serve, drivers }: ServiceStatus, flags: Flags, config: C
   if (flags.serve !== undefined && wanted !== served) {
     refuse(serve ? `serves ${serve.dir}` : 'serves no directory');
   }
+  if (flags.serve !== undefined && serve?.isImplicit) refuse(`serves ${serve.dir} without what is hidden in it`);
   if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this PC');
   if (flags.noAndroid && drivers.includes('android')) refuse('uses the phones');
-  const missing = (['local', 'android'] as const).filter((name) => config[name].enabled && !drivers.includes(name));
-  return missing.map((name) => {
+  return leftOut(status, config).map((name) => {
     const { message, hint } = startedWithout(name);
     return `${message}. ${hint}`;
   });
+}
+
+/** What the running service does not look at, although the configuration asks for it. */
+export function leftOut({ drivers }: ServiceStatus, config: Config): Driver['name'][] {
+  return (['local', 'android'] as const).filter((name) => config[name].enabled && !drivers.includes(name));
 }
 
 async function startHere({ config, cwd, budget }: Start): Promise<Started> {

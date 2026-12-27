@@ -4,6 +4,7 @@ import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
+import { LAST_PORT } from '../core/ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
@@ -19,7 +20,12 @@ export interface Call {
   signal: AbortSignal;
   /** To be told the target of the command as soon as it is known. */
   noteTarget(id: string): void;
+  /** To tell the user something besides the result, even when the command fails. */
+  note(message: string): void;
 }
+
+/** A directory to serve, and how. */
+export type ToServe = Config['serve'] & { dir: string };
 
 /** Gives the "data" of the answer. */
 export type Command = (body: Body, call: Call) => Promise<unknown>;
@@ -29,7 +35,8 @@ export interface CommandContext {
   /** Where the relative paths start. */
   cwd: string;
   registry: Registry;
-  files: StaticServer | undefined;
+  /** Gives the file server. When there is none, starts it on the given directory, if any. */
+  serve(wanted: ToServe | undefined, call: Call): Promise<StaticServer | undefined>;
   listTargets(): ListedTarget[];
   pageOf(id: string): CurrentPage;
   isStopping(): boolean;
@@ -57,6 +64,11 @@ const isLimit = (v: unknown): v is number => isNumber(v) && v > 0;
 const isDuration = (v: unknown): v is number => isNumber(v) && v >= 0;
 const isPoint = (v: unknown): v is [number, number] => Array.isArray(v) && v.length === 2 && v.every(isNumber);
 const isCondition = (v: unknown): v is string | boolean => isText(v) || isFlag(v);
+const isToServe = (v: unknown): v is ToServe => {
+  if (typeof v !== 'object' || v === null) return false;
+  const { dir, port } = v as Body;
+  return isText(dir) && Number.isInteger(port) && Number(port) >= 0 && Number(port) <= LAST_PORT;
+};
 const isSource = (v: unknown): v is 'page' | 'screen' => v === 'page' || v === 'screen';
 
 const GESTURES: { [K in Gesture['kind']]: Record<string, (v: unknown) => boolean> } = {
@@ -80,7 +92,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
 
   return {
     open: async (body, call) => {
-      const url = addressOf(body, ctx);
+      const url = await addressOf(body, call, ctx);
       const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
       return onTarget('open', body, call, ({ handle, page, budget }) => page.open(handle, url, waitFor, budget));
     },
@@ -269,7 +281,7 @@ async function capture(handle: TargetHandle, budget: Budget, take: () => Promise
   throw new ToolError('device_locked', `The screen of ${handle.descriptor.id} is locked or off: it gives no image`);
 }
 
-function addressOf(body: Body, { cwd, files }: CommandContext): string {
+async function addressOf(body: Body, call: Call, { cwd, serve }: CommandContext): Promise<string> {
   const url = read(body, 'url', isText, 'an address');
   const file = read(body, 'file', isText, 'the path of a file');
   if (url !== undefined && file !== undefined) {
@@ -277,6 +289,8 @@ function addressOf(body: Body, { cwd, files }: CommandContext): string {
   }
   if (url !== undefined) return url;
   if (file === undefined) throw missing('url');
+  const wanted = read(body, 'serve', isToServe, 'a directory and a port');
+  const files = await serve(wanted && { ...wanted, dir: resolve(cwd, wanted.dir) }, call);
   if (files) return files.urlFor(resolve(cwd, file));
   throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
     hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a directory that contains this file.',

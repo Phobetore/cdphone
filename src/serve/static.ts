@@ -1,17 +1,36 @@
 import { existsSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
 import { listenOnLocalhost } from '../core/ports.js';
 
-export interface StaticServer { port: number; root: string; urlFor(filePath: string): string; close(): Promise<void> }
+export interface StaticServer {
+  port: number;
+  root: string;
+  isImplicit: boolean;
+  urlFor(filePath: string): string;
+  close(): Promise<void>;
+}
+
+interface StaticOptions {
+  root: string;
+  /** 0 lets the system choose a free port. */
+  port: number;
+  /**
+   * Whether the directory is only that of a file to open. The user may not think of what else it holds, so what is
+   * hidden there, such as .env or .git, is refused.
+   */
+  isImplicit?: boolean;
+}
 
 const LOCAL_NAME = /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
 const PING_PATH = '/__cdphone/ping';
 const ICON_PATH = '/favicon.ico';
+/** A name that starts with a dot, or that can be the short one that Windows gives to it, as ENV~1 to .env. */
+const HIDDEN = process.platform === 'win32' ? /^\.(?!\.?$)|~\d/ : /^\.(?!\.?$)/;
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -51,8 +70,8 @@ class Refusal extends Error {
   }
 }
 
-/** Serves the files of a directory to this PC only. Port 0 lets the system choose a free port. */
-export async function startStaticServer(opts: { root: string; port: number }): Promise<StaticServer> {
+/** Serves the files of a directory to this PC only. */
+export async function startStaticServer({ isImplicit = false, ...opts }: StaticOptions): Promise<StaticServer> {
   const root = resolve(opts.root);
   const stats = await stat(root).catch(() => undefined);
   if (!stats?.isDirectory()) {
@@ -61,14 +80,24 @@ export async function startStaticServer(opts: { root: string; port: number }): P
     });
   }
 
+  /** What the user has opened by name, which is no secret. */
+  const opened = new Set<string>();
+  const isSecret = (path: string) => isImplicit && isHidden(path) && !opened.has(path);
   const server = createServer((req, res) => {
-    answer(root, req, res).catch((e: unknown) => fail(res, e));
+    answer(root, isSecret, req, res).catch((e: unknown) => fail(res, e));
   });
   const port = await listenOnLocalhost(server, opts.port);
   return {
     port,
     root,
-    urlFor: (filePath) => `http://localhost:${port}/${encodePath(servedPath(root, filePath))}`,
+    isImplicit,
+    urlFor: (filePath) => {
+      const path = servedPath(root, filePath);
+      // The page would open without the files that are beside it.
+      if (isSecret(dirname(path))) throw notServed(`${filePath} is in a hidden part of the served directory`, root);
+      opened.add(path);
+      return `http://localhost:${port}/${encodePath(path)}`;
+    },
     close: () => new Promise((done) => {
       server.close(() => done());
       server.closeAllConnections();
@@ -76,7 +105,12 @@ export async function startStaticServer(opts: { root: string; port: number }): P
   };
 }
 
-async function answer(root: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function answer(
+  root: string,
+  isSecret: (path: string) => boolean,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
   res.setHeader('cache-control', 'no-store');
   // Any page can otherwise load a script from here, and read what it holds. The pages of localhost are the same site.
   res.setHeader('cross-origin-resource-policy', 'same-site');
@@ -94,6 +128,8 @@ async function answer(root: string, req: IncomingMessage, res: ServerResponse): 
   }
 
   let path = join(root, decode(address));
+  // Only as it is asked for: a link can lead to a hidden directory, as those of some package managers do.
+  if (isSecret(relative(root, path))) throw new Refusal(403);
   let found = await locate(root, path);
   if (found.stats.isDirectory()) {
     const name = relative(root, path);
@@ -173,16 +209,23 @@ function servedPath(root: string, filePath: string): string {
   const file = resolve(filePath);
   const realFile = realPathOf(file);
   const realRoot = realPathOf(root);
-  if (!isInside(realRoot, realFile)) {
-    throw new ToolError('bad_usage', `${realFile} is outside the served directory ${root}`, {
-      hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a parent directory that contains this file.',
-      details: { served: root },
-    });
-  }
+  if (!isInside(realRoot, realFile)) throw notServed(`${realFile} is outside the served directory`, root);
   if (!existsSync(file)) {
     throw new ToolError('bad_usage', `File not found: ${file}`, { hint: 'Check the path of this file.' });
   }
   return isInside(root, file) ? relative(root, file) : relative(realRoot, realFile);
+}
+
+function notServed(problem: string, root: string): ToolError {
+  return new ToolError('bad_usage', `${problem} ${root}`, {
+    hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a parent directory that contains this file.',
+    details: { served: root },
+  });
+}
+
+/** Whether a path, which starts from the served directory, goes through a hidden name. */
+function isHidden(path: string): boolean {
+  return path.split(sep).some((name) => HIDDEN.test(name));
 }
 
 function encodePath(path: string): string {

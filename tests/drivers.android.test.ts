@@ -353,6 +353,43 @@ test('first sight saves stay_on_while_plugged_in, sets stayon usb, adds reverse;
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
 });
 
+test('a port added later is opened at once on the phones that are there, then on those that come', async () => {
+  const { fake, driver } = setUp({ [SERIAL]: {}, B: {}, C: { state: 'unauthorized' } }, { reversePorts: [] });
+  const slow = slowAdb(fake);
+  await driver.scan();
+  fake.unplug('B');
+  await driver.scan();
+  await driver.reverse?.(4780);
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:4780 tcp:4780`]);
+  fake.replug('B');
+  await driver.scan();
+  assert.deepEqual([...fake.reverses].sort(), ['B', SERIAL].map((serial) => `${serial} tcp:4780 tcp:4780`));
+
+  // A stop during the opening does not leave the port behind.
+  const late = createAndroidDriver({ adb: new Adb(slow.exec, 5000), reversePorts: [] });
+  await driver.stop();
+  await late.scan();
+  slow.hold('reverse tcp:4781');
+  const opened = late.reverse?.(4781);
+  const stopped = late.stop();
+  slow.release();
+  await Promise.all([opened, stopped]);
+  assert.deepEqual([...fake.reverses], []);
+});
+
+test('a phone that refuses a port added later says so at the next look', async (t) => {
+  const port = await versionPort(t, {});
+  const { fake, driver } = setUp(
+    { [SERIAL]: { sockets: { [CHROME]: port }, takenPorts: [4780] } }, { reversePorts: [] },
+  );
+  await driver.scan();
+  await driver.reverse?.(4780);
+  const { devices: [device] } = await driver.scan();
+  assert.equal(device?.state, 'ready');
+  assert.match(device?.hint ?? '', /cannot reach port 4780/);
+  assert.equal(fake.reverses.size, 0);
+});
+
 test('the setting is saved before it is changed', async () => {
   const fake = new FakeAdb({ [SERIAL]: { stayOn: '1' } });
   const valuesWhenSaved: (string | undefined)[] = [];
