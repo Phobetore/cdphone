@@ -5,7 +5,7 @@ import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
-import { removalOf } from '../drivers/reverse-ports.js';
+import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
@@ -57,8 +57,6 @@ const SLOW_CAPTURE_MS = 2000;
 /** How long a command that failed waits to know whether its phone is still there. */
 const CHECK_LIMIT_MS = 3000;
 const CHECK_INTERVAL_MS = 200;
-/** The addresses of localhost that adb tries, to reach a server of this PC. */
-const ADB_HOSTS = process.platform === 'win32' ? ['127.0.0.1'] : ['127.0.0.1', '::1'];
 /** What a command can fail with when its phone has just been unplugged. */
 const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found'];
 
@@ -355,15 +353,9 @@ async function explainLocal(error: ToolError, port: number, serial: string | und
       details,
     });
   }
-  if (serial === undefined || hosts.some((host) => ADB_HOSTS.includes(host))) return error;
-  const reason = `the server on port ${port} of this PC only listens on ::1, which the "adb reverse" already set for `
-    + 'this port does not reach';
-  return new ToolError(code, `${message}, as ${reason}`, {
-    hint: `Run "${removalOf(serial, port)}", then this command again: cdphone then opens the port itself, and reaches `
-      + '::1 too. Or start the server on 127.0.0.1.',
-    retryable,
-    details,
-  });
+  const missed = serial === undefined ? undefined : missedByAdb(serial, port, hosts);
+  if (!missed) return error;
+  return new ToolError(code, `${message}, as ${missed.reason}`, { hint: missed.hint, retryable, details });
 }
 
 /** A property of the body, which may be absent. */

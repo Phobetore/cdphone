@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -18,7 +19,7 @@ import { chromeOrSkip, listTabs, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { newProject } from './helpers/cli.js';
 import { FakeAdb, type FakePhone } from './helpers/fake-adb.js';
-import { freePort } from './helpers/network.js';
+import { freePort, hasIpv6 } from './helpers/network.js';
 import { html, serve } from './helpers/page.js';
 import { PHONE, phoneService, SERIAL } from './helpers/service.js';
 import { setEnv, tempDir } from './helpers/system.js';
@@ -628,6 +629,40 @@ test('a port of android.reversePorts without any server is told, and nothing is 
   // The browser of this PC does not need them.
   const pc = fakeService({ devices: [[PC]], targets: [targetOf('local:default')] });
   assert.doesNotMatch((await portsWith(silent, { target: 'local', call: pc.call })).detail, /Nothing answers/);
+});
+
+test('a server on ::1 only, behind an adb reverse set by hand: doctor says how to reach it, and nothing is red', {
+  skip: !hasIpv6 && 'this computer has no ::1',
+}, async (t) => {
+  const port = await freePort();
+  const site = createServer((_req, res) => { res.end(); });
+  cleanUp(t, () => {
+    site.close();
+    site.closeAllConnections();
+  });
+  await new Promise<void>((resolve) => { site.listen(port, '::1', resolve); });
+  const fake = new FakeAdb({ [SERIAL]: FINE, [OTHER]: FINE });
+  const examinePorts = async () => {
+    const { of, red, exitCode } = await examine({}, {
+      ...fakeService({ devices: [[ready(), ready(OTHER)]], targets: [targetOf(PHONE), targetOf(`${OTHER}:chrome`)] }),
+      adb: new Adb(fake.exec, 5000), config: { android: { reversePorts: [port] } },
+    });
+    assert.deepEqual([red, exitCode], [[], 0]);
+    return of('ports');
+  };
+
+  // The port of the other phone leads to cdphone, which reaches ::1.
+  fake.reverses.add(`${OTHER} tcp:${port} tcp:${port + 1}`);
+  assert.doesNotMatch((await examinePorts()).detail, /::1|Nothing answers/);
+  fake.reverses.add(`${SERIAL} tcp:${port} tcp:${port}`);
+  const { ok: isOk, detail, hint } = await examinePorts();
+  assert.deepEqual([isOk, hint], [true, undefined]);
+  // Elsewhere, adb also tries ::1.
+  if (process.platform !== 'win32') return assert.doesNotMatch(detail, /::1/);
+  assert.match(detail, new RegExp(`\\. On ${SERIAL}, the server on port ${port} of this PC only listens on ::1, `));
+  assert.ok(detail.includes(`Run "adb -s ${SERIAL} reverse --remove tcp:${port}"`), detail);
+  assert.match(detail, /start the server on 127\.0\.0\.1/);
+  assert.ok(!detail.includes(`-s ${OTHER}`), detail);
 });
 
 test('a browser of this PC that is missing is told, and is only red when it is needed', async () => {

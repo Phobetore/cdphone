@@ -2,6 +2,8 @@ import type { Adb } from '../adb/adb.js';
 import { ToolError, toToolError } from '../core/errors.js';
 
 const RETRY_DELAY_MS = 10_000;
+/** The addresses of localhost that adb tries, to reach a server of this PC. */
+const ADB_HOSTS = process.platform === 'win32' ? ['127.0.0.1'] : ['127.0.0.1', '::1'];
 
 interface Options {
   adb: Adb;
@@ -171,8 +173,26 @@ export class ReversePorts {
 }
 
 /** The command that closes a port of the phone, for the user to type. */
-export function removalOf(serial: string, port: number): string {
+function removalOf(serial: string, port: number): string {
   return `adb -s ${serial} reverse --remove tcp:${port}`;
+}
+
+/**
+ * Why adb does not reach a server of this PC through a port that another tool has opened on the phone, and what to do.
+ * Undefined when it does, or when there is no server. "hosts" are the addresses of localhost where the server answers.
+ */
+export function missedByAdb(
+  serial: string,
+  port: number,
+  hosts: string[],
+): { reason: string; hint: string } | undefined {
+  if (hosts.length === 0 || hosts.some((host) => ADB_HOSTS.includes(host))) return undefined;
+  return {
+    reason: `the server on port ${port} of this PC only listens on ::1, which the "adb reverse" already set for this `
+      + 'port does not reach',
+    hint: `Run "${removalOf(serial, port)}", then this command again: cdphone then opens the port itself, and reaches `
+      + '::1 too. Or start the server on 127.0.0.1.',
+  };
 }
 
 /** Whether the phone itself does not answer. The other problems are those of one port. */

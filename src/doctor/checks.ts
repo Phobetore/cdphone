@@ -6,12 +6,13 @@ import { activateTarget, closeTarget, listTargets, newTarget } from '../cdp/http
 import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
-import { isTaken } from '../core/ports.js';
+import { answeringHosts } from '../core/ports.js';
 import { readPorts, stateDir } from '../core/state.js';
 import {
   isWebView, isWebViewSocket, notReady, NOTICE_LIMIT_MS, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
 import { findChrome } from '../drivers/local-chrome.js';
+import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { DeviceStatus } from '../drivers/types.js';
 import { PageSession } from '../pages/page-session.js';
 import type { callService } from '../service/client.js';
@@ -133,7 +134,7 @@ class Examination {
     this.#noteBrowserOfPc();
     await this.#check('service', () => this.#askService());
     await this.#check('ports', () => this.#checkPorts());
-    await this.#noteSilentPorts();
+    await this.#noteReversePorts();
     // First, because a page that cannot compute cannot reach anything either.
     await this.#check('page_eval', () => this.#evaluate());
     await this.#check('serve_reachable', () => this.#reachFiles());
@@ -330,16 +331,42 @@ class Examination {
     });
   }
 
-  /** A server that is not started is no problem for cdphone, but the pages of the phone then get nothing from it. */
-  async #noteSilentPorts(): Promise<void> {
-    const { reversePorts } = this.ctx.config.android;
+  /**
+   * Tells which servers of this PC the pages of the phones cannot reach through android.reversePorts. A server that is
+   * not started, or a port opened by another tool, is no problem of cdphone itself.
+   */
+  async #noteReversePorts(): Promise<void> {
     if (this.#isOnPc) return;
-    const answers = await Promise.all(reversePorts.map(isTaken));
-    const silent = reversePorts.filter((_, i) => !answers[i]);
-    if (silent.length === 0) return;
-    this.#results.get('ports')!.detail += `. Nothing answers on port${silent.length > 1 ? 's' : ''} `
-      + `${silent.join(', ')} of this PC, which android.reversePorts opens on the phones: start the server if a page `
-      + 'needs it';
+    const { reversePorts } = this.ctx.config.android;
+    const hosts = await Promise.all(reversePorts.map(answeringHosts));
+    const silent = reversePorts.filter((_, i) => hosts[i]!.length === 0);
+    const notes = silent.length === 0 ? [] : [
+      `Nothing answers on port${silent.length > 1 ? 's' : ''} ${silent.join(', ')} of this PC, which `
+        + 'android.reversePorts opens on the phones: start the server if a page needs it',
+    ];
+    for (const serial of this.#serials) {
+      const missed = reversePorts.flatMap((port, i) => {
+        const problem = missedByAdb(serial, port, hosts[i]!);
+        return problem ? [{ port, ...problem }] : [];
+      });
+      if (missed.length === 0) continue;
+      const opened = await this.#openedOn(serial);
+      for (const { port, reason, hint } of missed) {
+        // cdphone makes it lead to another port, from where it reaches the server.
+        if (opened.get(port) === `tcp:${port}`) notes.push(`On ${serial}, ${reason}. ${hint}`);
+      }
+    }
+    if (notes.length > 0) this.#results.get('ports')!.detail += `. ${notes.join('. ')}`;
+  }
+
+  /** Where the ports of a phone lead. None when it does not tell. */
+  async #openedOn(serial: string): Promise<Map<number, string>> {
+    try {
+      const { left, step } = this.#budget;
+      return await withTimeout(this.#adb.listReverses(serial), left, step);
+    } catch {
+      return new Map();
+    }
   }
 
   /** The targets whose page is checked. */
