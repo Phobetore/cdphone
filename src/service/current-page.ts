@@ -95,6 +95,8 @@ export class CurrentPage {
     try {
       if (live) await live.bringToFront({ timeoutMs: budget.left, signal: budget.signal });
       return await work(page);
+    } catch (e) {
+      throw await this.#explain(e, page, handle, budget);
     } finally {
       end();
     }
@@ -110,8 +112,12 @@ export class CurrentPage {
     return this.#inTurn(budget, async () => {
       const { page, isLoading } = await this.#pageToLoad(handle, url, budget);
       const limits = () => ({ waitFor, timeoutMs: budget.left, signal: budget.signal });
-      const arrival = (isLoading && await page.awaitLoad(url, limits())) || await page.navigate(url, limits());
-      return { ...arrival, status: await statusOf(page, budget) };
+      try {
+        const arrival = (isLoading && await page.awaitLoad(url, limits())) || await page.navigate(url, limits());
+        return { ...arrival, status: await statusOf(page, budget) };
+      } catch (e) {
+        throw await this.#explain(e, page, handle, budget);
+      }
     });
   }
 
@@ -192,9 +198,29 @@ export class CurrentPage {
   /** A connection lost for a moment leaves the tab where it was. */
   async #returnToTab(handle: TargetHandle, budget: Budget): Promise<PageSession | undefined> {
     if (!this.#tab || this.#session?.crashed) return undefined;
-    const { id } = this.#tab;
-    const tab = (await listTabs(handle, budget)).find((known) => known.id === id);
+    const tab = await this.#findTab(handle, budget);
     return tab && this.#attach(tab, budget);
+  }
+
+  /** The tab in use, as the browser lists it now, or undefined when it is no longer there. */
+  async #findTab(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo | undefined> {
+    return (await listTabs(handle, budget)).find(({ id }) => id === this.#tab?.id);
+  }
+
+  /**
+   * What to say of a command that has failed. When the opened page is closed meanwhile, it only fails with a lost
+   * connection, where the next command would say that the page, or its browser, is gone.
+   */
+  async #explain(failure: unknown, page: PageSession, handle: TargetHandle, budget: Budget): Promise<unknown> {
+    const isLost = toToolError(failure).code === 'browser_not_running';
+    if (!isLost || !this.#isOpened || page !== this.#session) return failure;
+    try {
+      const { left, signal } = budget;
+      const look = new Budget('Looking for the page', Math.min(PROBE_LIMIT_MS, left), { signal });
+      return await this.#findTab(handle, look) ? failure : goneFrom(handle.descriptor.id);
+    } catch (e) {
+      return toToolError(e).code === 'browser_not_running' ? e : failure;
+    }
   }
 
   async #returnToOpened(handle: TargetHandle, budget: Budget): Promise<PageSession> {
@@ -206,9 +232,7 @@ export class CurrentPage {
     }
     const page = await this.#returnToTab(handle, budget);
     if (page) return page;
-    throw new ToolError('browser_not_running', `The page opened on ${id} is no longer there`, {
-      hint: isWebView(id) ? WEBVIEW_PAGE_GONE : PAGE_GONE,
-    });
+    throw goneFrom(id);
   }
 
   async #attachToFirst(handle: TargetHandle, budget: Budget): Promise<PageSession> {
@@ -321,6 +345,12 @@ function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
 async function listTabs(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo[]> {
   const targets = await listTargets(await baseOf(handle, budget), budget.left, budget.signal);
   return targets.filter(({ type }) => type === 'page');
+}
+
+function goneFrom(id: string): ToolError {
+  return new ToolError('browser_not_running', `The page opened on ${id} is no longer there`, {
+    hint: isWebView(id) ? WEBVIEW_PAGE_GONE : PAGE_GONE,
+  });
 }
 
 function crashedOn(id: string): ToolError {

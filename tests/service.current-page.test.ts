@@ -6,6 +6,7 @@ import { Budget } from '../src/core/budget.js';
 import { ToolError } from '../src/core/errors.js';
 import type { TargetHandle } from '../src/drivers/types.js';
 import { openOnDevice } from '../src/gateway/gateway.js';
+import type { PageSession } from '../src/pages/page-session.js';
 import { CurrentPage } from '../src/service/current-page.js';
 import { sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
@@ -121,6 +122,60 @@ test('once the page has crashed, a browser that no longer answers is told in its
   await assert.rejects(page.use(handle, new Budget('It', 5000), nothing), failsWith('page_crashed'));
   isGone = true;
   await assert.rejects(page.use(handle, new Budget('It', 5000), nothing), failsWith('browser_not_running', /502/));
+});
+
+test('a page that is closed during a command is told as such, and not as a lost connection', async (t) => {
+  const evaluate = (session: PageSession) => session.evaluate('1', { timeoutMs: 5000 });
+  const gone = /^The page opened on E:\S+ is no longer there$/;
+  const lost = /: the connection to the page is closed/;
+  for (const [id, end, method, message, hint] of [
+    ['E:chrome', 'closed', 'Page.bringToFront', gone, /^(?!.*application).*"cdphone open/],
+    ['E:chrome', 'closed', 'Runtime.evaluate', gone, /^(?!.*application).*"cdphone open/],
+    ['E:chrome', 'closed', 'Page.navigate', gone, /^(?!.*application).*"cdphone open/],
+    ['E:webview:com.example', 'closed', 'Runtime.evaluate', gone, /application/],
+    // The tab is still there: the same command can succeed the next time.
+    ['E:chrome', 'cut off', 'Runtime.evaluate', lost, /run the command again/],
+    // Nothing tells what has become of the tab.
+    ['E:chrome', 'closed with its browser', 'Runtime.evaluate', /502/, /^Open Chrome/],
+    ['E:chrome', 'mute', 'Runtime.evaluate', lost, /run the command again/],
+  ] as const) {
+    let isEnding = false;
+    let hasEnded = false;
+    const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+      const { id, method: asked } = JSON.parse(String(data)) as { id: number; method: string };
+      if (isEnding && asked === method) {
+        hasEnded = true;
+        socket.terminate();
+        return;
+      }
+      // The first page fails to load, which is enough for its tab to be the one in use.
+      const result = { errorText: 'net::ERR_FAILED', result: { type: 'number', value: 1 } };
+      socket.send(JSON.stringify({ id, result }));
+    }));
+    const tab = JSON.stringify({ id: 'tab', type: 'page', url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}` });
+    const browser = await serve(t, {
+      '/json/new?about%3Ablank': tab,
+      '/json/list': (_req, res) => {
+        if (!hasEnded || end === 'cut off') res.end(`[${tab}]`);
+        else if (end === 'closed') res.end('[]');
+        else if (end === 'closed with its browser') res.writeHead(502).end();
+      },
+    });
+    const handle = { descriptor: { id }, cdpBase: async () => browser } as unknown as TargetHandle;
+    const page = new CurrentPage(() => {});
+    cleanUp(t, () => page.release());
+    const open = () => page.open(handle, url, undefined, new Budget('It', 60_000));
+    const use = () => page.use(handle, new Budget('It', 60_000), evaluate);
+    await assert.rejects(open(), failsWith('navigation_failed'));
+    assert.equal((await use()).value, 1);
+    isEnding = true;
+    const started = Date.now();
+    await assert.rejects(method === 'Page.navigate' ? open() : use(), (e: ToolError) => {
+      assert.match(e.hint, hint, `${end} at ${method}`);
+      return failsWith('browser_not_running', message)(e);
+    });
+    assert.ok(Date.now() - started < 10_000, `${end} at ${method}`);
+  }
 });
 
 test('what the page said before a lost connection is told once, and nothing from that instant is lost', async (t) => {
