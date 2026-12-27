@@ -64,7 +64,7 @@ export async function webglChrome(t: Cleanable & Skippable): Promise<LaunchedChr
   return chrome;
 }
 
-after(async () => {
+cleanUp({ after }, async () => {
   const chrome = await shared?.catch(() => undefined);
   await chrome?.kill();
 });
