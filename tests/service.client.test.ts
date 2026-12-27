@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { test, type TestContext } from 'node:test';
@@ -113,15 +114,24 @@ test('the service runs in a process of its own until shutdown', async (t) => {
   assert.equal(await readState(), null);
 });
 
-test('a signal stops the service cleanly', { skip: process.platform === 'win32' && 'no signals' }, async (t) => {
+test('a signal stops the service cleanly, even when it comes again', {
+  skip: process.platform === 'win32' && 'no signals',
+}, async (t) => {
   const home = tempDir(t);
   setEnv(t, { CDPHONE_HOME: home });
-  const { child, ended } = spawnService(t, JSON.stringify({ config: await testConfig(undefined), cwd: home }));
+  const { child, ended, log } = spawnService(t, JSON.stringify({ config: await testConfig(undefined), cwd: home }));
   await whenReady();
+  // A request that never ends makes the service take a second to stop.
+  const request = connect((await readState())!.controlPort, '127.0.0.1').on('error', () => {});
+  cleanUp(t, () => request.destroy());
+  request.write('POST /v1/status HTTP/1.1\r\n');
+  await once(request, 'connect');
   child.kill('SIGTERM');
-  const { code, stderr } = await ended;
-  assert.equal(code, 0);
-  assert.match(stderr, /stopping on SIGTERM/);
+  for (const deadline = Date.now() + timeoutMs; !log().includes('stopping on SIGTERM'); await sleep(5)) {
+    assert.ok(Date.now() < deadline, 'the signal was ignored');
+  }
+  child.kill('SIGTERM');
+  assert.equal((await ended).code, 0);
   assert.equal(await readState(), null);
 });
 

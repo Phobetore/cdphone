@@ -22,7 +22,9 @@ export async function launchService(
     starting.then((service) => service.stop()).catch(() => {});
   };
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) {
-    process.once(signal, () => stop(`on ${signal}`));
+    // Not only the first time: by default, a second Ctrl-C would end the process before it has stopped the browser and
+    // given the phones their settings back.
+    process.on(signal, () => stop(`on ${signal}`));
   }
   abandoned?.addEventListener('abort', () => stop(`because ${abandoned.reason}`));
   const service = await starting;
