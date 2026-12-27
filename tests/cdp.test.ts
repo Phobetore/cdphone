@@ -377,8 +377,11 @@ test('launchChrome applies the backend, and kill stops the process and removes t
 
 const withShell = { skip: process.platform === 'win32' && 'needs a browser made of a shell script' };
 
-/** Launches a script that stands in for a browser. It first runs these lines, which can use its own directory. */
-async function launchScript(t: TestContext, ...lines: string[]) {
+/**
+ * Launches a script that stands in for a browser. It first runs these lines, which can use its own directory, then
+ * gives this port as its own.
+ */
+async function launchScript(t: TestContext, lines: string[], port = 1) {
   const profileRoot = tempDir(t);
   const chromePath = join(profileRoot, 'browser');
   writeFileSync(chromePath, [
@@ -386,7 +389,7 @@ async function launchScript(t: TestContext, ...lines: string[]) {
     `cd '${profileRoot}'`,
     ...lines,
     'for option; do case $option in --user-data-dir=*) profile=${option#*=};; esac; done',
-    'printf "1\\n/devtools/browser/0" > "$profile/DevToolsActivePort"',
+    `printf "${port}\\n/devtools/browser/0" > "$profile/DevToolsActivePort"`,
     'exec sleep 1000',
   ].join('\n'), { mode: 0o755 });
   const chrome = await launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot });
@@ -394,11 +397,11 @@ async function launchScript(t: TestContext, ...lines: string[]) {
   const helper = Number(readFileSync(join(profileRoot, 'helper'), 'utf8'));
   cleanUp(t, () => { if (isRunning(helper)) process.kill(helper, 'SIGKILL'); });
   assert.ok(isRunning(helper));
-  return { chrome, helper };
+  return { chrome, helper, profileRoot };
 }
 
 test('kill also ends the processes that the browser has started', withShell, async (t) => {
-  const { chrome, helper } = await launchScript(t, 'sleep 1000 &', 'echo $! > helper');
+  const { chrome, helper } = await launchScript(t, ['sleep 1000 &', 'echo $! > helper']);
   await chrome.kill();
   assert.ok(await stopsWithin(helper, 5000));
 });
@@ -410,7 +413,7 @@ test('after kill, a program that the browser leaves behind holds nothing of this
   const start = 'const { spawn } = require("node:child_process"); '
     + 'const child = spawn("sleep", ["1000"], { detached: true, stdio: ["ignore", "ignore", "inherit"] }); '
     + 'child.unref(); console.log(child.pid);';
-  const { chrome, helper } = await launchScript(t, `'${process.execPath}' -e '${start}' > helper`);
+  const { chrome, helper } = await launchScript(t, [`'${process.execPath}' -e '${start}' > helper`]);
   assert.equal(pipes(), before + 1);
   await chrome.kill();
   assert.ok(isRunning(helper));
@@ -453,6 +456,19 @@ test('sweepOrphanBrowsers closes a forgotten browser and removes its profile', a
   assert.equal(await sweepOrphanBrowsers(profileRoot, 100_000), 1);
   assert.ok(await stopsWithin(pid, 5000));
   await profilesAreGone(profileRoot);
+});
+
+test('sweepOrphanBrowsers also ends the processes that the browser has started', withShell, async (t) => {
+  const port = await fakeBrowser(t, (socket) => {
+    socket.on('message', async (data) => {
+      const { id } = JSON.parse(String(data)) as { id: number };
+      socket.send(JSON.stringify({ id, result: { processInfo: [{ type: 'browser', id: chrome.pid }] } }));
+      if (await stopsWithin(chrome.pid, 5000)) socket.terminate();
+    });
+  });
+  const { chrome, helper, profileRoot } = await launchScript(t, ['sleep 1000 &', 'echo $! > helper'], port);
+  assert.equal(await sweepOrphanBrowsers(profileRoot), 1);
+  assert.ok(await stopsWithin(helper, 5000));
 });
 
 test('sweepOrphanBrowsers stops a browser that disconnects when told to close, but never exits', async (t) => {
