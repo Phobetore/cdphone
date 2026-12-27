@@ -11,7 +11,7 @@ export interface Config {
   };
   gateway: { basePort: number; metricsOverride: 'ignore' | 'pass' | 'refuse'; raw: boolean };
   local: { enabled: boolean; backends: string[]; chromePath: string | null; headless: boolean };
-  android: { enabled: boolean; adbPath: string | null };
+  android: { enabled: boolean; adbPath: string | null; reversePorts: number[] };
   aliases: Record<string, string>;
   trials: { dir: string | null };
   timeouts: { commandMs: number; openMs: number; upMs: number; adbMs: number };
@@ -26,7 +26,7 @@ export const DEFAULTS: Config = {
   serve: { dir: null, port: 4780 },
   gateway: { basePort: 9222, metricsOverride: 'ignore', raw: false },
   local: { enabled: true, backends: ['default'], chromePath: null, headless: true },
-  android: { enabled: true, adbPath: null },
+  android: { enabled: true, adbPath: null, reversePorts: [] },
   aliases: {},
   trials: { dir: null },
   timeouts: { commandMs: 30_000, openMs: 30_000, upMs: 20_000, adbMs: 10_000 },
@@ -75,7 +75,14 @@ const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
     chromePath: path,
     headless: flag,
   },
-  android: { enabled: flag, adbPath: path },
+  android: {
+    enabled: flag,
+    adbPath: path,
+    reversePorts: {
+      expected: 'a list of ports from 1 to 65535',
+      accepts: (v) => Array.isArray(v) && v.every(integerFrom(1, 65_535)),
+    },
+  },
   trials: { dir: path },
   timeouts: { commandMs: milliseconds, openMs: milliseconds, upMs: milliseconds, adbMs: milliseconds },
 };

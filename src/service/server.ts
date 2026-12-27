@@ -187,6 +187,7 @@ class Service implements RunningService {
   }
 
   async start(): Promise<void> {
+    await this.#openConfiguredPorts();
     await this.#refresh(FIRST_REFRESH_LIMIT_MS);
     this.controlPort = await listenOnLocalhost(this.#server, 0);
     const { token, controlPort } = this;
@@ -286,6 +287,14 @@ class Service implements RunningService {
     });
     this.#serving = files.catch(() => {});
     return files;
+  }
+
+  async #openConfiguredPorts(): Promise<void> {
+    const { drivers, config: { android: { reversePorts } } } = this.opts;
+    for (const driver of drivers) {
+      if (!driver.reverse) continue;
+      for (const port of reversePorts) await driver.reverse(port, await this.#portForPhones(port));
+    }
   }
 
   async #portForPhones(port: number): Promise<number> {

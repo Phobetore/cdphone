@@ -6,6 +6,7 @@ import { activateTarget, closeTarget, listTargets, newTarget } from '../cdp/http
 import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { isTaken } from '../core/ports.js';
 import { readPorts, stateDir } from '../core/state.js';
 import {
   isWebView, isWebViewSocket, notReady, NOTICE_LIMIT_MS, readSockets, readWindow, silentBrowserHint,
@@ -133,6 +134,7 @@ class Examination {
     this.#noteBrowserOfPc();
     await this.#check('service', () => this.#askService());
     await this.#check('ports', () => this.#checkPorts());
+    await this.#noteSilentPorts();
     // First, because a page that cannot compute cannot reach anything either.
     await this.#check('page_eval', () => this.#evaluate());
     await this.#check('serve_reachable', () => this.#reachFiles());
@@ -338,6 +340,18 @@ class Examination {
       hint: 'Stop the program that uses this port. Or set gateway.basePort to a higher port in cdphone.config.json, '
         + `then run "cdphone down" and "cdphone up". The reason is in ${join(stateDir(), 'service.log')}.`,
     });
+  }
+
+  /** A server that is not started is no problem for cdphone, but the pages of the phone then get nothing from it. */
+  async #noteSilentPorts(): Promise<void> {
+    const { reversePorts } = this.ctx.config.android;
+    if (this.#isOnPc) return;
+    const answers = await Promise.all(reversePorts.map(isTaken));
+    const silent = reversePorts.filter((_, i) => !answers[i]);
+    if (silent.length === 0) return;
+    this.#results.get('ports')!.detail += `. Nothing answers on port${silent.length > 1 ? 's' : ''} `
+      + `${silent.join(', ')} of this PC, which android.reversePorts opens on the phones: start the server if a page `
+      + 'needs it';
   }
 
   /** The targets whose page is checked. */

@@ -57,6 +57,7 @@ async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}
     ...structuredClone(DEFAULTS),
     ...config,
     local: { ...DEFAULTS.local, chromePath: process.execPath, ...config.local },
+    android: { ...DEFAULTS.android, ...config.android },
   } as Config;
   const results = await runDoctor({ config: settings, adb: new Adb(exec, 5000), call: callService, ...setting });
   assert.deepEqual(results.map(({ id }) => id), IDS);
@@ -607,6 +608,29 @@ test('what the service says of a phone that is ready is told', async () => {
   const devices = [[{ ...ready(), hint }, { ...ready(OTHER), hint: 'Not to be checked.' }]];
   const { red, of } = await examine({ [SERIAL]: FINE }, fakeService({ devices }));
   assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PHONE}. ${SERIAL}: ${hint}`]);
+});
+
+test('a port of android.reversePorts without any server is told, and nothing is red', async (t) => {
+  const { call } = fakeService();
+  const taken = Number(new URL(await serve(t, {})).port);
+  const silent = [await freePort(), await freePort()];
+  const portsWith = async (reversePorts: number[], setting: Setting = {}) => {
+    const { of, red, exitCode } = await examine({ [SERIAL]: FINE }, {
+      call, config: { android: { reversePorts } }, ...setting,
+    });
+    assert.deepEqual([red, exitCode], [[], 0]);
+    return of('ports');
+  };
+  const { ok: isOk, detail } = await portsWith([taken, silent[0]!]);
+  assert.equal(isOk, true);
+  assert.ok(detail.startsWith(`${PHONE} on port 9222. Nothing answers on port ${silent[0]} of this PC`), detail);
+  assert.match(detail, /android\.reversePorts/);
+  assert.match((await portsWith(silent)).detail, new RegExp(`Nothing answers on ports ${silent.join(', ')} of this`));
+
+  assert.doesNotMatch((await portsWith([taken])).detail, /Nothing answers/);
+  // The browser of this PC does not need them.
+  const pc = fakeService({ devices: [[PC]], targets: [targetOf('local:default')] });
+  assert.doesNotMatch((await portsWith(silent, { target: 'local', call: pc.call })).detail, /Nothing answers/);
 });
 
 test('a browser of this PC that is missing is told, and is only red when it is needed', async () => {

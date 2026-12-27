@@ -1308,6 +1308,26 @@ test('a phone reaches the served files at the same port, and gets its screen set
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
 });
 
+test('the ports of android.reversePorts are open as soon as a phone is ready, even before their servers', async (t) => {
+  const browser = await serve(t, { '/json/version': JSON.stringify({ Browser: 'Chrome/120.0.6099.43' }) });
+  const fake = new FakeAdb({ [SERIAL]: { sockets: { chrome_devtools_remote: Number(new URL(browser).port) } } });
+  const [api, other] = [await freePort(), await freePort()];
+  const android = { enabled: true, adbPath: join(import.meta.dirname, 'no-adb-here'), reversePorts: [api, other] };
+  const config = await testConfig(undefined, { serve: { dir: import.meta.dirname }, android });
+  const { service, call } = await runService(t, config, { adbExec: fake.exec });
+  const { serve: { port }, targets } = await call('status');
+  assert.equal(targets.length, 1);
+  assert.equal(hostPortOf(fake, port), port);
+  const answers = createServer((socket) => { socket.end('HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nthe API'); });
+  cleanUp(t, () => answers.close());
+  await new Promise<void>((resolve) => { answers.listen(api, '127.0.0.1', resolve); });
+  assert.equal((await send(hostPortOf(fake, api), '/')).body, 'the API');
+  assert.notEqual(hostPortOf(fake, other), hostPortOf(fake, api));
+
+  await service.stop();
+  assert.equal(fake.reverses.size, 0);
+});
+
 test('android enabled but adb missing → service starts and devices reports adb_not_found', async (t) => {
   const adbPath = join(tempDir(t), 'adb.exe');
   const { call, failure } = await runService(t, await testConfig(undefined, { android: { enabled: true, adbPath } }));
