@@ -1023,14 +1023,17 @@ test('a service that serves nothing serves the directory of the first file, or t
 test('open does not serve the home directory unless it is named, and says how to do it', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { home, dir, call, failure, servicePid } = await newProject(t);
-  setEnv(t, { HOME: dir, USERPROFILE: dir });
   const page = writePage(dir, '.', 'at home');
   writePage(dir, 'site');
   mkdirSync(join(dir, '.ssh'));
   writeFileSync(join(dir, '.ssh', 'id'), 'SECRET');
   const open = ['open', page, '-t', 'local'];
+  const { HOME, USERPROFILE } = process.env;
   const refuses = async (...commands: string[][]) => {
+    setEnv(t, { HOME: dir, USERPROFILE: dir });
     const { code, exitCode, message, hint } = await failure(...open);
+    // The service starts without it, as an installed Chrome refuses to work with a home directory that is not real.
+    setEnv(t, { HOME, USERPROFILE });
     assert.deepEqual([code, exitCode], ['bad_usage', 2]);
     assert.ok(message.includes(join(dir, 'page.html')), message);
     const [title = '', ...lines] = hint.split('\n');
