@@ -73,8 +73,12 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
     const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
     const answer = await callService<T>(command, { ...body, target: flags.target, timeoutMs }, limits);
     if (flags.timeoutMs !== undefined && !answer.ok && answer.error.code === 'timeout') {
-      // The service only knows what the previous steps have left of the time.
-      answer.error.message = answer.error.message.replace(/\d+ ms$/, `${flags.timeoutMs} ms`);
+      // The service only knows what the previous steps have left of the time. Any other limit is one of its own, which
+      // --timeout does not change.
+      const chosen = `${flags.timeoutMs} ms`;
+      answer.error.message = answer.error.message.replace(/\d+ ms$/, (limit) => (
+        limit === `${timeoutMs} ms` ? chosen : limit
+      ));
     }
     return answer;
   };

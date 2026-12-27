@@ -1135,6 +1135,19 @@ test('open a file of the home directory shares --timeout between its steps, and 
   assert.equal(message, 'Loading the page did not finish within 20000 ms');
 });
 
+test('a time limit that --timeout does not change is given as it is', async (t) => {
+  const { failure, pretend } = await newProject(t);
+  for (const limitMs of [15_000, 13_000]) {
+    const message = `The browser did not open its debugging port within ${limitMs} ms`;
+    pretend(await serve(t, {
+      '/v1/open': (_req, res) => {
+        res.end(JSON.stringify(fail(new ToolError('timeout', message), { startedAt: Date.now() })));
+      },
+    }));
+    assert.equal((await failure('open', 'about:blank', '--timeout', '3s')).message, message);
+  }
+});
+
 test('a page opened without naming its directory cannot read what is hidden beside it', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { dir, call, failure } = await newProject(t);
