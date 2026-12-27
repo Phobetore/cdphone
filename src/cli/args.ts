@@ -80,6 +80,8 @@ const EXAMPLES = `Examples:
   cdphone shot                                saves an image of it
   cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
 
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.';
+
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
 
@@ -90,13 +92,17 @@ export function textAskedFor(argv: string[]): string | undefined {
   const isHelp = command === 'help';
   if (!isHelp && !values.help && argv.length > 0) return undefined;
   const name = isHelp ? subject : command;
-  return name === undefined ? `${EXAMPLES}\n\n${usageText()}` : usageText(commandNamed(name).usage);
+  if (name === undefined) return `${EXAMPLES}\n\n${usageText()}`;
+  const { usage, options } = commandNamed(name);
+  return options.includes('target') ? `${usageText(usage)}\n${TARGET_HELP}` : usageText(usage);
 }
 
 export function parseCli(argv: string[]): Parsed {
   const { values, positionals: [command, ...positionals] } = split(argv);
   if (command === undefined) throw misused('No command was given');
   const { usage, options } = commandNamed(command);
+  // Node takes the sign of "-t=local" for a part of the value.
+  if (values.target?.startsWith('=')) values.target = values.target.slice(1);
 
   for (const [name, value] of Object.entries(values)) {
     if (![...COMMON, ...options].includes(name as Option)) {

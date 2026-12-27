@@ -25,6 +25,8 @@ test('eval with expression, --target or -t, and --timeout 2m', () => {
     ['eval', '1 + 1', '--target', 'pixel7', '--timeout', '2m'],
     ['--target=pixel7', '--timeout=2m', 'eval', '1 + 1'],
     ['eval', '-t', 'pixel7', '1 + 1', '--timeout', '2m'],
+    ['eval', '-tpixel7', '1 + 1', '--timeout', '2m'],
+    ['eval', '-t=pixel7', '1 + 1', '--timeout', '2m'],
   ]) {
     assert.deepEqual(parseCli(argv), { command: 'eval', positionals: ['1 + 1'], flags: expected });
   }
@@ -77,8 +79,16 @@ test('no argument, --help, -h and help give three examples and the usage, and --
   }
   for (const argv of [['shot', '--help'], ['--help', 'shot'], ['shot', '-h', '--out', 'a.png'], ['help', 'shot']]) {
     const text = textAskedFor(argv) ?? '';
-    assert.match(text, /^Usage: cdphone shot \[--out/, argv.join(' '));
+    assert.match(text, /^Usage: cdphone shot \[--out.*\n.*-t or --target <id\|alias\|serial>/, argv.join(' '));
     assert.doesNotMatch(text, /cdphone up/);
+  }
+  for (const [command, takesTarget] of [
+    ['doctor', true], ['open', true], ['eval', true], ['console', true], ['info', true], ['touch', true],
+    ['up', false], ['down', false], ['status', false], ['devices', false],
+  ] as const) {
+    const text = textAskedFor([command, '--help']) ?? '';
+    assert.ok(text.includes(`cdphone ${command}`), text);
+    assert.equal(text.includes('-t local'), takesTarget, command);
   }
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
   assert.equal(textAskedFor(['--version']), version);
@@ -136,6 +146,7 @@ test('an option that is unknown, out of place or without a value is refused', ()
     [['devices', '-t', 'pc'], /no option --target/],
     [['up', '--serve='], /--serve/],
     [['eval', '1', '--target', ''], /--target/],
+    [['eval', '1', '-t='], /--target/],
     [['eval', '1', '--timeout', '0'], /--timeout/],
     [['shot', '--source', 'canvas'], /--source/],
     [['console', '--since', '-1'], /--since/],
