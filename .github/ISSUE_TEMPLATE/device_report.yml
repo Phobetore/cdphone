@@ -1,0 +1,63 @@
+name: Device report
+description: You tried cdphone on a phone, and it worked or it did not
+title: "Device: "
+labels: ["device"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run these commands with the phone connected, and paste what they print. Remove its serial number if you do not
+        want to share it.
+
+        ```sh
+        cdphone doctor
+        cdphone open https://example.com
+        cdphone eval "document.title"
+        cdphone touch tap 100 200
+        cdphone shot
+        cdphone info
+        cdphone down
+        ```
+  - type: input
+    id: phone
+    attributes:
+      label: Phone
+      placeholder: Samsung Galaxy S24, Android 16
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser
+      placeholder: Chrome 151
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer
+      placeholder: Windows 11, Node.js 22.16, adb 36
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Everything worked
+        - Some commands failed
+        - Nothing worked
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What the commands printed
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Something odd on the phone, such as a tab left open or a setting that did not come back.

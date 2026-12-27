@@ -1,0 +1,168 @@
+# Commands
+
+`cdphone <command>` does one thing in the page of a phone, or of this computer, and gives its result: as text in a
+terminal, as one line of JSON in a script. `cdphone --help` gives the usage of all the commands, and
+`cdphone <command> --help` that of one.
+
+- [List of commands](#list-of-commands)
+- [Targets](#targets)
+- [The page in use](#the-page-in-use)
+- [What eval can return](#what-eval-can-return)
+- [Results and exit codes](#results-and-exit-codes)
+- [What each command returns](#what-each-command-returns)
+
+## List of commands
+
+| Command | What it does |
+|---|---|
+| `up [--serve <dir>]` | Starts the service. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
+| `down` | Stops the service, and gives the phones their settings back. |
+| `doctor` | Looks for what prevents cdphone from working. It also runs without the service. |
+| `status` | Describes the service: version, process, served directory, targets. |
+| `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
+| `open <url or file>` | Opens an address, or a file of the served directory. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, unless you add `--no-await` to start something long and get the answer at once. |
+| `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. |
+| `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. |
+| `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
+| `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. A pinch goes from one distance between the fingers to another. |
+
+All commands take these options:
+
+- `--timeout <duration>` limits the time that the command can take: `500` (milliseconds), `30s` or `2m`.
+- `--json` prints JSON even in a terminal.
+
+`doctor` and the commands from `open` to `touch` also take `--target <id or alias>`, which chooses the browser.
+
+## Targets
+
+A target is one browser on one device, such as `R5CT1234:chrome` for a phone whose serial number is R5CT1234, or
+`local:default` for the PC. On phones, cdphone finds Chrome, Brave, Samsung Internet, Edge, any other browser that
+opens a DevTools socket, and the WebViews that their application allows to debug, as
+`R5CT1234:webview:com.example.app`.
+
+Without `--target`, a command uses the only target found on the phones. If there are several, it fails and lists them.
+It never uses the browser of the PC instead: a script that means to test a phone should not pass somewhere else.
+
+## The page in use
+
+`cdphone open` loads the page in a tab of its own, which the next `open` uses again, and which stays there after
+`cdphone down`. The other commands act on this page and on no other: once it has crashed, or its tab was closed, they
+fail until the next `open`. `doctor` mentions such a page, but does not count it as a problem.
+
+Before any `open`, they act on the most recent tab of the browser. On a phone, that can be one of your own tabs, so
+start with `open`. `doctor` only computes `1+1` there.
+
+A page hidden by another tab draws nothing and takes no touch, so each command brings its page to the front, except
+`console` and `shot --source screen`, which shows the screen as it is. If a script of yours works
+[through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
+
+A WebView opens no tab. There, `open` loads the address in the page that the application shows.
+
+## What eval can return
+
+The value has to fit in JSON. On its own, a DOM node, a function, a `Map` or a `Date` is refused with an error that says
+so, `NaN` comes as the text `"NaN"`, and a typed array comes as an array. Inside an object or an array, there is no
+error, and these values are lost or changed without a word:
+
+| Inside an object or an array | What you get | What to return instead |
+|---|---|---|
+| `NaN`, `Infinity` | `null` | their text: `Array.from(values, String)` |
+| a typed array | `{"0":1,"1":2}` | an array: `Array.from(bytes)` |
+| a DOM node, a function, a `Map`, a `Date` | `{}`, or nothing | the properties that you need |
+
+```console
+$ cdphone eval "[1, NaN, Infinity]" --target local:default --json
+{"ok":true,"target":"local:default","durationMs":2,"data":{"type":"object","value":[1,null,null]}}
+
+$ cdphone eval "Array.from([1, NaN, Infinity], String)" --target local:default --json
+{"ok":true,"target":"local:default","durationMs":1,"data":{"type":"object","value":["1","NaN","Infinity"]}}
+```
+
+Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
+single quotes, or use `--file`.
+
+## Results and exit codes
+
+The result is on the standard output, and the warnings are on the error output. The JSON is one line of ASCII: an accent
+is written as `\u00e9`, which any JSON parser turns back into the character. A result has `ok`, `durationMs`, the
+`target` when there is one, and either `data` or `error`:
+
+```console
+$ cdphone eval "missing.thing" --target local:default --json
+{"ok":false,"target":"local:default","durationMs":2,"error":{"code":"page_exception","message":"Uncaught ReferenceError: missing is not defined","hint":"Fix the script error reported by the page. \"cdphone console\" shows what the page logged.","retryable":false,"details":{"text":"Uncaught ReferenceError: missing is not defined\n    at <anonymous>:1:1","line":1}}}
+```
+
+`hint` says what to do. `retryable` is true when the same command may succeed a little later.
+
+| Exit code | Meaning | `error.code` |
+|---|---|---|
+| 0 | Success | |
+| 1 | A check ran to its end and failed. No command does this yet. | `trial_failed` |
+| 2 | Wrong command, option or configuration | `bad_usage`, `config_invalid` |
+| 3 | The PC is not ready | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
+| 4 | The device or its browser cannot be used | `no_device`, `device_unauthorized`, `device_offline`, `device_locked`, `browser_not_running`, `target_not_found`, `target_ambiguous` |
+| 5 | Out of time | `timeout` |
+| 6 | Error in the page. No command gives `webgl_context_lost` yet. | `page_exception`, `page_crashed`, `navigation_failed`, `webgl_context_lost` |
+| 7 | This target cannot do that | `unsupported_on_target` |
+| 70 | Bug in cdphone | `internal` |
+
+`doctor` gives its list of checks in `data.checks` and ends with 3 if the first problem is on the PC, 4 if it is on the
+phone or in the page, 0 if there is none. A check has found a problem when its `ok` and its `skipped` are both `false`.
+
+A page that the server answers with an error, such as 404, has loaded all the same: `open` succeeds, gives the number in
+`data.status`, and writes a warning.
+
+## What each command returns
+
+With the service of the first try running, the commands that a script reads most answer like this. Before the last two,
+the first message of the page had already been read, and the page had then written `low on memory`:
+
+```console
+$ cdphone devices --json
+{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This PC","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic","thermal":false},"gatewayPort":9222}]}}
+
+$ cdphone open examples/pages/scene.html --wait --target local:default --json
+{"ok":true,"target":"local:default","durationMs":512,"data":{"url":"http://localhost:4780/scene.html","status":200}}
+
+$ cdphone shot --target local:default --json
+{"ok":true,"target":"local:default","durationMs":92,"data":{"path":"P:\\cdphone\\cdphone-out\\shot-local-default-20261226-192153.png","width":764,"height":429,"bytes":2100}}
+
+$ cdphone console --since 1 --target local:default --json
+{"ok":true,"target":"local:default","durationMs":1,"data":{"entries":[{"seq":2,"ts":1798309314512.253,"kind":"warning","text":"low on memory","line":1}],"cursor":2}}
+
+$ cdphone console --since 2 --target local:default --json
+{"ok":true,"target":"local:default","durationMs":0,"data":{"entries":[],"cursor":2}}
+```
+
+| Command | Fields of `data` |
+|---|---|
+| `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, or `null` when nothing is served), `drivers` (`local` for the browser of the PC, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
+| `down` | `wasRunning`, and `warnings` if it was: a list of what could not be cleaned up, such as the settings of a phone that is gone. |
+| `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
+| `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Also `targets`. |
+| `open` | `url`, the address after any redirection, and `status`, the HTTP status, or `null` where there is none, as for `about:blank`. |
+| `eval` | `type`, the JavaScript type, and `value`, which is `null` for `undefined`. With `--no-await`, a promise gives the type `promise` and the value `null`. |
+| `shot` | `path`, the full path of the image, `width` and `height`, its size in pixels, and `bytes`, the size of the file. |
+| `console` | `entries` and `cursor`. |
+| `info` | `target`, `device` and `page`. |
+| `touch` | Nothing: `{}`. |
+
+- The `state` of a device is `ready`, `locked`, `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one
+  comes with an `error`, which looks like that of a command.
+- In `targets`, `id` is what `--target` takes, and `gatewayPort` the port for your own scripts, or `null` as long as the
+  target has none. `browser` gives the `name` and the `version`, `alias` the short name that you chose, if any, and
+  `capabilities.screenshot` what `shot --source` accepts.
+- An entry of the console has `seq`, its number, `ts`, its time in milliseconds since 1970, `kind` (`log`, `debug`,
+  `info`, `warning`, `error`, `exception` or `browser`), `text` and, when they are known, `url` and `line`. With
+  `--follow`, each line is one entry alone.
+- The console keeps the last 5000 messages of a target, and fewer when they are very long: 25 million characters in all.
+  A message of more than 100,000 characters is cut, and says so.
+- Give the `cursor` of the console to the next `--since`. The numbers go on when another page is opened, and start again
+  from 1 each time the service starts.
+- In `info`, `device` has `manufacturer`, `model`, `androidVersion`, `sdk`, `soc`, `hardware`, `gles`, `density` and
+  `size` for a phone, and `os`, `release`, `arch` and `cpu` for the PC. `page` has `userAgent`, `devicePixelRatio`,
+  `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`, which comes [from the page itself](page-hooks.md).
+  `webgl2.supported` tells whether WebGL2 works. If so, `webgl2.unmaskedRenderer` names what draws the page, next to
+  its `version`, its `maxTextureSize`, its `extensions` and the `precision` of its shaders.
+

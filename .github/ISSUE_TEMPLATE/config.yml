@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting
+    url: https://github.com/Phobetore/cdphone/blob/main/docs/troubleshooting.md
+    about: The phone is not found, the page does not load, a command times out.
+  - name: Question
+    url: https://github.com/Phobetore/cdphone/discussions
+    about: Anything that starts with "how do I".
+  - name: Security problem
+    url: https://github.com/Phobetore/cdphone/security/advisories/new
+    about: Privately, and not in a public issue.
