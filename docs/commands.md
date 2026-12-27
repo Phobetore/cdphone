@@ -6,6 +6,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 
 - [List of commands](#list-of-commands)
 - [Targets](#targets)
+- [Files and the served directory](#files-and-the-served-directory)
 - [The page in use](#the-page-in-use)
 - [What eval can return](#what-eval-can-return)
 - [Results and exit codes](#results-and-exit-codes)
@@ -15,12 +16,12 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 
 | Command | What it does |
 |---|---|
-| `up [--serve <dir>]` | Starts the service. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
+| `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
 | `down` | Stops the service, and gives the phones their settings back. |
 | `doctor` | Looks for what prevents cdphone from working. It also runs without the service. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
-| `open <url or file>` | Opens an address, or a file of the served directory. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
 | `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, unless you add `--no-await` to start something long and get the answer at once. |
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. |
@@ -29,10 +30,12 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 
 All commands take these options:
 
-- `--timeout <duration>` limits the time that the command can take: `500` (milliseconds), `30s` or `2m`.
+- `--timeout <duration>` limits the time that the command can take, with the start of the service if there is one:
+  `500` (milliseconds), `30s` or `2m`.
 - `--json` prints JSON even in a terminal.
 
-`doctor` and the commands from `open` to `touch` also take `--target <id or alias>`, which chooses the browser.
+`doctor` and the commands from `open` to `touch` also take `--target` or `-t`, which chooses the browser by its id, its
+alias, or the serial number of its device.
 
 ## Targets
 
@@ -43,6 +46,23 @@ opens a DevTools socket, and the WebViews that their application allows to debug
 
 Without `--target`, a command uses the only target found on the phones. If there are several, it fails and lists them.
 It never uses the browser of the PC instead: a script that means to test a phone should not pass somewhere else.
+
+The serial number of a device is enough when it has only one browser: `-t R5CT1234`, or `-t local` for the PC. If it
+has several, the command fails and lists them. It never stands for a WebView, even when no browser is open: give the id
+of the WebView.
+
+## Files and the served directory
+
+A phone cannot read the disk of the PC, so the service serves one directory, until `cdphone down`. It is the one given
+to `up --serve`, or the `serve.dir` of the [configuration](configuration.md). Without them, it is the directory of the
+first file that you open, and a line on the error output names it. A file that is somewhere else is then refused, with
+the commands to type to serve its directory instead.
+
+If you did not choose the directory yourself:
+
+- What is hidden in it, such as `.env` or `.git`, is refused, except a file that you open by its name.
+- It cannot be your home directory, a directory above it, or the root of a drive. `open` then fails, and gives the
+  `up --serve` to type if this is what you want.
 
 ## The page in use
 
@@ -72,10 +92,10 @@ error, and these values are lost or changed without a word:
 | a DOM node, a function, a `Map`, a `Date` | `{}`, or nothing | the properties that you need |
 
 ```console
-$ cdphone eval "[1, NaN, Infinity]" --target local:default --json
+$ cdphone eval "[1, NaN, Infinity]" -t local --json
 {"ok":true,"target":"local:default","durationMs":2,"data":{"type":"object","value":[1,null,null]}}
 
-$ cdphone eval "Array.from([1, NaN, Infinity], String)" --target local:default --json
+$ cdphone eval "Array.from([1, NaN, Infinity], String)" -t local --json
 {"ok":true,"target":"local:default","durationMs":1,"data":{"type":"object","value":["1","NaN","Infinity"]}}
 ```
 
@@ -89,7 +109,7 @@ is written as `\u00e9`, which any JSON parser turns back into the character. A r
 `target` when there is one, and either `data` or `error`:
 
 ```console
-$ cdphone eval "missing.thing" --target local:default --json
+$ cdphone eval "missing.thing" -t local --json
 {"ok":false,"target":"local:default","durationMs":2,"error":{"code":"page_exception","message":"Uncaught ReferenceError: missing is not defined","hint":"Fix the script error reported by the page. \"cdphone console\" shows what the page logged.","retryable":false,"details":{"text":"Uncaught ReferenceError: missing is not defined\n    at <anonymous>:1:1","line":1}}}
 ```
 
@@ -101,7 +121,7 @@ $ cdphone eval "missing.thing" --target local:default --json
 | 1 | A check ran to its end and failed. No command does this yet. | `trial_failed` |
 | 2 | Wrong command, option or configuration | `bad_usage`, `config_invalid` |
 | 3 | The PC is not ready | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
-| 4 | The device or its browser cannot be used | `no_device`, `device_unauthorized`, `device_offline`, `device_locked`, `browser_not_running`, `target_not_found`, `target_ambiguous` |
+| 4 | The device or its browser cannot be used | `no_device`, `device_unauthorized`, `device_offline`, `device_locked`, `device_port_unavailable`, `browser_not_running`, `target_not_found`, `target_ambiguous` |
 | 5 | Out of time | `timeout` |
 | 6 | Error in the page. No command gives `webgl_context_lost` yet. | `page_exception`, `page_crashed`, `navigation_failed`, `webgl_context_lost` |
 | 7 | This target cannot do that | `unsupported_on_target` |
@@ -115,29 +135,29 @@ A page that the server answers with an error, such as 404, has loaded all the sa
 
 ## What each command returns
 
-With the service of the first try running, the commands that a script reads most answer like this. Before the last two,
+The commands that a script reads most answer like this. Before the last two,
 the first message of the page had already been read, and the page had then written `low on memory`:
 
 ```console
 $ cdphone devices --json
 {"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This PC","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic","thermal":false},"gatewayPort":9222}]}}
 
-$ cdphone open examples/pages/scene.html --wait --target local:default --json
+$ cdphone open examples/pages/scene.html --wait -t local --json
 {"ok":true,"target":"local:default","durationMs":512,"data":{"url":"http://localhost:4780/scene.html","status":200}}
 
-$ cdphone shot --target local:default --json
+$ cdphone shot -t local --json
 {"ok":true,"target":"local:default","durationMs":92,"data":{"path":"P:\\cdphone\\cdphone-out\\shot-local-default-20261226-192153.png","width":764,"height":429,"bytes":2100}}
 
-$ cdphone console --since 1 --target local:default --json
+$ cdphone console --since 1 -t local --json
 {"ok":true,"target":"local:default","durationMs":1,"data":{"entries":[{"seq":2,"ts":1798309314512.253,"kind":"warning","text":"low on memory","line":1}],"cursor":2}}
 
-$ cdphone console --since 2 --target local:default --json
+$ cdphone console --since 2 -t local --json
 {"ok":true,"target":"local:default","durationMs":0,"data":{"entries":[],"cursor":2}}
 ```
 
 | Command | Fields of `data` |
 |---|---|
-| `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, or `null` when nothing is served), `drivers` (`local` for the browser of the PC, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
+| `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the PC, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
 | `down` | `wasRunning`, and `warnings` if it was: a list of what could not be cleaned up, such as the settings of a phone that is gone. |
 | `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
 | `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Also `targets`. |

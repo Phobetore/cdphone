@@ -24,8 +24,12 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
 
 - The ports of the targets have no password, like those of Chrome itself. Any program that runs on the computer can use
   them, and drive the browser of the phone with the sites where you are signed in.
-- Any program of the computer, and any app of the phone, can read the served files. Do not serve a directory that holds
-  secrets.
+- Any program of the computer, any app of the phone, and any page that you open from there can read the served files. Do
+  not serve a directory that holds secrets. When nothing is served yet, `open` with a file serves the whole directory of
+  this file, with [a few exceptions](docs/commands.md#files-and-the-served-directory).
+- On recent versions of Android, `adb` opens the ports that lead to the computer on every network of the phone. While
+  the service runs, the devices of the same Wi-Fi can then reach the served files, and the server whose address you have
+  opened. On a network that you do not trust, turn off the Wi-Fi of the phone.
 - `cdphone.config.json` can choose the programs that cdphone runs, with `android.adbPath` and `local.chromePath`. Do not
   run cdphone in a directory that you do not trust.
 - With `gateway.raw`, only the checks of the browser itself apply to web pages.

@@ -7,7 +7,7 @@ the first thing that is wrong:
 cdphone doctor
 ```
 
-Add `--target local:default` if you use the browser of the computer and no phone.
+Add `-t local` if you use the browser of the computer and no phone.
 
 ## The phone is not in the list
 
@@ -25,8 +25,9 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 
 ## The page does not load on the phone
 
-- **`localhost` on the phone is the phone itself.** To reach a server of this computer, such as
-  `http://localhost:5173`, run `adb reverse tcp:5173 tcp:5173` first.
+- **`localhost` on the phone is the phone itself.** cdphone makes the port of the address lead to this computer when you
+  open it with `cdphone open`. For another port that the page needs, such as an API, add it to
+  [`android.reversePorts`](configuration.md).
 - **A certificate that this computer trusts is not trusted by the phone.** Use `http://localhost`, which browsers treat
   as secure.
 
@@ -39,7 +40,7 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 ## `This browser has no WebGL2`
 
 Chrome no longer draws WebGL without a graphics card unless it is told to. On a virtual machine or a server, write this
-in `cdphone.config.json`, then run `cdphone down` and `cdphone up`:
+in `cdphone.config.json`, then run `cdphone down`:
 
 ```json
 { "local": { "backends": ["swiftshader"] } }
@@ -53,7 +54,7 @@ single quotes, or put it in a file and use `cdphone eval --file script.js`.
 ## The screen of the phone stays on after a crash
 
 cdphone keeps the screen on while it runs, and gives the setting its previous value back with `cdphone down`. If the
-service was killed, run `cdphone up`, then `cdphone down`, with the phone connected.
+service was killed, run any command, then `cdphone down`, with the phone connected.
 
 ## Start again from nothing
 

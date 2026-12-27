@@ -34,13 +34,12 @@ npm link
 Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
 `cdphone doctor`. It checks everything, and says what is missing.
 
-No phone at hand? Add `--target local:default` to any command to use a browser of your computer.
+No phone at hand? Add `-t local` to any command to use a browser of your computer.
 
 ## Use
 
 ```sh
-cdphone up                                # start
-cdphone open https://example.com          # open a page
+cdphone open http://localhost:5173        # a site, even one served by your computer
 cdphone eval "innerWidth"                 # run JavaScript in the page
 cdphone shot --out page.png               # take a screenshot
 cdphone console --follow                  # follow the console and the errors

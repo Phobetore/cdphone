@@ -22,7 +22,6 @@ async function cdphone(...args) {
   return data;
 }
 
-await cdphone('up');
 await cdphone('open', 'https://example.com');
 const { entries } = await cdphone('console');
 const errors = entries.filter(({ kind }) => kind === 'error' || kind === 'exception');
@@ -36,7 +35,6 @@ a shell: for anything longer than a word, write the JavaScript in a file and use
 In a shell script, `jq` reads the same answers:
 
 ```sh
-cdphone up
 cdphone open https://example.com
 cdphone eval "document.querySelectorAll('img').length" | jq .data.value
 ```
