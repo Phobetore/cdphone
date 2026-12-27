@@ -12,6 +12,7 @@ import { isAlive } from '../core/state.js';
 export interface LaunchedChrome {
   port: number;
   base: string;
+  /** Of the browser itself, which the program that was run may only have started. */
   pid: number;
   /** What the system says of its process. On a busy PC, Windows can leave its port open for a while after its end. */
   isRunning(): boolean;
@@ -37,6 +38,8 @@ const POLL_MS = 25;
 const NETWORK_LIMIT_MS = 10_000;
 const ASK_AGAIN_MS = 250;
 const EXIT_LIMIT_MS = 3000;
+/** How long the end of a process can take to be known here, once its connections are closed. */
+const NEWS_LIMIT_MS = 1000;
 // Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy PC can
 // take longer than this: the profile then waits for the next sweep.
 const REMOVE_LIMIT_MS = 15_000;
@@ -121,37 +124,47 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   });
   let failure: string | undefined;
   child.on('error', (e) => { failure = e.message; });
-  // "close" comes after "exit", once the whole log has been read.
-  child.on('close', (code, signal) => { failure ??= `it stopped with ${signal ?? `exit code ${code}`}`; });
-  let hasExited = false;
+  let end: string | undefined;
   const exited = new Promise<void>((done) => {
-    child.on('exit', () => {
-      hasExited = true;
+    child.on('exit', (code, signal) => {
+      end = `it stopped with ${signal ?? `exit code ${code}`}`;
       done();
     });
     child.on('error', () => { if (child.pid === undefined) done(); });
   });
+  // "close" comes after "exit", once the whole log has been read. A program that ends well may have started the browser
+  // and left it, as those of some package managers do: its port is still to come.
+  child.on('close', (code) => { if (code !== 0) failure ??= end; });
 
+  /** The process id that the browser gives, once its port is open. */
+  let browserPid: number | undefined;
+  const isRunning = () => {
+    if (end === undefined) return child.pid !== undefined && isAlive(child.pid);
+    return browserPid !== undefined && browserPid !== child.pid && isAlive(browserPid);
+  };
   let stopping: Promise<void> | undefined;
-  const kill = () => stopping ??= stop(child, exited, profile);
+  const kill = () => stopping ??= stop(child, exited, profile, {
+    isApart: browserPid === undefined ? end !== undefined : browserPid !== child.pid,
+  });
 
   const deadline = Date.now() + opts.timeoutMs;
+  // The caller has a first answer to get in the same time.
+  const atMost = (ms: number) => Math.min(ms, (deadline - Date.now()) / 2);
   while (failure === undefined && Date.now() < deadline) {
     const active = await readActivePort(profile);
-    const { pid } = child;
-    if (active && pid !== undefined) {
+    if (active) {
       const { port, path } = active;
-      // The caller has a first answer to get in the same time.
-      await waitForNetwork(`ws://127.0.0.1:${port}${path}`, Math.min(NETWORK_LIMIT_MS, (deadline - Date.now()) / 2));
-      if (failure === undefined) {
-        return { port, base: `http://127.0.0.1:${port}`, pid, isRunning: () => !hasExited && isAlive(pid), kill };
-      }
+      browserPid = await waitForNetwork(`ws://127.0.0.1:${port}${path}`, atMost(NETWORK_LIMIT_MS));
+      if (browserPid === undefined || !isRunning()) await settlesWithin(exited, atMost(NEWS_LIMIT_MS));
+      const pid = browserPid ?? child.pid;
+      if (pid !== undefined && isRunning()) return { port, base: `http://127.0.0.1:${port}`, pid, isRunning, kill };
+      failure ??= end ?? 'it stopped';
     }
     await sleep(POLL_MS);
   }
 
   // Read before kill, which itself makes the process stop.
-  const cause = failure;
+  const cause = failure ?? end;
   await kill();
   const details = { stderr: log.trim() };
   if (lacksSandbox) {
@@ -170,29 +183,36 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
  * this process in its sandbox when the browser is installed in the directory of the user, as those of Playwright are,
  * and on a very busy PC, it can end before it has reached the browser.
  *
- * Never fails: a browser that does not answer in time may still load pages.
+ * Gives the process id of the browser, or undefined if it has not said it or is gone. Never fails: a browser that does
+ * not answer in time may still load pages.
  */
-async function waitForNetwork(wsUrl: string, timeoutMs: number): Promise<void> {
+async function waitForNetwork(wsUrl: string, timeoutMs: number): Promise<number | undefined> {
   const deadline = Date.now() + timeoutMs;
   let client: CdpClient;
   try {
     client = await CdpClient.connect(wsUrl, { timeoutMs });
   } catch {
-    return;
+    return undefined;
   }
+  let isGone = false;
+  void client.closed.then(() => { isGone = true; });
+  const limits = () => ({ timeoutMs: Math.max(1, deadline - Date.now()) });
+  const pid = askPid(client, limits()).catch(() => undefined);
   let timer: NodeJS.Timeout | undefined;
   await new Promise<void>((resolve) => {
     // Only the network service knows the cookies, of which a new profile has none.
     const ask = () => {
-      const limits = { timeoutMs: Math.max(1, deadline - Date.now()) };
-      void client.send('Storage.getCookies', {}, limits).catch(() => {}).then(() => resolve());
+      void client.send('Storage.getCookies', {}, limits()).catch(() => {}).then(() => resolve());
     };
     // What the browser had asked of a process that has ended never gets an answer.
     timer = setInterval(ask, ASK_AGAIN_MS);
     ask();
   });
   clearInterval(timer);
+  const answer = await pid;
+  if (isGone) return undefined;
   await client.close();
+  return answer;
 }
 
 function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOptions, profile: string) {
@@ -201,8 +221,8 @@ function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOp
     `--user-data-dir=${profile}`,
     '--no-first-run',
     '--no-default-browser-check',
-    // Chrome started as administrator, and sometimes Edge, start themselves again and exit.
-    // The process started here would then no longer be the browser, and could not stop it.
+    // Chrome started as administrator, and sometimes Edge, start themselves again and exit. The process started here
+    // would then no longer be the browser, and would not tell why it has failed.
     '--do-not-de-elevate',
     '--edge-skip-compat-layer-relaunch',
     ...(headless ? ['--headless=new'] : []),
@@ -242,7 +262,13 @@ function didNotStart(chromePath: string, cause: string, more?: { details: { stde
   return new ToolError('chrome_not_found', `${chromePath} did not start as a browser: ${cause}`, more);
 }
 
-async function stop(child: ChildProcess, exited: Promise<void>, profile: string): Promise<void> {
+async function stop(
+  child: ChildProcess,
+  exited: Promise<void>,
+  profile: string,
+  /** Whether the browser can be another process, that this one has started. */
+  { isApart }: { isApart: boolean },
+): Promise<void> {
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
     child.kill(signal);
     if (await settlesWithin(exited, EXIT_LIMIT_MS)) break;
@@ -250,7 +276,7 @@ async function stop(child: ChildProcess, exited: Promise<void>, profile: string)
   endGroup(child.pid);
   // On macOS, Chrome starts its updater, which outlives it and holds this pipe too. Node would wait for its end.
   child.stderr?.destroy();
-  await removeProfile(profile);
+  await (isApart ? sweepProfile(profile, SWEEP_LIMIT_MS) : removeProfile(profile));
 }
 
 /** The processes of a browser can outlive it for a while, or for good, and write in its profile again. */
@@ -275,17 +301,18 @@ export async function sweepOrphanBrowsers(profileRoot: string, timeoutMs = SWEEP
   const entries = listDirectory(profileRoot);
   const outcomes = await Promise.all(entries
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(PROFILE_PREFIX))
-    .map(async ({ name }) => {
-      const profile = join(profileRoot, name);
-      const active = await readActivePort(profile);
-      // The path holds an identifier unique to each launch: another browser on the same port refuses it.
-      const outcome = active
-        ? await closeBrowser(`ws://127.0.0.1:${active.port}${active.path}`, timeoutMs)
-        : 'absent';
-      if (outcome !== 'stuck') await removeProfile(profile);
-      return outcome;
-    }));
+    .map(({ name }) => sweepProfile(join(profileRoot, name), timeoutMs)));
   return outcomes.filter((outcome) => outcome === 'closed').length;
+}
+
+type Outcome = 'absent' | 'closed' | 'stuck';
+
+async function sweepProfile(profile: string, timeoutMs: number): Promise<Outcome> {
+  const active = await readActivePort(profile);
+  // The path holds an identifier unique to each launch: another browser on the same port refuses it.
+  const outcome = active ? await closeBrowser(`ws://127.0.0.1:${active.port}${active.path}`, timeoutMs) : 'absent';
+  if (outcome !== 'stuck') await removeProfile(profile);
+  return outcome;
 }
 
 function listDirectory(path: string): Dirent[] {
@@ -297,7 +324,7 @@ function listDirectory(path: string): Dirent[] {
   }
 }
 
-async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<'absent' | 'closed' | 'stuck'> {
+async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<Outcome> {
   let client: CdpClient;
   try {
     client = await CdpClient.connect(wsUrl, { timeoutMs });
@@ -320,11 +347,17 @@ async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<'absent' 
  * id cannot belong to another program.
  */
 async function killBrowser(client: CdpClient): Promise<void> {
-  const info = await client.send<{ processInfo: { type: string; id: number }[] }>('SystemInfo.getProcessInfo');
-  const browser = info.processInfo.find(({ type }) => type === 'browser');
+  const pid = await askPid(client);
+  process.kill(pid, 'SIGKILL');
+  endGroup(pid);
+}
+
+async function askPid(client: CdpClient, limits?: { timeoutMs: number }): Promise<number> {
+  type Info = { processInfo: { type: string; id: number }[] };
+  const { processInfo } = await client.send<Info>('SystemInfo.getProcessInfo', {}, limits);
+  const browser = processInfo.find(({ type }) => type === 'browser');
   if (!browser) throw new Error('no browser process in the reply');
-  process.kill(browser.id, 'SIGKILL');
-  endGroup(browser.id);
+  return browser.id;
 }
 
 async function readActivePort(profile: string): Promise<{ port: number; path: string } | null> {

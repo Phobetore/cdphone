@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import childProcess, { type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
 import { after, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
 import { ToolError } from '../../src/core/errors.js';
 import { findChrome, launchChrome, type LaunchedChrome } from '../../src/drivers/local-chrome.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
+import { isRunning, tempDir } from './system.js';
 
 // The first answer of a browser can be slow on a busy computer.
 const timeoutMs = 30_000;
@@ -84,6 +88,43 @@ export function replacePorts(t: TestContext, portFor: (realPort: number) => numb
   syncBuiltinESMExports();
   cleanUp(t, restore);
   return restore;
+}
+
+/**
+ * Gives the processes of the browsers launched from now on. With a script, Node runs it in place of each of them, with
+ * the path of the browser and its options in process.argv.
+ */
+export function watchBrowsers(t: TestContext, script?: string): () => ChildProcess[] {
+  const { spawn } = childProcess;
+  const { mock } = t.mock.method(childProcess, 'spawn', (path: string, args: string[], options: SpawnOptions) => {
+    if (script === undefined) return spawn(path, args, options);
+    return spawn(process.execPath, ['-e', script, '--', path, ...args], options);
+  });
+  syncBuiltinESMExports();
+  cleanUp(t, () => {
+    mock.restore();
+    syncBuiltinESMExports();
+  });
+  return () => mock.calls.flatMap(({ result }) => result ?? []);
+}
+
+/**
+ * Has each browser started by a program that is not a browser, like those of some package managers. It ends after this
+ * time, and gives its error output to the browser or not. Gives the process ids of the browsers.
+ */
+export function useLauncher(t: TestContext, { staysMs = 0, givesOutput = true } = {}): () => number[] {
+  const file = join(tempDir(t), 'started');
+  writeFileSync(file, '');
+  watchBrowsers(t, `
+    const [, path, ...args] = process.argv;
+    const stdio = ['ignore', 'ignore', '${givesOutput ? 'inherit' : 'ignore'}'];
+    const browser = require('node:child_process').spawn(path, args, { detached: true, stdio });
+    require('node:fs').appendFileSync(${JSON.stringify(file)}, browser.pid + ' ');
+    browser.unref();
+    setTimeout(() => {}, ${staysMs});`);
+  const started = () => readFileSync(file, 'utf8').split(' ').filter(Boolean).map(Number);
+  cleanUp(t, () => { for (const pid of started().filter(isRunning)) process.kill(pid, 'SIGKILL'); });
+  return started;
 }
 
 cleanUp({ after }, async () => {

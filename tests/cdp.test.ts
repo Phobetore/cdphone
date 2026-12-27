@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import childProcess, { type SpawnOptions } from 'node:child_process';
 import { pbkdf2 } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -13,7 +11,7 @@ import { CdpClient } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
 import { findChrome, launchChrome, sweepOrphanBrowsers } from '../src/drivers/local-chrome.js';
-import { chromeOrSkip, replacePorts, sharedChrome } from './helpers/chrome.js';
+import { chromeOrSkip, replacePorts, sharedChrome, useLauncher, watchBrowsers } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser, fakeOrphan } from './helpers/fake-browser.js';
@@ -314,6 +312,16 @@ test('launching a binary that is not a browser fails within timeoutMs', async (t
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
+test('a program that ends well without any browser is only given up at the end of the time', async (t) => {
+  watchBrowsers(t, '');
+  const profileRoot = tempDir(t);
+  await assert.rejects(
+    launchChrome({ chromePath: 'program', headless: true, backend: 'default', timeoutMs: 1000, profileRoot }),
+    failsWith('chrome_not_found', /exit code 0/),
+  );
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
 test('launching a file that cannot be executed rejects and leaves no profile', async (t) => {
   const profileRoot = tempDir(t);
   for (const name of ['chrome.exe', 'chrome.cmd']) {
@@ -338,31 +346,27 @@ test('launching a missing file rejects and leaves no profile', async (t) => {
 });
 
 test('a browser that has no usable sandbox says how to get one, and not how to do without', async (t) => {
-  // What Chromium writes before it aborts. The trace that follows is longer than what is kept of the log.
-  const script = `
+  // What Chromium writes before it aborts. The trace that can follow is longer than what is kept of the log.
+  const script = (traceLines: number) => `
     console.error('[1:1:1227/101112.131415:FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:128] '
       + 'No usable sandbox! If you are running on Ubuntu 23.10+ or another Linux distro that has disabled unprivileged '
       + 'user namespaces with AppArmor, see <address>. If you want to live dangerously, try using --no-sandbox.');
-    for (let i = 0; i < 100; i++) console.error('#' + i + ' 0x55d0c0ffee00 /opt/chromium/chrome+0x00123456');
+    for (let i = 0; i < ${traceLines}; i++) console.error('#' + i + ' 0x55d0c0ffee00 /opt/chromium/chrome+0x00123456');
     process.exitCode = 1;`;
-  const { spawn } = childProcess;
-  const mock = t.mock.method(childProcess, 'spawn', (_path: string, _args: string[], options: SpawnOptions) => (
-    spawn(process.execPath, ['-e', script], options)
-  ));
-  syncBuiltinESMExports();
-  cleanUp(t, () => {
-    mock.mock.restore();
-    syncBuiltinESMExports();
-  });
-  const launch = launchChrome({
-    chromePath: '/opt/chromium/chrome', headless: true, backend: 'default', timeoutMs, profileRoot: tempDir(t),
-  });
-  await assert.rejects(launch, (e: ToolError) => {
-    assert.match(e.hint, /Install Chrome .*https:\/\/www\.google\.com\/chrome\/.* https:\/\/chromium\.google/);
-    assert.match(e.hint, /cdphone down.*cdphone up/);
-    assert.doesNotMatch(e.message + e.hint, /no-sandbox/);
-    return failsWith('chrome_not_found', /^\/opt\/chromium\/chrome did not start as a browser: .*sandbox$/)(e);
-  });
+  for (const traceLines of [0, 100]) {
+    await t.test(`with ${traceLines} lines of trace`, async (t) => {
+      watchBrowsers(t, script(traceLines));
+      const launch = launchChrome({
+        chromePath: '/opt/chromium/chrome', headless: true, backend: 'default', timeoutMs, profileRoot: tempDir(t),
+      });
+      await assert.rejects(launch, (e: ToolError) => {
+        assert.match(e.hint, /Install Chrome .*https:\/\/www\.google\.com\/chrome\/.* https:\/\/chromium\.google/);
+        assert.match(e.hint, /cdphone down.*cdphone up/);
+        assert.doesNotMatch(e.message + e.hint, /no-sandbox/);
+        return failsWith('chrome_not_found', /^\/opt\/chromium\/chrome did not start as a browser: .*sandbox$/)(e);
+      });
+    });
+  }
 });
 
 test('a launch that runs out of time leaves no process and no profile', async (t) => {
@@ -405,14 +409,65 @@ test('launchChrome applies the backend, and kill stops the process and removes t
   await client.closed;
 });
 
+test('a program that only starts the browser gives this browser, and kill ends both', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  for (const [name, launcher] of Object.entries({
+    'it ends at once': {},
+    'it ends at once, and nothing holds its output any more': { givesOutput: false },
+    'it ends later': { staysMs: 3000 },
+    'it never ends': { staysMs: 1_000_000 },
+  })) {
+    await t.test(name, async (t) => {
+      const profileRoot = join(tempDir(t), 'profiles');
+      const started = useLauncher(t, launcher);
+      const chrome = await launchChrome({
+        chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot,
+      });
+      cleanUp(t, () => chrome.kill());
+      assert.deepEqual(started(), [chrome.pid]);
+      assert.ok(chrome.isRunning());
+      await getVersion(chrome.base, timeoutMs);
+      if (name === 'it ends later') await sleep(4000);
+      assert.ok(chrome.isRunning());
+
+      await chrome.kill();
+      assert.ok(await stopsWithin(chrome.pid, 5000));
+      assert.ok(!chrome.isRunning());
+      await profilesAreGone(profileRoot);
+    });
+  }
+});
+
+test('a browser that ends just after its port is open is said to have stopped', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = tempDir(t);
+  const browsers = watchBrowsers(t);
+  replacePorts(t, (port) => {
+    if (Number.isNaN(port)) throw new Error('not yet');
+    browsers()[0]?.kill('SIGKILL');
+    return port;
+  });
+  await assert.rejects(
+    launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot }),
+    failsWith('chrome_not_found', /did not start as a browser: it stopped/),
+  );
+});
+
 test('a browser that has just started is given once its network service answers', async (t) => {
   const chromePath = chromeOrSkip(t);
   if (!chromePath) return;
+  const browsers = watchBrowsers(t);
   // Like Chrome, it never answers what it has asked of a network service that ends.
   let asked = 0;
   let isAnswered = false;
   const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
     const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+    if (method === 'SystemInfo.getProcessInfo') {
+      socket.send(JSON.stringify({ id, result: { processInfo: [{ type: 'browser', id: browsers()[0]?.pid }] } }));
+      return;
+    }
     assert.equal(method, 'Storage.getCookies');
     if (++asked < 3) return;
     isAnswered = true;
@@ -534,14 +589,17 @@ test('sweepOrphanBrowsers closes a forgotten browser and removes its profile', a
 });
 
 test('sweepOrphanBrowsers also ends the processes that the browser has started', withShell, async (t) => {
+  let pid: number | undefined;
   const port = await fakeBrowser(t, (socket) => {
     socket.on('message', async (data) => {
       const { id } = JSON.parse(String(data)) as { id: number };
-      socket.send(JSON.stringify({ id, result: { processInfo: [{ type: 'browser', id: chrome.pid }] } }));
-      if (await stopsWithin(chrome.pid, 5000)) socket.terminate();
+      const processInfo = pid === undefined ? [] : [{ type: 'browser', id: pid }];
+      socket.send(JSON.stringify({ id, result: { processInfo } }));
+      if (pid !== undefined && await stopsWithin(pid, 5000)) socket.terminate();
     });
   });
   const { chrome, helper, profileRoot } = await launchScript(t, ['sleep 1000 &', 'echo $! > helper'], port);
+  pid = chrome.pid;
   assert.equal(await sweepOrphanBrowsers(profileRoot), 1);
   assert.ok(await stopsWithin(helper, 5000));
 });

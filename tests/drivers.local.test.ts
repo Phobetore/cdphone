@@ -11,7 +11,7 @@ import { DEFAULTS, type Config } from '../src/core/config.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
 import { createLocalDriver } from '../src/drivers/local.js';
 import type { Driver } from '../src/drivers/types.js';
-import { chromeOrSkip, replacePorts } from './helpers/chrome.js';
+import { chromeOrSkip, replacePorts, useLauncher } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeOrphan } from './helpers/fake-browser.js';
@@ -183,6 +183,27 @@ test('a browser that has ended is started again, even if its port still takes co
   assert.equal((await driver.scan()).targets.length, 1);
   assert.notEqual(await baseOf(driver), base);
   assert.notEqual(await pidOf(await baseOf(driver)), pid);
+});
+
+test('a browser started by a program that has ended is kept, and stopped with the others', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const started = useLauncher(t);
+  const { driver, profileRoot } = setup;
+  await driver.start();
+  const base = await baseOf(driver);
+  for (let i = 0; i < 3; i++) await driver.scan();
+  assert.equal(await baseOf(driver), base);
+  assert.deepEqual(started(), [await pidOf(base)]);
+
+  process.kill(started()[0]!, 'SIGKILL');
+  assert.ok(await stopsWithin(started()[0]!, 5000));
+  assert.equal((await driver.scan()).targets.length, 1);
+  assert.deepEqual(started().slice(1), [await pidOf(await baseOf(driver))]);
+
+  await driver.stop();
+  assert.deepEqual(started().map(isRunning), [false, false]);
+  await profilesAreGone(profileRoot);
 });
 
 test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
