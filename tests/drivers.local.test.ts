@@ -1,19 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync } from 'node:fs';
-import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
-import { getVersion } from '../src/cdp/http.js';
+import { ask as request, getVersion } from '../src/cdp/http.js';
 import { DEFAULTS, type Config } from '../src/core/config.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
 import { createLocalDriver } from '../src/drivers/local.js';
 import type { Driver } from '../src/drivers/types.js';
-import { chromeOrSkip } from './helpers/chrome.js';
+import { chromeOrSkip, replacePorts } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeOrphan } from './helpers/fake-browser.js';
@@ -150,6 +148,43 @@ test('scan starts again a browser that has died, once', async (t) => {
   await profilesAreGone(profileRoot);
 });
 
+test('a browser that has ended is started again, even if its port still takes connections', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver } = setup;
+  // On a busy PC, Windows can leave the port of a process that has ended open for a while, without any answer.
+  let realPort = 0;
+  let hasEnded = false;
+  const front = createServer((req, res) => {
+    if (hasEnded) return;
+    request(`http://127.0.0.1:${realPort}`, 'GET', req.url ?? '', timeoutMs)
+      .then(({ status, body }) => res.writeHead(status).end(body), () => res.destroy());
+  });
+  cleanUp(t, () => {
+    front.close();
+    front.closeAllConnections();
+  });
+  await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve));
+  const { port } = front.address() as AddressInfo;
+  const restore = replacePorts(t, (opened) => {
+    if (Number.isNaN(opened)) throw new Error('not yet');
+    realPort = opened;
+    return port;
+  });
+  await driver.start();
+  restore();
+  const base = await baseOf(driver);
+  assert.equal(base, `http://127.0.0.1:${port}`);
+  const pid = await pidOf(`http://127.0.0.1:${realPort}`);
+  process.kill(pid, 'SIGKILL');
+  assert.ok(await stopsWithin(pid, 5000));
+  hasEnded = true;
+
+  assert.equal((await driver.scan()).targets.length, 1);
+  assert.notEqual(await baseOf(driver), base);
+  assert.notEqual(await pidOf(await baseOf(driver)), pid);
+});
+
 test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
   const setup = localDriver(t);
   if (!setup) return;
@@ -188,17 +223,10 @@ test('the time allowed for a launch covers both the port and the first answer', 
   const { port } = silent.address() as AddressInfo;
 
   // The browser seems to take 2 seconds to open its port, where it then never answers.
-  const { readFile } = fs;
   const opensAt = performance.now() + 2000;
-  const mock = t.mock.method(fs, 'readFile', async (...args: Parameters<typeof readFile>) => {
-    if (!String(args[0]).endsWith('DevToolsActivePort')) return readFile(...args);
+  replacePorts(t, () => {
     if (performance.now() < opensAt) throw new Error('not yet');
-    return `${port}\n/devtools/browser/00000000-0000-0000-0000-000000000000`;
-  });
-  syncBuiltinESMExports();
-  cleanUp(t, () => {
-    mock.mock.restore();
-    syncBuiltinESMExports();
+    return port;
   });
 
   await driver.start();

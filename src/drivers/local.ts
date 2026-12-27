@@ -149,7 +149,7 @@ function describe(backend: string, { Browser }: CdpVersion): TargetDescriptor {
 }
 
 function browserOf({ backend, browser, failure }: Slot): NonNullable<Slot['browser']> {
-  if (browser) return browser;
+  if (browser?.chrome.isRunning()) return browser;
   throw failure?.error ?? new ToolError('browser_not_running', `The browser of ${SERIAL}:${backend} is not running`, {
     hint: 'cdphone starts it again within a few seconds. Run the command again.',
     retryable: true,
@@ -158,6 +158,7 @@ function browserOf({ backend, browser, failure }: Slot): NonNullable<Slot['brows
 
 /** The address holds an identifier unique to each launch, which tells another browser on the same port. */
 async function isRunning({ chrome, version: launched }: NonNullable<Slot['browser']>): Promise<boolean> {
+  if (!chrome.isRunning()) return false;
   try {
     const { webSocketDebuggerUrl } = await getVersion(chrome.base, ANSWER_LIMIT_MS);
     return webSocketDebuggerUrl === launched.webSocketDebuggerUrl;

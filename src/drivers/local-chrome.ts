@@ -7,8 +7,16 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../cdp/client.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { isFile } from '../core/files.js';
+import { isAlive } from '../core/state.js';
 
-export interface LaunchedChrome { port: number; base: string; pid: number; kill(): Promise<void> }
+export interface LaunchedChrome {
+  port: number;
+  base: string;
+  pid: number;
+  /** What the system says of its process. On a busy PC, Windows can leave its port open for a while after its end. */
+  isRunning(): boolean;
+  kill(): Promise<void>;
+}
 
 export interface LaunchOptions {
   chromePath: string;
@@ -103,8 +111,12 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   child.on('error', (e) => { failure = e.message; });
   // "close" comes after "exit", once the whole log has been read.
   child.on('close', (code, signal) => { failure ??= `it stopped with ${signal ?? `exit code ${code}`}`; });
+  let hasExited = false;
   const exited = new Promise<void>((done) => {
-    child.on('exit', () => done());
+    child.on('exit', () => {
+      hasExited = true;
+      done();
+    });
     child.on('error', () => { if (child.pid === undefined) done(); });
   });
 
@@ -119,7 +131,9 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
       const { port, path } = active;
       // The caller has a first answer to get in the same time.
       await waitForNetwork(`ws://127.0.0.1:${port}${path}`, Math.min(NETWORK_LIMIT_MS, (deadline - Date.now()) / 2));
-      if (failure === undefined) return { port, base: `http://127.0.0.1:${port}`, pid, kill };
+      if (failure === undefined) {
+        return { port, base: `http://127.0.0.1:${port}`, pid, isRunning: () => !hasExited && isAlive(pid), kill };
+      }
     }
     await sleep(POLL_MS);
   }
