@@ -1,0 +1,68 @@
+# Troubleshooting
+
+Start with this command. It checks everything between this computer and the page, in order, and says what to do about
+the first thing that is wrong:
+
+```sh
+cdphone doctor
+```
+
+Add `--target local:default` if you use the browser of the computer and no phone.
+
+## The phone is not in the list
+
+| `cdphone devices` says | What to do |
+|---|---|
+| nothing | Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
+| `unauthorized` | Unlock the phone and accept "Allow USB debugging". If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
+| `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
+| `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
+| `no_browser` | Open Chrome, or another browser, on the phone. Android closes the debugging port of a browser that is not running. |
+| `unavailable` | The message gives the reason, such as `adb` that is missing. |
+
+On Linux, `no permissions` means that your account cannot use the USB device. On Debian and Ubuntu, install
+`android-sdk-platform-tools-common`, then plug the phone in again.
+
+## The page does not load on the phone
+
+- **`localhost` on the phone is the phone itself.** To reach a server of this computer, such as
+  `http://localhost:5173`, run `adb reverse tcp:5173 tcp:5173` first.
+- **A certificate that this computer trusts is not trusted by the phone.** Use `http://localhost`, which browsers treat
+  as secure.
+
+## A command waits, then ends with `timeout`
+
+- The page may be blocked by a script that never ends. `cdphone open` always gets out of it, with a new tab.
+- `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
+- Android slows down a browser in the background. Bring it to the front.
+
+## `This browser has no WebGL2`
+
+Chrome no longer draws WebGL without a graphics card unless it is told to. On a virtual machine or a server, write this
+in `cdphone.config.json`, then run `cdphone down` and `cdphone up`:
+
+```json
+{ "local": { "backends": ["swiftshader"] } }
+```
+
+## JavaScript is cut or refused in PowerShell
+
+Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
+single quotes, or put it in a file and use `cdphone eval --file script.js`.
+
+## The screen of the phone stays on after a crash
+
+cdphone keeps the screen on while it runs, and gives the setting its previous value back with `cdphone down`. If the
+service was killed, run `cdphone up`, then `cdphone down`, with the phone connected.
+
+## Start again from nothing
+
+```sh
+cdphone down
+```
+
+Then delete `~/.cdphone`. It only holds the state of the service, its log, and the port given to each browser.
+
+If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
+`cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that
+you do not want to share.

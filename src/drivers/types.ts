@@ -1,0 +1,62 @@
+import type { ErrorBody } from '../core/errors.js';
+
+export interface Capabilities {
+  cdp: boolean;
+  eval: boolean;
+  screenshot: Array<'page' | 'screen' | 'canvas'>;
+  touch: 'real' | 'synthetic' | 'none';
+  thermal: boolean;
+}
+
+export interface DeviceStatus {
+  serial: string;
+  label: string;
+  driver: 'local' | 'android';
+  state: 'ready' | 'unauthorized' | 'offline' | 'locked' | 'no_browser' | 'unavailable';
+  hint?: string;
+  /** Set when the state is "unavailable", and on a PC that is ready when only some of its browsers could start. */
+  error?: ErrorBody;
+}
+
+export interface TargetDescriptor {
+  id: string;
+  driver: 'local' | 'android';
+  serial: string;
+  browser: { slug: string; name: string; version: string; package?: string };
+  capabilities: Capabilities;
+}
+
+export interface TargetHandle {
+  readonly descriptor: TargetDescriptor;
+  /**
+   * "http://127.0.0.1:<port>", where the browser answers. Ask again before each connection: a phone that was unplugged
+   * can come back on another port.
+   */
+  cdpBase(): Promise<string>;
+  wake(): Promise<void>;
+  /** Whether the screen is locked or off at this moment. It then cannot be captured, and neither can the page. */
+  isLocked(): Promise<boolean>;
+  /** Opens an address without the DevTools Protocol. */
+  openUrl(url: string): Promise<void>;
+  deviceInfo(): Promise<Record<string, unknown>>;
+  /** A PNG image of the whole screen. */
+  screenCapture(): Promise<Buffer>;
+}
+
+export interface ScanResult { devices: DeviceStatus[]; targets: TargetDescriptor[] }
+
+export interface Driver {
+  readonly name: 'local' | 'android';
+  start(): Promise<void>;
+  /**
+   * Rejects only when no device can be looked at. A problem with one device is reported in its status. A phone that is
+   * slow to answer is given as it was last seen, so as not to delay the others.
+   */
+  scan(): Promise<ScanResult>;
+  acquire(id: string): Promise<TargetHandle>;
+  /**
+   * Releases every device, whatever goes wrong with one of them. It then rejects if a phone could not get its own
+   * settings back: the driver has stopped all the same, and the user has to be told.
+   */
+  stop(): Promise<void>;
+}

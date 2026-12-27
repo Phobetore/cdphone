@@ -1,0 +1,237 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { delimiter, join, resolve } from 'node:path';
+import { MAX_DELAY_MS, ToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { isFile } from '../core/files.js';
+import { PNG_SIGNATURE } from '../core/png.js';
+import { parseDevices, type AdbDevice } from './parse.js';
+
+export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<ExecResult>;
+
+interface ExecResult { code: number; stdout: Buffer; stderr: string }
+
+const WINDOWS = process.platform === 'win32';
+const OUTPUT_LENGTH = 2000;
+const COMMAND_LENGTH = 200;
+
+/** The path of adb, or null. A path given explicitly is never replaced by another adb. */
+export function findAdb(explicit?: string | null): string | null {
+  if (explicit) return isFile(explicit) ? resolve(explicit) : null;
+  const { ANDROID_HOME, ANDROID_SDK_ROOT, LOCALAPPDATA } = process.env;
+  const directories = [
+    ...pathEntries(),
+    ...(ANDROID_HOME ? [join(ANDROID_HOME, 'platform-tools')] : []),
+    ...(ANDROID_SDK_ROOT ? [join(ANDROID_SDK_ROOT, 'platform-tools')] : []),
+    ...(LOCALAPPDATA ? [join(LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools')] : []),
+  ];
+  return directories.map((dir) => resolve(dir, WINDOWS ? 'adb.exe' : 'adb')).find(isFile) ?? null;
+}
+
+function pathEntries(): string[] {
+  const path = process.env.PATH ?? '';
+  if (!WINDOWS) return path.split(delimiter).filter(Boolean);
+  // An entry can be in quotes, and can then contain a semicolon.
+  return (path.match(/(?:"[^"]*"|[^;"])+/g) ?? []).map((entry) => entry.replaceAll('"', '')).filter(Boolean);
+}
+
+/** Runs the adb program at this path. */
+export function realExec(adbPath: string): Exec {
+  let server: ServerStart | undefined;
+  const forget = (start: ServerStart) => { if (server === start) server = undefined; };
+
+  // The commands share one start, and each of them waits for as long as it can. The last one to give up stops it.
+  const waitForServer = async (timeoutMs: number): Promise<ServerStart> => {
+    const start = server ??= startServer(adbPath);
+    start.waiting++;
+    try {
+      // Without a server, the command still runs: it tries to start one too, and says what goes wrong.
+      if (!await withTimeout(start.succeeded, timeoutMs, 'adb start-server')) forget(start);
+      return start;
+    } catch (e) {
+      if (!isTimeout(e) || start.waiting === 1) {
+        forget(start);
+        start.stop();
+      }
+      throw e;
+    } finally {
+      start.waiting--;
+    }
+  };
+
+  return async (args, { timeoutMs }) => {
+    const deadline = Date.now() + timeoutMs;
+    try {
+      const start = await waitForServer(timeoutMs);
+      const result = await run(adbPath, args, deadline - Date.now());
+      if (result) return result;
+      // The server may be what did not answer, or be stopped by the user as advised below.
+      forget(start);
+    } catch (e) {
+      if (!isTimeout(e)) throw cannotRun(adbPath, args, e as NodeJS.ErrnoException);
+    }
+    throw new ToolError('timeout', `${commandLine(args)} did not finish within ${timeoutMs} ms`, {
+      hint: 'Check the cable and that the phone still responds, then run "adb kill-server". '
+        + 'To allow more time, set timeouts.adbMs in cdphone.config.json.',
+    });
+  };
+}
+
+interface ServerStart {
+  succeeded: Promise<boolean>;
+  /** How many commands wait for it. */
+  waiting: number;
+  stop(): void;
+}
+
+/**
+ * A command starts the server if needed, and on Windows the server can then keep the output of that command open for as
+ * long as it runs. Started here on its own, it has no output to hold.
+ */
+function startServer(adbPath: string): ServerStart {
+  let child: ChildProcess | undefined;
+  const succeeded = new Promise<boolean>((done, reject) => {
+    child = spawn(adbPath, ['start-server'], { stdio: 'ignore', windowsHide: true });
+    child.on('error', reject);
+    child.on('exit', (code) => done(code === 0));
+  });
+  return { succeeded, waiting: 0, stop: () => { child?.kill('SIGKILL'); } };
+}
+
+/** The command as it appears in messages. An address to open can be very long. */
+function commandLine(args: string[]): string {
+  return `adb ${args.join(' ')}`.slice(0, COMMAND_LENGTH);
+}
+
+function isTimeout(e: unknown): boolean {
+  return e instanceof ToolError && e.code === 'timeout';
+}
+
+function cannotRun(adbPath: string, args: string[], { code, message }: NodeJS.ErrnoException): ToolError {
+  if (code === 'ENOENT' || code === 'EACCES') {
+    return new ToolError('adb_not_found', `${adbPath} cannot be run: ${message}`);
+  }
+  return new ToolError('internal', `${adbPath} cannot run "${commandLine(args)}": ${message}`, {
+    hint: 'Run this command in a terminal to see what is wrong. If adb does not start there either, install it again, '
+      + 'or correct android.adbPath in cdphone.config.json.',
+  });
+}
+
+/** Resolves to undefined when the time is up. */
+function run(adbPath: string, args: string[], timeoutMs: number): Promise<ExecResult | undefined> {
+  if (timeoutMs <= 0) return Promise.resolve(undefined);
+  return new Promise((done, reject) => {
+    execFile(adbPath, args, {
+      encoding: 'buffer',
+      maxBuffer: Infinity,
+      windowsHide: true,
+      timeout: Math.min(timeoutMs, MAX_DELAY_MS),
+      killSignal: 'SIGKILL',
+    }, (error, stdout, stderr) => {
+      if (typeof error?.code === 'string') return reject(error);
+      // If the server was stopped and this command started it again, the output stays open until the time limit.
+      // The command itself has ended by then, with an exit code, and its output is complete.
+      if (error?.killed && error.signal) return done(undefined);
+      done({ code: error ? error.code ?? 1 : 0, stdout, stderr: stderr.toString() });
+    });
+  });
+}
+
+// Only whole phrases of adb itself: the commands run on the phone write to the same place, and a shell that does not
+// know a command also says "not found".
+const FAILURES: [pattern: RegExp, code: ErrorCode][] = [
+  [/^.*device unauthorized.*$/m, 'device_unauthorized'],
+  [/^.*(?:device offline|device still |device (?:'.*' )?not found|no devices|error: closed).*$/m, 'device_offline'],
+  [/^.*cannot bind.*$/m, 'port_in_use'],
+];
+
+function failure(args: string[], result: ExecResult, otherwise = `exit code ${result.code}`): ToolError {
+  const command = commandLine(args);
+  const stdout = result.stdout.toString().slice(0, OUTPUT_LENGTH);
+  const stderr = result.stderr.slice(0, OUTPUT_LENGTH);
+  const details = { exitCode: result.code, stdout, stderr };
+  for (const [pattern, code] of FAILURES) {
+    const line = pattern.exec(result.stderr)?.[0];
+    if (line) return new ToolError(code, `${command}: ${line}`, { retryable: code === 'device_offline', details });
+  }
+  // Some commands of the phone write their errors on the standard output.
+  return new ToolError('internal', `${command}: ${stderr.trim() || stdout.trim() || otherwise}`, {
+    hint: 'Run this command in a terminal to see what is wrong. "adb kill-server" makes adb start afresh.',
+    details,
+  });
+}
+
+const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex');
+
+export class Adb {
+  constructor(private readonly exec: Exec, private readonly timeoutMs: number) {}
+
+  /** The version of the platform-tools, or that of adb itself if it is too old to tell. */
+  async version(): Promise<string> {
+    const text = await this.text(['version']);
+    return (/^Version (\S+)/m.exec(text) ?? /version (\S+)/.exec(text))?.[1] ?? text.trim();
+  }
+
+  async devices(): Promise<AdbDevice[]> {
+    return parseDevices(await this.text(['devices', '-l']));
+  }
+
+  shell(serial: string, command: string): Promise<string> {
+    return this.text(['-s', serial, 'shell', command]);
+  }
+
+  /** Port 0 lets adb choose a free port. Returns the port. */
+  async forward(serial: string, localPort: number, abstractSocket: string): Promise<number> {
+    const args = ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${abstractSocket}`];
+    const result = await this.execute(args);
+    const port = localPort || Number(result.stdout.toString());
+    if (!port) throw failure(args, result, 'adb did not print the port it chose');
+    return port;
+  }
+
+  /** The ports open for all the phones, each as "<serial> tcp:<port> localabstract:<socket>". */
+  async listForwards(): Promise<string[]> {
+    return (await this.text(['forward', '--list'])).split(/\r?\n/);
+  }
+
+  async removeForward(serial: string, localPort: number): Promise<void> {
+    await this.remove(['-s', serial, 'forward', '--remove', `tcp:${localPort}`]);
+  }
+
+  async reverse(serial: string, devicePort: number, hostPort: number): Promise<void> {
+    await this.text(['-s', serial, 'reverse', `tcp:${devicePort}`, `tcp:${hostPort}`]);
+  }
+
+  async removeReverse(serial: string, devicePort: number): Promise<void> {
+    await this.remove(['-s', serial, 'reverse', '--remove', `tcp:${devicePort}`]);
+  }
+
+  async screencap(serial: string): Promise<Buffer> {
+    const args = ['-s', serial, 'exec-out', 'screencap', '-p'];
+    const result = await this.execute(args);
+    const output = result.stdout;
+    // exec-out succeeds whatever happens on the phone, and puts the messages of the command in its output. A phone
+    // with two screens gets a warning before the image.
+    const start = output.indexOf(PNG_SIGNATURE);
+    if (start === -1) throw failure(args, result, 'no image');
+    const end = output.lastIndexOf(PNG_END);
+    if (end === -1) {
+      const message = `adb ${args.join(' ')}: the image stops before its end`;
+      throw new ToolError('device_offline', message, { retryable: true });
+    }
+    return output.subarray(start, end + PNG_END.length);
+  }
+
+  private async text(args: string[]): Promise<string> {
+    return (await this.execute(args)).stdout.toString();
+  }
+
+  // adb drops the ports of a phone that is unplugged.
+  private async remove(args: string[]): Promise<void> {
+    await this.execute(args, /listener '.*' not found/);
+  }
+
+  private async execute(args: string[], harmless?: RegExp): Promise<ExecResult> {
+    const result = await this.exec(args, { timeoutMs: this.timeoutMs });
+    if (result.code !== 0 && !harmless?.test(result.stderr)) throw failure(args, result);
+    return result;
+  }
+}

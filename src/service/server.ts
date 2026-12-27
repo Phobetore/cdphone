@@ -1,0 +1,385 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Adb, findAdb, realExec, type Exec } from '../adb/adb.js';
+import type { Config } from '../core/config.js';
+import { fail, ok, type Ok } from '../core/envelope.js';
+import { hintFor, LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { listenOnLocalhost } from '../core/ports.js';
+import {
+  clearState, readForwards, readPorts, readScreenSettings, readState, stateDir, writeForwards, writePorts,
+  writeScreenSettings, writeState,
+} from '../core/state.js';
+import { version } from '../core/version.js';
+import { createAndroidDriver } from '../drivers/android.js';
+import { createLocalDriver } from '../drivers/local.js';
+import type { Driver } from '../drivers/types.js';
+import { startGateway, type Gateway } from '../gateway/gateway.js';
+import { startStaticServer, type StaticServer } from '../serve/static.js';
+import { createTargetCommands, type Body, type Command } from './commands.js';
+import { CurrentPage } from './current-page.js';
+import { Registry, type ListedTarget } from './registry.js';
+
+export interface RunningService {
+  controlPort: number;
+  token: string;
+  /** Resolves once the service has stopped, whoever asked for it. */
+  stopped: Promise<void>;
+  /** Never rejects: what went wrong is in the log. */
+  stop(): Promise<void>;
+}
+
+/** What the command "status" gives. */
+export interface ServiceStatus {
+  version: string;
+  pid: number;
+  startedAt: string;
+  controlPort: number;
+  serve: { dir: string; port: number } | null;
+  /** What it looks at, even when it finds nothing there. */
+  drivers: Driver['name'][];
+  targets: ListedTarget[];
+}
+
+interface ServiceOptions {
+  config: Config;
+  cwd: string;
+  /** Those of the configuration by default. */
+  drivers?: Driver[];
+  /** Runs the commands of adb. By default, with the adb of the configuration, or the one found on this PC. */
+  adbExec?: Exec;
+  log: (line: string) => void;
+}
+
+const REFRESH_INTERVAL_MS = 2000;
+const REFRESH_LIMIT_MS = 3000;
+// The browser of this PC can take this long to start.
+const FIRST_REFRESH_LIMIT_MS = 15_000;
+const DRIVER_STOP_LIMIT_MS = 30_000;
+const CLOSE_LIMIT_MS = 1000;
+const MAX_BODY = 16 * 1024 * 1024;
+const CLEAN_UP_HINT = 'Run "cdphone up", then "cdphone down": the next start cleans up what is left.';
+
+/** The answer to a request that does not lead to any command. */
+class Refusal extends ToolError {
+  constructor(readonly status: number, message: string, hint?: string) {
+    super('bad_usage', message, { hint });
+  }
+}
+
+export async function startService(opts: ServiceOptions): Promise<RunningService> {
+  const { config } = opts;
+  const { dir, port } = config.serve;
+  const files = dir === null ? undefined : await startStaticServer({ root: dir, port });
+  const drivers = opts.drivers ?? createDrivers(config, files ? [files.port] : [], opts.adbExec);
+  const service = new Service({ ...opts, drivers }, files, await readPorts());
+  try {
+    await service.start();
+  } catch (e) {
+    await service.stop();
+    throw e;
+  }
+  return service;
+}
+
+function createDrivers({ local, android, timeouts }: Config, reversePorts: number[], adbExec?: Exec): Driver[] {
+  const drivers: Driver[] = [];
+  if (local.enabled) drivers.push(createLocalDriver(local, { profileRoot: join(stateDir(), 'profiles') }));
+  if (android.enabled) {
+    const adbPath = findAdb(android.adbPath);
+    const exec = adbExec ?? (adbPath === null ? undefined : realExec(adbPath));
+    drivers.push(!exec ? withoutAdb(android.adbPath) : createAndroidDriver({
+      adb: new Adb(exec, timeouts.adbMs),
+      reversePorts,
+      savedSettings: { read: readScreenSettings, write: writeScreenSettings },
+      savedForwards: { read: readForwards, write: writeForwards },
+    }));
+  }
+  return drivers;
+}
+
+/** Says that adb is missing in place of the phones. The browser of this PC does not need it. */
+function withoutAdb(adbPath: string | null): Driver {
+  const failure = async (): Promise<never> => {
+    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
+      hint: `${hintFor('adb_not_found')} Then run "cdphone down" and "cdphone up".`,
+    });
+  };
+  return { name: 'android', start: async () => {}, scan: failure, acquire: failure, stop: async () => {} };
+}
+
+class Service implements RunningService {
+  readonly token = randomBytes(32).toString('hex');
+  readonly stopped: Promise<void>;
+  controlPort = 0;
+  readonly #startedAt = new Date().toISOString();
+  readonly #registry: Registry;
+  readonly #commands: Map<string, Command>;
+  readonly #server = createServer({ requireHostHeader: false }, (req, res) => {
+    this.#answer(req, res).catch((e: unknown) => {
+      this.opts.log(`a command could not be answered: ${toToolError(e).message}`);
+      res.destroy();
+    });
+  });
+  readonly #gateways = new Map<string, Gateway>();
+  /** Why some targets have no gateway, so that each reason is only written once. */
+  readonly #problems = new Map<string, string>();
+  /** Kept when a target goes away, for its console to go on when it comes back. */
+  readonly #pages = new Map<string, CurrentPage>();
+  readonly #ending = new AbortController();
+  #reconciling: Promise<void> = Promise.resolve();
+  #release: Promise<string[]> | undefined;
+  #closing: Promise<void> | undefined;
+  #noteStopped = () => {};
+
+  constructor(
+    private readonly opts: ServiceOptions & { drivers: Driver[] },
+    private readonly files: StaticServer | undefined,
+    ports: Record<string, number>,
+  ) {
+    const { config, cwd, drivers, log } = opts;
+    this.stopped = new Promise((resolve) => { this.#noteStopped = resolve; });
+    this.#registry = new Registry(drivers, {
+      aliases: config.aliases,
+      basePort: config.gateway.basePort,
+      ports,
+      savePorts: writePorts,
+    });
+    const listTargets = () => this.#listTargets();
+    const commands: Record<string, Command> = {
+      ...createTargetCommands({
+        config,
+        cwd,
+        registry: this.#registry,
+        files,
+        listTargets,
+        pageOf: (id) => this.#pageOf(id),
+        isStopping: () => this.#isStopping,
+        log,
+      }),
+      status: async (): Promise<ServiceStatus> => ({
+        version,
+        pid: process.pid,
+        startedAt: this.#startedAt,
+        controlPort: this.controlPort,
+        serve: files ? { dir: files.root, port: files.port } : null,
+        drivers: [...new Set(drivers.map(({ name }) => name))],
+        targets: listTargets(),
+      }),
+      devices: async () => {
+        await this.#refresh(REFRESH_LIMIT_MS);
+        return { devices: this.#registry.list().devices, targets: listTargets() };
+      },
+      shutdown: async () => ({ warnings: await this.#releaseAll() }),
+    };
+    this.#commands = new Map(Object.entries(commands));
+  }
+
+  async start(): Promise<void> {
+    await this.#refresh(FIRST_REFRESH_LIMIT_MS);
+    this.controlPort = await listenOnLocalhost(this.#server, 0);
+    const { token, controlPort } = this;
+    await writeState({ pid: process.pid, controlPort, token, startedAt: this.#startedAt, version });
+    void this.#watch();
+  }
+
+  stop(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+
+  get #isStopping(): boolean {
+    return this.#ending.signal.aborted;
+  }
+
+  async #watch(): Promise<void> {
+    while (!this.#isStopping) {
+      await sleep(REFRESH_INTERVAL_MS, undefined, { signal: this.#ending.signal }).catch(() => {});
+      await this.#refresh(REFRESH_LIMIT_MS);
+    }
+  }
+
+  /** Never rejects. What a device says after the limit is taken into account the next time. */
+  async #refresh(limitMs: number): Promise<void> {
+    if (this.#isStopping) return;
+    await withTimeout(this.#registry.refresh(), limitMs, 'The scan').catch(() => {});
+    this.#reconciling = this.#reconciling.then(() => this.#reconcile());
+    await this.#reconciling;
+  }
+
+  /** Opens a gateway for each target found, and closes what belongs to the targets that are gone. Never rejects. */
+  async #reconcile(): Promise<void> {
+    if (this.#isStopping) return;
+    const targets = this.#listTargets();
+    const isGone = ([id]: [string, unknown]) => !targets.some((target) => target.id === id);
+    await Promise.all([
+      ...targets.map((target) => this.#openGateway(target)),
+      ...[...this.#gateways].filter(isGone).map(([id, gateway]) => {
+        this.#gateways.delete(id);
+        this.opts.log(`${id}: the target is gone`);
+        return gateway.close();
+      }),
+      ...[...this.#pages].filter(isGone).map(([, page]) => page.release()),
+    ]);
+  }
+
+  async #openGateway({ id, driver }: ListedTarget): Promise<void> {
+    if (this.#gateways.has(id)) return;
+    const { config: { gateway: { metricsOverride, raw } }, log } = this.opts;
+    try {
+      const gateway = await startGateway({
+        port: await this.#registry.portFor(id),
+        handle: await this.#registry.handle(id),
+        metricsOverride: driver === 'local' ? 'pass' : metricsOverride,
+        raw,
+        log,
+      });
+      this.#gateways.set(id, gateway);
+      this.#problems.delete(id);
+      log(`${id}: ready at http://127.0.0.1:${gateway.port}`);
+    } catch (e) {
+      const { message } = toToolError(e);
+      if (this.#problems.get(id) !== message) log(`${id}: no gateway for this target: ${message}`);
+      this.#problems.set(id, message);
+    }
+  }
+
+  #listTargets(): ListedTarget[] {
+    return this.#registry.list().targets.map((target) => (
+      // The port given to a target does not lead to it as long as another program uses it.
+      { ...target, gatewayPort: this.#gateways.get(target.id)?.port ?? null }
+    ));
+  }
+
+  #pageOf(id: string): CurrentPage {
+    const page = this.#pages.get(id) ?? new CurrentPage((line) => this.opts.log(`${id}: ${line}`));
+    this.#pages.set(id, page);
+    return page;
+  }
+
+  /** Lets go of everything, except the server of the commands. Gives what the user has to be told. */
+  #releaseAll(): Promise<string[]> {
+    this.#release ??= this.#releaseInOrder();
+    return this.#release;
+  }
+
+  async #releaseInOrder(): Promise<string[]> {
+    const warnings: string[] = [];
+    const attempt = async (work: () => Promise<void>) => {
+      try {
+        await work();
+      } catch (e) {
+        const { code, message, hint } = toToolError(e);
+        // The usual advice is about a command that failed, not about a service that stops.
+        const warning = `${message}. ${hint === hintFor(code) ? CLEAN_UP_HINT : hint}`;
+        warnings.push(warning);
+        this.opts.log(warning);
+      }
+    };
+    this.#ending.abort();
+    await this.#reconciling;
+    await Promise.all([...this.#pages.values()].map((page) => page.release()));
+    await Promise.all([...this.#gateways.values()].map((gateway) => gateway.close()));
+    await this.files?.close();
+    await Promise.all(this.opts.drivers.map((driver) => attempt(() => (
+      withTimeout(driver.stop(), DRIVER_STOP_LIMIT_MS, `Stopping the ${driver.name} driver`)
+    ))));
+    await attempt(async () => {
+      // Another service may have started since.
+      if ((await readState())?.token === this.token) await clearState();
+    });
+    return warnings;
+  }
+
+  async #close(): Promise<void> {
+    await this.#releaseAll();
+    const closed = new Promise<void>((resolve) => { this.#server.close(() => resolve()); });
+    await withTimeout(closed, CLOSE_LIMIT_MS, 'Closing the connections').catch(() => {});
+    this.#server.closeAllConnections();
+    await closed;
+    this.#noteStopped();
+  }
+
+  async #answer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { status, body } = await this.#run(req, res);
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+    }).end(body);
+  }
+
+  async #run(req: IncomingMessage, res: ServerResponse): Promise<{ status: number; body: string }> {
+    const startedAt = Date.now();
+    let target: string | undefined;
+    const client = new AbortController();
+    // Also emitted once the answer is sent, when nothing is left to end.
+    res.on('close', () => client.abort(new ToolError('timeout', 'The client no longer waits for this command')));
+    try {
+      this.#authorize(req);
+      const { url = '', method } = req;
+      const [, name = ''] = /^\/v1\/(\w+)$/.exec(url) ?? [];
+      const command = this.#commands.get(name);
+      if (!command) throw new Refusal(404, `There is no command at ${url.slice(0, 200)}`);
+      if (method !== 'POST') throw new Refusal(405, 'A command must be sent with the method POST');
+      const body = await readBody(req);
+      // The service ends once this answer is sent, or its client gone.
+      if (name === 'shutdown') res.on('close', () => { void this.stop(); });
+      else if (this.#isStopping) throw new ToolError('service_not_running', 'The service is stopping');
+      const data = await command(body, { signal: client.signal, noteTarget: (id) => { target = id; } });
+      return { status: 200, body: toText(ok(data, { target, startedAt })) };
+    } catch (e) {
+      return { status: e instanceof Refusal ? e.status : 200, body: JSON.stringify(fail(e, { target, startedAt })) };
+    }
+  }
+
+  #authorize({ headers: { host = '', origin, authorization = '' } }: IncomingMessage): void {
+    const hosts = [`127.0.0.1:${this.controlPort}`, `localhost:${this.controlPort}`];
+    // A web site can make its own name lead to this PC.
+    if (!hosts.includes(host.toLowerCase())) {
+      throw new Refusal(403, `The Host header must be ${hosts.join(' or ')}`);
+    }
+    if (origin !== undefined) throw new Refusal(403, 'A web page cannot send commands');
+    // The comparison requires the same length on both sides, which digests always have.
+    const digest = (text: string) => createHash('sha256').update(text).digest();
+    if (!timingSafeEqual(digest(authorization), digest(`Bearer ${this.token}`))) {
+      throw new Refusal(403, 'The Authorization header does not hold the token of this service', (
+        `Send "Authorization: Bearer <token>". The token is in state.json, in ${stateDir()}.`
+      ));
+    }
+  }
+}
+
+/** Fails when the answer is longer than the longest text that Node can make. */
+function toText(answer: Ok<unknown>): string {
+  try {
+    return JSON.stringify(answer);
+  } catch (e) {
+    throw new ToolError('internal', `The answer cannot be sent: ${toToolError(e).message}`, { hint: LESS_DATA });
+  }
+}
+
+async function readBody(req: IncomingMessage): Promise<Body> {
+  const text = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      // What exceeds the limit is read all the same: a client cut off while it sends would not see the answer.
+      if (size <= MAX_BODY) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (size <= MAX_BODY) resolve(Buffer.concat(chunks).toString('utf8'));
+      else reject(new Refusal(413, `A command cannot be larger than ${MAX_BODY / 1024 / 1024} MiB`));
+    });
+    req.on('error', reject);
+  });
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch (e) {
+    throw new Refusal(400, `The command is not valid JSON: ${(e as Error).message}`);
+  }
+  if (typeof body === 'object' && body !== null && !Array.isArray(body)) return body as Body;
+  throw new Refusal(400, 'The command must be a JSON object');
+}

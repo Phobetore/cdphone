@@ -1,0 +1,157 @@
+import { EventEmitter } from 'node:events';
+import { debuglog } from 'node:util';
+import WebSocket from 'ws';
+import { LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
+
+// Screenshots and large evaluation results exceed the 100 MiB that ws accepts by default.
+export const MAX_PAYLOAD = 256 * 1024 * 1024;
+const CLOSE_LIMIT_MS = 1000;
+
+const debug = debuglog('cdphone');
+
+interface Message {
+  id?: number;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+interface Call { method: string; resolve(result: unknown): void; reject(e: ToolError): void }
+
+export function tooLarge(what: string): ToolError {
+  return new ToolError('page_exception', `${what}: the answer is larger than ${MAX_PAYLOAD / 1024 / 1024} MiB`, {
+    hint: LESS_DATA,
+  });
+}
+
+export class CdpClient {
+  readonly closed: Promise<{ code: number; reason: string }>;
+  readonly #socket: WebSocket;
+  readonly #timeoutMs: number;
+  readonly #events = new EventEmitter().setMaxListeners(0);
+  readonly #pending = new Map<number, Call>();
+  #lastId = 0;
+  #closure: string | undefined;
+
+  static async connect(wsUrl: string, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<CdpClient> {
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(wsUrl, { maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+    } catch (e) {
+      throw new ToolError('bad_usage', `Invalid address "${wsUrl}": ${toToolError(e).message}`, {
+        hint: 'Give a complete address, such as ws://127.0.0.1:9222/devtools/page/<id>.',
+      });
+    }
+    const opened = new Promise<void>((resolve, reject) => {
+      socket.on('open', resolve);
+      socket.on('error', reject);
+      socket.on('unexpected-response', (_req, res) => reject(new ToolError(
+        'target_not_found',
+        `${wsUrl} refused the connection with status ${res.statusCode}`,
+        { hint: 'The page may have been closed. Open it again with "cdphone open".' },
+      )));
+    });
+    try {
+      await withTimeout(opened, opts.timeoutMs, `Connecting to ${wsUrl}`, opts.signal);
+    } catch (e) {
+      socket.terminate();
+      if (e instanceof ToolError) throw e;
+      throw new ToolError('browser_not_running', `Cannot connect to ${wsUrl}: ${toToolError(e).message}`, {
+        retryable: true,
+      });
+    }
+    return new CdpClient(socket, opts.timeoutMs);
+  }
+
+  private constructor(socket: WebSocket, timeoutMs: number) {
+    this.#socket = socket;
+    this.#timeoutMs = timeoutMs;
+
+    let failure: NodeJS.ErrnoException | undefined;
+    socket.on('error', (e) => { failure = e; });
+    socket.on('message', (data) => this.#receive(String(data)));
+    this.closed = new Promise((resolve) => {
+      socket.on('close', (code, text) => {
+        const reason = String(text) || (failure?.message ?? '');
+        this.#closure = reason ? `${code}, ${reason}` : String(code);
+        const isTooLarge = failure?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH';
+        for (const call of this.#pending.values()) {
+          call.reject(isTooLarge ? tooLarge(call.method) : this.#closedError(call.method));
+        }
+        this.#pending.clear();
+        resolve({ code, reason });
+      });
+    });
+  }
+
+  /** Without a timeout of its own, a call is bounded by the one given to connect. */
+  async send<T = unknown>(
+    method: string,
+    params: object = {},
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    if (this.#closure !== undefined) throw this.#closedError(method);
+    const id = ++this.#lastId;
+    const message = JSON.stringify({ id, method, params });
+    const reply = new Promise<unknown>((resolve, reject) => {
+      this.#pending.set(id, { method, resolve, reject });
+    });
+    this.#socket.send(message);
+    try {
+      return await withTimeout(reply, opts.timeoutMs ?? this.#timeoutMs, method, opts.signal) as T;
+    } finally {
+      this.#pending.delete(id);
+    }
+  }
+
+  /** A handler that fails is only reported when NODE_DEBUG contains "cdphone". */
+  on(event: string, handler: (params: any) => void): () => void {
+    const listener = (params: unknown) => {
+      // The promise catches an exception as well as the failure of an async handler.
+      new Promise((resolve) => { resolve(handler(params)); })
+        .catch((e: unknown) => { debug('the handler of %s failed: %o', event, e); });
+    };
+    this.#events.on(event, listener);
+    return () => { this.#events.off(event, listener); };
+  }
+
+  async close(): Promise<void> {
+    this.#socket.close();
+    try {
+      await withTimeout(this.closed, CLOSE_LIMIT_MS, 'Closing the connection');
+    } catch {
+      this.#socket.terminate();
+      await this.closed;
+    }
+  }
+
+  #receive(text: string): void {
+    let message: Message | null;
+    try {
+      message = JSON.parse(text) as Message | null;
+    } catch {
+      this.#socket.close(1003, 'not a DevTools message');
+      return;
+    }
+    if (typeof message !== 'object' || message === null) return;
+    if (message.id === undefined) {
+      const { method, params } = message;
+      // An EventEmitter throws an event named "error" that nobody listens to.
+      if (method && this.#events.listenerCount(method) > 0) this.#events.emit(method, params);
+      return;
+    }
+    const call = this.#pending.get(message.id);
+    if (!call) return;
+    const { error } = message;
+    if (error) call.reject(new ToolError('internal', `${call.method}: ${error.message}`, { details: error }));
+    else call.resolve(message.result);
+  }
+
+  #closedError(method: string): ToolError {
+    return new ToolError('browser_not_running', `${method}: the connection to the page is closed (${this.#closure})`, {
+      hint: 'The page or the browser was closed, or the phone was unplugged. Check both, then run the command again.',
+      retryable: true,
+    });
+  }
+}

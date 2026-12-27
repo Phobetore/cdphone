@@ -1,0 +1,23 @@
+WINDOW MANAGER LAST ANR (dumpsys window lastanr)
+  <no ANR has occurred since boot>
+
+WINDOW MANAGER POLICY STATE (dumpsys window policy)
+    mSafeMode=false mSystemReady=true mSystemBooted=true
+    mCameraLensCoverState=CAMERA_LENS_COVER_ABSENT
+    mWakeGestureEnabledSetting=false
+    mKeyguardDrawComplete=true mWindowManagerDrawComplete=true
+    KeyguardServiceDelegate
+      showing=false
+      inputRestricted=false
+      occluded=false
+      secure=true
+    DisplayPolicy
+      mAwake=true mScreenOnEarly=true mScreenOnFully=true
+      mTopIsFullscreen=false
+      mShowingDream=false mDreamingLockscreen=false
+
+WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+  Display: mDisplayId=0 rootTasks=3
+    init=1080x2340 450dpi cur=1080x2340 app=1080x2340 rng=1080x1006-2340x2266
+    isKeyguardShowing=false
+  mCurrentFocus=Window{a41f3c2 u0 com.android.chrome/com.google.android.apps.chrome.Main}

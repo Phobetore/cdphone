@@ -1,0 +1,517 @@
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Adb } from '../adb/adb.js';
+import { parseKeyguard, type AdbDevice } from '../adb/parse.js';
+import { activateTarget, closeTarget, listTargets, newTarget } from '../cdp/http.js';
+import { Budget } from '../core/budget.js';
+import type { Config } from '../core/config.js';
+import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { readPorts, stateDir } from '../core/state.js';
+import {
+  isWebView, isWebViewSocket, notReady, NOTICE_LIMIT_MS, readSockets, readWindow, silentBrowserHint,
+} from '../drivers/android.js';
+import { findChrome } from '../drivers/local-chrome.js';
+import type { DeviceStatus } from '../drivers/types.js';
+import { PageSession } from '../pages/page-session.js';
+import type { callService } from '../service/client.js';
+import { PAGE_GONE } from '../service/current-page.js';
+import { startedWithout, type ListedTarget } from '../service/registry.js';
+import type { ServiceStatus } from '../service/server.js';
+
+export interface CheckResult {
+  id: string;
+  ok: boolean;
+  /** Set when there was nothing to check, or when an earlier problem prevented it. The check is then not ok either. */
+  skipped: boolean;
+  detail: string;
+  /** That of the problem found. */
+  code?: ErrorCode;
+  hint?: string;
+}
+
+interface DoctorContext {
+  config: Config;
+  adb: Adb | null;
+  call: typeof callService;
+  /**
+   * The id or the alias of the only target to check. By default, every browser of the phones, or else of this PC. Any
+   * application can have a WebView, so these only count when no browser is open, or when that of their phone is silent.
+   */
+  target?: string;
+}
+
+/** What to say when all is well, or why there is nothing to check. A problem is thrown. */
+type Outcome = string | { skipped: string };
+
+type CheckId = 'node' | 'adb' | 'devices' | 'authorization' | 'screen' | 'browsers' | 'service' | 'ports'
+  | 'serve_reachable' | 'page_eval';
+
+const PHONE_CHECKS: CheckId[] = ['adb', 'devices', 'authorization', 'screen', 'browsers'];
+
+/** The checks as they are given, each with those that it cannot do without. */
+const NEEDS: Record<CheckId, CheckId[]> = {
+  node: [],
+  adb: [],
+  devices: ['adb'],
+  authorization: ['adb', 'devices'],
+  screen: ['adb', 'devices', 'authorization'],
+  browsers: ['adb', 'devices', 'authorization'],
+  service: [],
+  ports: ['service'],
+  serve_reachable: [...PHONE_CHECKS, 'service', 'ports', 'page_eval'],
+  page_eval: [...PHONE_CHECKS, 'service'],
+};
+const CHECKS = Object.keys(NEEDS) as CheckId[];
+const ENVIRONMENT_CHECKS = ['node', 'adb', 'service', 'ports'];
+
+const OLDEST_NODE = 22;
+const STATUS_LIMIT_MS = 5000;
+/** How long before the time is up the service has to answer, even to say that it was too short. */
+const ANSWER_MARGIN_MS = 1000;
+const POLL_MS = 500;
+/** How long the service can take to notice what has changed on a phone, with a margin for the time that adb takes. */
+const CATCH_UP_LIMIT_MS = NOTICE_LIMIT_MS + 3000;
+/**
+ * What it takes to ask the service for its devices once more, then to do the checks that follow. A short time limit
+ * only keeps a third of itself for that.
+ */
+const LAST_LOOK_MS = 5000;
+const LOAD_LIMIT_MS = 10_000;
+const CLEAN_UP_LIMIT_MS = 2000;
+
+const USB_HINT = process.platform === 'win32'
+  ? ' If it is already connected, install the USB driver of its manufacturer.'
+  : '';
+
+/** Looks for what prevents cdphone from working. Does not start the service, nor change any setting of a phone. */
+export function runDoctor(ctx: DoctorContext): Promise<CheckResult[]> {
+  return new Examination(ctx).run();
+}
+
+export function doctorExitCode(results: CheckResult[]): number {
+  const first = results.find(isRed);
+  if (!first) return 0;
+  // A check of the page can fail because something is missing on the PC, such as its browser.
+  const isOnPc = ENVIRONMENT_CHECKS.includes(first.id) || (first.code !== undefined && exitCodeFor(first.code) === 3);
+  return isOnPc ? 3 : 4;
+}
+
+class Examination {
+  readonly #results = new Map<CheckId, CheckResult>();
+  readonly #budget: Budget;
+  /** The id of the only target to check, if any. */
+  readonly #wanted: string | undefined;
+  readonly #isOnPc: boolean;
+  #phones: AdbDevice[] = [];
+  /** The names of the DevTools sockets open on each phone. */
+  #sockets = new Map<string, string[]>();
+  /** The serial numbers of the devices that should have a target to check. */
+  #expected: string[] = [];
+  #status!: ServiceStatus;
+  #devices: DeviceStatus[] = [];
+  /** Everything that the service lists. */
+  #listed: ListedTarget[] = [];
+  /** The same, or only the target to check. */
+  #targets: ListedTarget[] = [];
+
+  constructor(private readonly ctx: DoctorContext) {
+    const { config: { aliases, android, timeouts }, target } = ctx;
+    this.#wanted = target !== undefined && Object.hasOwn(aliases, target) ? aliases[target] : target;
+    this.#isOnPc = !android.enabled || this.#wanted?.startsWith('local:') === true;
+    if (this.#isOnPc) this.#expected = ['local'];
+    this.#budget = new Budget('The checks', timeouts.commandMs, { hint: 'Allow more time with --timeout.' });
+  }
+
+  async run(): Promise<CheckResult[]> {
+    await this.#check('node', async () => nodeVersion());
+    await this.#check('adb', async () => `adb ${await this.#adb.version()}`);
+    await this.#check('devices', () => this.#findPhones());
+    await this.#check('authorization', () => this.#checkAuthorization());
+    await this.#check('screen', () => this.#checkScreens());
+    await this.#check('browsers', () => this.#findBrowsers());
+    this.#noteBrowserOfPc();
+    await this.#check('service', () => this.#askService());
+    await this.#check('ports', () => this.#checkPorts());
+    // First, because a page that cannot compute cannot reach anything either.
+    await this.#check('page_eval', () => this.#evaluate());
+    await this.#check('serve_reachable', () => this.#reachFiles());
+    return CHECKS.map((id) => this.#results.get(id)!);
+  }
+
+  async #check(id: CheckId, work: () => Promise<Outcome>): Promise<void> {
+    this.#results.set(id, { id, ...await this.#resultOf(id, work) });
+  }
+
+  async #resultOf(id: CheckId, work: () => Promise<Outcome>): Promise<Omit<CheckResult, 'id'>> {
+    const skip = (detail: string) => ({ ok: false, skipped: true, detail });
+    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this PC');
+    const cause = NEEDS[id].find((need) => isRed(this.#results.get(need)!));
+    if (cause) return skip(`Not checked, because of the problem with "${cause}"`);
+    try {
+      const { left, step } = this.#budget;
+      const outcome = await withTimeout(work(), left, step);
+      return typeof outcome === 'string' ? { ok: true, skipped: false, detail: outcome } : skip(outcome.skipped);
+    } catch (e) {
+      const { code, message, hint } = toToolError(this.#budget.isSpent ? this.#budget.spent() : e);
+      return { ok: false, skipped: false, detail: message, code, hint };
+    }
+  }
+
+  get #adb(): Adb {
+    const { adb, config: { android: { adbPath } } } = this.ctx;
+    if (adb) return adb;
+    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC');
+  }
+
+  /** How to leave the phones out, if the browser of this PC can be checked. */
+  get #adviceForPc(): string {
+    const { enabled, backends: [backend] } = this.ctx.config.local;
+    return enabled && backend ? ` To check the browser of this PC only, use --target local:${backend}.` : '';
+  }
+
+  get #serials(): string[] {
+    return this.#phones.map(({ serial }) => serial);
+  }
+
+  async #findPhones(): Promise<Outcome> {
+    const listed = await this.#adb.devices();
+    if (listed.length === 0) {
+      const hint = hintFor('no_device') + USB_HINT + this.#adviceForPc;
+      throw new ToolError('no_device', 'adb sees no phone', { hint });
+    }
+    const wanted = this.#wanted;
+    const chosen = listed.filter(({ serial }) => wanted === undefined || wanted.startsWith(`${serial}:`));
+    if (chosen.length === 0) {
+      const seen = listed.map(({ serial }) => serial).join(', ');
+      throw new ToolError('target_not_found', `"${wanted}" is not on a connected phone. adb sees ${seen}`, {
+        hint: 'Connect this phone, or choose another target. "cdphone devices" lists them.',
+      });
+    }
+    // A phone that waits for its user is there. The next check tells what it waits for.
+    const isThere = ({ state }: AdbDevice) => state === 'device' || notReady(state).state === 'unauthorized';
+    this.#phones = chosen.filter(isThere);
+    const others = chosen.filter((device) => !isThere(device));
+    const problems = others.map(({ serial, state }) => `${serial}: ${state}`);
+    if (this.#phones.length > 0) return [...this.#phones.map(nameOf), ...problems].join(', ');
+    throw new ToolError('device_offline', problems.join(', '), {
+      hint: distinct(others.map(({ state }) => notReady(state).hint)),
+    });
+  }
+
+  async #checkAuthorization(): Promise<Outcome> {
+    const states = new Map(this.#phones.map(({ serial, state }) => [serial, state]));
+    await onEach(this.#serials, async (serial) => {
+      const state = states.get(serial)!;
+      if (state !== 'device') throw new ToolError('device_unauthorized', state, { hint: notReady(state).hint });
+    });
+    return 'This PC is authorized';
+  }
+
+  async #checkScreens(): Promise<Outcome> {
+    await onEach(this.#serials, async (serial) => {
+      if (parseKeyguard(await readWindow(this.#adb, serial)) !== true) return;
+      throw new ToolError('device_locked', 'the phone is locked', {
+        hint: 'Unlock the phone once. While the service runs, its screen then stays on as long as it is plugged in.',
+      });
+    });
+    return 'Not locked';
+  }
+
+  async #findBrowsers(): Promise<Outcome> {
+    const sockets = await onEach(this.#serials, async (serial) => [...(await readSockets(this.#adb, serial)).keys()]);
+    this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
+    const withBrowser = this.#serials.filter((serial) => this.#hasBrowser(serial));
+    this.#expected = withBrowser.length > 0 ? withBrowser : this.#serials.filter((_, i) => sockets[i]!.length > 0);
+    const found = this.#serials.map((serial, i) => `${serial}: ${sockets[i]!.join(', ') || 'no browser is open'}`);
+    if (this.#expected.length === 0) throw new ToolError('browser_not_running', found.join('; '));
+    return found.join('; ');
+  }
+
+  /** Whatever the state of the phones: several browsers can be installed on this PC, and cdphone takes one of them. */
+  #noteBrowserOfPc(): void {
+    const { enabled, chromePath } = this.ctx.config.local;
+    if (!enabled) return;
+    const result = this.#results.get('browsers')!;
+    try {
+      result.detail += `. On this PC, cdphone uses ${resolve(findChrome(chromePath))}`;
+    } catch (e) {
+      result.detail += `. ${toToolError(e).message}`;
+    }
+  }
+
+  async #askService(): Promise<Outcome> {
+    try {
+      this.#status = await this.#ask('status', {}, Math.min(STATUS_LIMIT_MS, this.#budget.left));
+    } catch (e) {
+      if (toToolError(e).code !== 'timeout') throw e;
+      const hint = 'Run "cdphone down", then "cdphone up".';
+      throw new ToolError('service_not_running', 'The service does not answer', { hint });
+    }
+    await this.#waitForDevices();
+    const driver = this.#isOnPc ? 'local' : 'android';
+    if (this.#expected.length > 0 && !this.#devices.some((device) => device.driver === driver)) {
+      const { message, hint } = startedWithout(driver);
+      throw new ToolError('service_not_running', message, {
+        hint: this.#isOnPc ? hint : hint + this.#adviceForPc,
+      });
+    }
+    return `cdphone ${this.#status.version}, process ${this.#status.pid}`;
+  }
+
+  /** The previous checks have just found the phones in order. When the service says otherwise, it may only be late. */
+  async #waitForDevices(): Promise<void> {
+    const reserveMs = Math.min(LAST_LOOK_MS, this.ctx.config.timeouts.commandMs / 3);
+    const catchingUp = new Budget('Waiting for the service', CATCH_UP_LIMIT_MS);
+    const isSettled = (serial: string): boolean => {
+      const { state, error } = this.#statusOf(serial) ?? {};
+      if (state === 'ready' && !this.#lacksTarget(serial)) return true;
+      // A phone being looked at for the first time has a passing timeout, and is waited for as long as possible.
+      if (state === 'unavailable') return !(error?.code === 'timeout' && error.retryable);
+      return this.#isOnPc || catchingUp.isSpent;
+    };
+    for (;;) {
+      const { devices, targets } = await this.#ask<{ devices: DeviceStatus[]; targets: ListedTarget[] }>('devices');
+      this.#devices = devices;
+      this.#listed = targets;
+      this.#targets = targets.filter(({ id }) => this.#wanted === undefined || id === this.#wanted);
+      const spareMs = this.#budget.left - reserveMs;
+      if (this.#expected.every(isSettled) || spareMs <= 0) return;
+      await sleep(Math.min(POLL_MS, spareMs));
+    }
+  }
+
+  #statusOf(serial: string): DeviceStatus | undefined {
+    // When the service cannot look at any phone, a single status says why, under the name of the driver.
+    return this.#devices.find((device) => device.serial === serial)
+      ?? this.#devices.find((device) => device.serial === 'android');
+  }
+
+  #hasBrowser(serial: string): boolean {
+    return this.#sockets.get(serial)?.some((name) => !isWebViewSocket(name)) === true;
+  }
+
+  /** Whether a WebView is to be checked on this phone, and not a browser. */
+  #isForWebView(serial: string): boolean {
+    return this.#wanted === undefined ? !this.#hasBrowser(serial) : isWebView(this.#wanted);
+  }
+
+  /**
+   * Whether the service lists nothing to check on this phone, but has yet to get an answer from a socket that can lead
+   * to it. It says that a phone is ready as soon as one application answers.
+   */
+  #lacksTarget(serial: string): boolean {
+    const isInApp = this.#isForWebView(serial);
+    const isAlike = (target: ListedTarget) => target.serial === serial && isWebView(target.id) === isInApp;
+    if (this.#targets.some(isAlike)) return false;
+    const sockets = this.#sockets.get(serial)?.filter((name) => isWebViewSocket(name) === isInApp) ?? [];
+    return this.#listed.filter(isAlike).length < sockets.length;
+  }
+
+  async #checkPorts(): Promise<Outcome> {
+    if (this.#targets.length === 0) return { skipped: 'No target is ready' };
+    const closed = this.#targets.filter(({ gatewayPort }) => gatewayPort === null);
+    if (closed.length === 0) {
+      return this.#targets.map(({ id, gatewayPort }) => `${id} on port ${gatewayPort}`).join(', ');
+    }
+    const ports = await readPorts();
+    const problems = closed.map(({ id }) => `${id} has no port. cdphone cannot open ${ports[id] ?? 'any'}`);
+    throw new ToolError('port_in_use', problems.join('; '), {
+      hint: 'Stop the program that uses this port. Or set gateway.basePort to a higher port in cdphone.config.json, '
+        + `then run "cdphone down" and "cdphone up". The reason is in ${join(stateDir(), 'service.log')}.`,
+    });
+  }
+
+  /** The targets whose page is checked. */
+  get #chosen(): ListedTarget[] {
+    return this.#expected.flatMap((expected) => {
+      const targets = this.#targets.filter(({ serial }) => serial === expected);
+      const browsers = targets.filter(({ id }) => !isWebView(id));
+      return browsers.length > 0 ? browsers : targets;
+    });
+  }
+
+  /** The phones that the service finds ready, although the browser to check there does not answer it. */
+  get #silent(): string[] {
+    return this.#expected.filter((serial) => (
+      this.#statusOf(serial)?.state === 'ready' && !this.#isForWebView(serial) && this.#lacksTarget(serial)
+    ));
+  }
+
+  async #evaluate(): Promise<Outcome> {
+    const { left } = this.#budget;
+    const timeoutMs = left - Math.min(ANSWER_MARGIN_MS, left / 2);
+    const advice = this.#silent.length > 0 ? [silentBrowserHint(this.#silent.join(', '))] : [];
+    const ids = this.#idsToEvaluate;
+    const problems = await onEach(ids, (id) => this.#compute(id, timeoutMs)).catch((e) => {
+      const { code, message, hint } = toToolError(e);
+      throw new ToolError(code, message, { hint: [hint, ...advice].join(' ') });
+    });
+    const able = ids.filter((_, i) => !problems[i]);
+    const others = this.#targets.map(({ id }) => id).filter((id) => isWebView(id) && !ids.includes(id));
+    const note = others.length > 0 ? [`Use --target to check a WebView too: ${others.join(', ')}`] : [];
+    const result = able.length > 0 ? `"1+1" gave 2 in ${able.join(', ')}` : 'No page could compute "1+1"';
+    const warnings = [...problems.filter((problem) => problem !== undefined), ...this.#warnings, ...advice];
+    const outcome = [result, ...note, ...(warnings.length > 0 ? [warnings.join(' ')] : [])].join('. ');
+    return able.length > 0 ? outcome : { skipped: outcome };
+  }
+
+  /**
+   * Gives what to say of a page that has crashed or was closed since the last "open". Its browser is fine, and the next
+   * "open" gets a page that works, except in a WebView, which opens no tab.
+   */
+  async #compute(id: string, timeoutMs: number): Promise<string | undefined> {
+    let value: unknown;
+    try {
+      ({ value } = await this.#ask<{ value: unknown }>('eval', { target: id, expression: '1+1', timeoutMs }));
+    } catch (e) {
+      const { code, message, hint } = toToolError(e);
+      if (!isWebView(id) && (code === 'page_crashed' || hint === PAGE_GONE)) return `${id}: ${message}. ${hint}`;
+      throw e;
+    }
+    if (value === 2) return undefined;
+    throw new ToolError('page_exception', `"1+1" gave ${JSON.stringify(value)}`, {
+      hint: 'Open another page with "cdphone open <url>", then run this command again.',
+    });
+  }
+
+  get #idsToEvaluate(): string[] {
+    if (this.#wanted !== undefined) return [this.#wanted];
+    // Where there is no target, the answer of the service says why.
+    if (this.#isOnPc) return [...new Set(this.ctx.config.local.backends)].map((backend) => `local:${backend}`);
+    const without = this.#expected.filter((serial) => !this.#targets.some((target) => target.serial === serial));
+    return [...this.#chosen.map(({ id }) => id), ...without.map((serial) => `${serial}:chrome`)];
+  }
+
+  /** What the service has to say of the devices that can be used, such as a screen that may turn off. */
+  get #warnings(): string[] {
+    return this.#expected.flatMap((expected) => {
+      const { state, serial, hint, error } = this.#statusOf(expected) ?? {};
+      return state === 'ready' && hint ? `${serial}: ${error ? `${error.message}. ` : ''}${hint}` : [];
+    });
+  }
+
+  async #reachFiles(): Promise<Outcome> {
+    const { serve } = this.#status;
+    if (!serve) return { skipped: 'No directory is served' };
+    const targets = this.#chosen;
+    if (targets.length === 0) return { skipped: 'No target is ready' };
+
+    const site = `http://localhost:${serve.port}`;
+    // The port belongs to the phone: one of its browsers is enough to tell that it leads here.
+    const reached = new Map<string, string>();
+    const problems: { id: string; serial: string; error: ToolError }[] = [];
+    for (const [i, target] of targets.entries()) {
+      const { id, serial } = target;
+      if (reached.has(serial)) continue;
+      const timeoutMs = Math.min(LOAD_LIMIT_MS, this.#budget.left / (targets.length - i + 1));
+      try {
+        if (await this.#canLoad(target, `${site}/__cdphone/ping`, timeoutMs)) reached.set(serial, id);
+      } catch (e) {
+        problems.push({ id, serial, error: this.#explain(e, serial, serve.port) });
+      }
+    }
+    const isLost = ({ serial }: { serial: string }) => !reached.has(serial);
+    const lost = problems.filter(isLost);
+    if (lost.length > 0) throw together(lost);
+    const notes = targets.filter(isLost).map(({ id, serial }) => {
+      const known = this.#statusOf(serial)?.hint;
+      return `${id} cannot open the tab that this check needs${known ? `. ${known}` : ''}`;
+    });
+    if (reached.size === 0) return { skipped: notes.join('; ') };
+    return [`${[...reached.values()].join(', ')} can load ${serve.dir} from ${site}/`, ...notes].join('; ');
+  }
+
+  /** Whether this address leads to cdphone, or false when the target has no way to tell. Otherwise, throws. */
+  async #canLoad({ id, gatewayPort }: ListedTarget, url: string, timeoutMs: number): Promise<boolean> {
+    // Asking it for a tab would make the phone open the address in the application.
+    if (isWebView(id)) return false;
+    const answer = await loadInNewTab(`http://127.0.0.1:${gatewayPort}`, url, timeoutMs);
+    if (answer === undefined) return false;
+    if (answer !== '{"ok":true}') throw new Error(`another program answers at ${url}`);
+    return true;
+  }
+
+  #explain(e: unknown, serial: string, port: number): ToolError {
+    const { code, message } = toToolError(e);
+    // What the service knows of the phone is often the very reason.
+    const known = this.#statusOf(serial)?.hint;
+    const [first, where] = this.#isOnPc
+      ? ['Run', '']
+      : ['Unplug the phone and plug it back in. If this goes on, run', ' of the phone'];
+    return new ToolError(code, message, {
+      hint: `${known ? `${known} ` : ''}${first} "cdphone down", then "cdphone up" with the same options. `
+        + `If another program uses port ${port}${where}, set serve.port in cdphone.config.json first.`,
+    });
+  }
+
+  async #ask<T>(command: string, body: object = {}, timeoutMs = this.#budget.left): Promise<T> {
+    const answer = await this.ctx.call<T>(command, body, { timeoutMs });
+    if (answer.ok) return answer.data;
+    throw new ToolError(answer.error.code, answer.error.message, answer.error);
+  }
+}
+
+function isRed({ ok, skipped }: CheckResult): boolean {
+  return !ok && !skipped;
+}
+
+function nodeVersion(): string {
+  const { node } = process.versions;
+  if (Number.parseInt(node, 10) >= OLDEST_NODE) return `Node.js ${node}`;
+  throw new ToolError('internal', `Node.js ${node} is too old`, {
+    hint: `Install Node.js ${OLDEST_NODE} or later from https://nodejs.org, then open a new terminal.`,
+  });
+}
+
+/** adb replaces every space of the model with an underscore. */
+function nameOf({ serial, model }: AdbDevice): string {
+  return model ? `${model.replaceAll('_', ' ')} (${serial})` : serial;
+}
+
+/** Does the same work on each target or phone, then tells all the problems at once. */
+async function onEach<T>(ids: string[], work: (id: string) => Promise<T>): Promise<T[]> {
+  const works = ids.map(work);
+  const problems = (await Promise.allSettled(works)).flatMap((result, i) => (
+    result.status === 'fulfilled' ? [] : [{ id: ids[i]!, error: toToolError(result.reason) }]
+  ));
+  if (problems.length > 0) throw together(problems);
+  return Promise.all(works);
+}
+
+function together(problems: { id: string; error: ToolError }[]): ToolError {
+  return new ToolError(problems[0]!.error.code, problems.map(({ id, error }) => `${id}: ${error.message}`).join('; '), {
+    hint: distinct(problems.map(({ error }) => error.hint)),
+  });
+}
+
+function distinct(hints: (string | undefined)[]): string {
+  return [...new Set(hints)].join(' ');
+}
+
+/**
+ * Gives the text found at an address by a new tab, which is then closed, or undefined when the browser opens none. The
+ * page in use could not tell: Chrome keeps web sites, and even an empty page, from reaching this PC.
+ */
+async function loadInNewTab(base: string, url: string, timeoutMs: number): Promise<unknown> {
+  const budget = new Budget(`Loading ${url}`, timeoutMs);
+  const [front] = (await listTargets(base, budget.left)).filter(({ type }) => type === 'page');
+  const tab = await newTarget(base, url, budget.left).catch(async () => {
+    // Fails in turn when the browser is out of reach, and not only unable to open a tab.
+    await listTargets(base, budget.left);
+    return undefined;
+  });
+  if (!tab) return undefined;
+  try {
+    const page = await PageSession.attach(tab.webSocketDebuggerUrl, { timeoutMs: budget.left });
+    try {
+      // The tab is already loading it, but this one says what goes wrong.
+      await page.navigate(url, { timeoutMs: budget.left });
+      return (await page.evaluate('fetch("").then((answer) => answer.text())', { timeoutMs: budget.left })).value;
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await closeTarget(base, tab.id, CLEAN_UP_LIMIT_MS).catch(() => {});
+    if (front) await activateTarget(base, front.id, CLEAN_UP_LIMIT_MS).catch(() => {});
+  }
+}

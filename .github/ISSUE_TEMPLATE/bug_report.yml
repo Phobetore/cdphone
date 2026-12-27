@@ -1,0 +1,47 @@
+name: Bug report
+description: cdphone does something wrong
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The commands that you ran, what they printed, and what you expected.
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of cdphone doctor
+      description: Remove the serial number of your phone if you do not want to share it.
+      render: console
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`cdphone --version`"
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Computer
+      placeholder: Windows 11, Node.js 22.16
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and browser
+      description: Leave it empty if the problem is with the browser of the computer.
+      placeholder: Pixel 8, Android 16, Chrome 151
+  - type: textarea
+    id: log
+    attributes:
+      label: Log of the service
+      description: The end of `~/.cdphone/service.log`, if it says something.
+      render: text

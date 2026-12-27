@@ -1,0 +1,38 @@
+# Pushing a tag such as v0.1.0 tests this version, then publishes it with its package attached.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check that the tag is the version of the package
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+        env:
+          CDPHONE_REQUIRE_CHROME: 1
+      - name: Pack
+        # The name has no version, so that releases/latest/download/cdphone.tgz always gives the last one.
+        run: mv "$(npm pack --silent)" cdphone.tgz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          awk -v title="## ${VERSION#v}" '$0 == title { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$VERSION" cdphone.tgz --title "$VERSION" --notes-file notes.md

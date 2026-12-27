@@ -1,0 +1,179 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { loadConfig } from '../core/config.js';
+import { fail, type Envelope } from '../core/envelope.js';
+import { ToolError, toToolError } from '../core/errors.js';
+import { isDirectory, isFile } from '../core/files.js';
+import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
+import { callService } from '../service/client.js';
+import type { Flags, Parsed } from './args.js';
+import { toJson } from './output.js';
+
+export interface Output {
+  /** Writes a line of the result. Gives false once nobody reads it any more. */
+  print(line: string): Promise<boolean>;
+  warn(message: string): void;
+}
+
+/** Sends the command to the service, and gives its answer. The limit can only shorten that of the command. */
+type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
+
+/** The service answers within the time limit, even to say that it was too short. */
+const ANSWER_MARGIN_MS = 2000;
+const FOLLOW_MS = 250;
+
+/** Gives the answer of the service, or undefined when everything is printed already. */
+export async function runOnService(
+  { command, positionals, flags }: Parsed,
+  out: Output,
+): Promise<Envelope<unknown> | undefined> {
+  const { timeouts } = await loadConfig(process.cwd());
+  const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
+  const ask: Ask = (body, limitMs = usualMs) => {
+    const timeoutMs = Math.min(limitMs, usualMs);
+    return callService(command, { ...body, target: flags.target, timeoutMs }, {
+      timeoutMs: timeoutMs + ANSWER_MARGIN_MS,
+    });
+  };
+  const [first = ''] = positionals;
+  switch (command) {
+    case 'open':
+      return open(first, flags, ask, out);
+    case 'eval':
+      return ask({
+        expression: flags.file === undefined ? first : await readScript(flags.file),
+        awaitPromise: !flags.noAwait,
+      });
+    case 'shot':
+      return shot(flags, ask);
+    case 'console':
+      return flags.follow ? follow(flags, ask, out) : ask({ since: flags.since });
+    case 'touch':
+      return ask({ gesture: gestureOf(positionals, flags.ms) });
+    default:
+      return ask();
+  }
+}
+
+async function open(argument: string, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
+  const place = isFile(argument) ? { file: resolve(argument) } : { url: checkAddress(argument) };
+  const answer = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
+  if (answer.ok && (answer.data.status ?? 0) >= 400) {
+    out.warn(`${answer.data.url} answered ${answer.data.status}`);
+  }
+  return answer;
+}
+
+function checkAddress(text: string): string {
+  if (/^(?:https?|data|about):/i.test(text)) return text;
+  if (/^(?:localhost|[\w.-]+:\d+|\d+(?:\.\d+){3})(?:[:/?#]|$)/i.test(text)) {
+    throw new ToolError('bad_usage', `"${text}" is not a complete address`, { hint: `Write "http://${text}".` });
+  }
+  if (isDirectory(text)) {
+    throw new ToolError('bad_usage', `${resolve(text)} is a directory`, {
+      hint: `Open a file in it, such as ${join(text, 'index.html')}.`,
+    });
+  }
+  throw new ToolError('bad_usage', `File not found: ${resolve(text)}`, {
+    hint: 'Check the path of this file. An address must start with http://, https://, data: or about:.',
+  });
+}
+
+async function readScript(path: string): Promise<string> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (e) {
+    throw new ToolError('bad_usage', `Cannot read ${resolve(path)}: ${toToolError(e).message}`, {
+      hint: 'Check the path given to --file.',
+    });
+  }
+}
+
+async function shot({ out, source }: Flags, ask: Ask): Promise<Envelope<unknown>> {
+  const answer = await ask<{ pngBase64: string; width: number; height: number }>({ source });
+  if (!answer.ok) return answer;
+  const { data: { pngBase64, width, height }, target = 'page' } = answer;
+  const image = Buffer.from(pngBase64, 'base64');
+  const path = await saveImage(image, target, out);
+  return { ...answer, data: { path, width, height, bytes: image.length } };
+}
+
+async function saveImage(image: Buffer, target: string, out: string | undefined): Promise<string> {
+  const now = new Date();
+  const localTime = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
+  const time = localTime.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  const name = join('cdphone-out', `shot-${target.replace(/[^\w.-]+/g, '-')}-${time}`);
+  let path = resolve(out ?? `${name}.png`);
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    for (let count = 2; ; count++) {
+      try {
+        await writeFile(path, image, { flag: out === undefined ? 'wx' : 'w' });
+        return path;
+      } catch (e) {
+        // Another image was taken during the same second.
+        if (out !== undefined || (e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        path = resolve(`${name}-${count}.png`);
+      }
+    }
+  } catch (e) {
+    throw new ToolError('bad_usage', `Cannot write ${path}: ${toToolError(e).message}`, {
+      hint: 'Give the path of a file that can be written, with --out.',
+    });
+  }
+}
+
+/**
+ * Prints the entries of the console as they come, until the time given has passed, if any, or until something other
+ * than a passing problem stops it. Gives this problem.
+ */
+async function follow(
+  { since = 0, timeoutMs = Infinity }: Flags,
+  ask: Ask,
+  out: Output,
+): Promise<Envelope<unknown> | undefined> {
+  const end = Date.now() + timeoutMs;
+  let state: 'new' | 'following' | 'interrupted' = 'new';
+  for (;;) {
+    const startedAt = Date.now();
+    const answer = await ask<{ entries: ConsoleEntry[]; cursor: number }>({ since }, Math.max(1, end - startedAt))
+      .catch((e: unknown) => fail(e, { startedAt }));
+    if (answer.ok) {
+      const { entries, cursor } = answer.data;
+      if (cursor < since) {
+        // This number came from a service that has stopped since: the next one has started again from 1.
+        since = 0;
+        continue;
+      }
+      for (const entry of entries) {
+        if (!await out.print(toJson(entry))) return undefined;
+      }
+      since = cursor;
+      state = 'following';
+    } else {
+      const { code, retryable, message } = answer.error;
+      const isLate = code === 'timeout' && Date.now() + FOLLOW_MS >= end;
+      if (state === 'new' || !(retryable || isLate)) return answer;
+      if (isLate) return undefined;
+      if (state === 'following') out.warn(`${message}. Still trying`);
+      state = 'interrupted';
+    }
+    await sleep(Math.min(FOLLOW_MS, end - Date.now()));
+    if (Date.now() >= end) return undefined;
+  }
+}
+
+function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture {
+  const [a = 0, b = 0, c = 0, d = 0] = numbers.map(Number);
+  switch (kind) {
+    case 'hold':
+      return { kind, x: a, y: b, ms };
+    case 'swipe':
+      return { kind, from: [a, b], to: [c, d], ms };
+    case 'pinch':
+      return { kind, center: [a, b], startDistance: c, endDistance: d, ms };
+    default:
+      return { kind: 'tap', x: a, y: b };
+  }
+}

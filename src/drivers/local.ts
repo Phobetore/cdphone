@@ -1,0 +1,168 @@
+import { arch, cpus, release, version } from 'node:os';
+import { getVersion, type CdpVersion } from '../cdp/http.js';
+import type { Config } from '../core/config.js';
+import { ToolError, toToolError } from '../core/errors.js';
+import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchedChrome } from './local-chrome.js';
+import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
+
+const SERIAL = 'local';
+const LAUNCH_LIMIT_MS = 15_000;
+const RELAUNCH_DELAY_MS = 30_000;
+const ANSWER_LIMIT_MS = 5000;
+
+const CAPABILITIES: Capabilities = {
+  cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic', thermal: false,
+};
+
+interface Slot {
+  readonly backend: string;
+  browser?: { chrome: LaunchedChrome; version: CdpVersion };
+  /** Why the last launch failed, and when to try another one. */
+  failure?: { error: ToolError; retryAt: number };
+}
+
+interface LocalOptions {
+  /** Where the browsers keep their profiles. No other program may use this directory. */
+  profileRoot: string;
+  /** The time allowed for a browser to open its port and give its first answer. */
+  launchTimeoutMs?: number;
+  /** The time allowed for a browser left behind to give each of its answers. */
+  sweepTimeoutMs?: number;
+}
+
+/** Runs one browser of this PC for each graphics backend. */
+export function createLocalDriver(cfg: Config['local'], opts: LocalOptions): Driver {
+  return new LocalDriver(cfg, opts);
+}
+
+class LocalDriver implements Driver {
+  readonly name = 'local';
+  readonly #slots: Slot[];
+  #sweep: Promise<unknown> | undefined;
+  #removals: Promise<unknown> = Promise.resolve();
+  #scan: Promise<ScanResult> | undefined;
+  #stopped = false;
+
+  constructor(private readonly cfg: Config['local'], private readonly opts: LocalOptions) {
+    this.#slots = [...new Set(cfg.backends)].map((backend) => ({ backend }));
+  }
+
+  /** A browser that cannot be launched does not make this fail: scan reports it. */
+  async start(): Promise<void> {
+    await this.scan();
+  }
+
+  async scan(): Promise<ScanResult> {
+    if (this.#stopped) return { devices: [], targets: [] };
+    // Only once, before any launch: the sweep closes every browser that it finds. It can take a minute if one of them
+    // is frozen. If it fails, the leftovers wait for the next start.
+    this.#sweep ??= sweepOrphanBrowsers(this.opts.profileRoot, this.opts.sweepTimeoutMs).catch(() => {});
+    // Two scans at once would both launch the missing browsers.
+    this.#scan ??= this.#scanAll().finally(() => { this.#scan = undefined; });
+    return this.#scan;
+  }
+
+  async acquire(id: string): Promise<TargetHandle> {
+    const slot = this.#slots.find(({ backend }) => id === `${SERIAL}:${backend}`);
+    if (!slot) throw new ToolError('target_not_found', `There is no target ${id} on this PC`);
+    const unsupported = (action: string) => async (): Promise<never> => {
+      throw new ToolError('unsupported_on_target', `${id} cannot ${action}`);
+    };
+    return {
+      descriptor: describe(slot.backend, browserOf(slot).version),
+      cdpBase: async () => browserOf(slot).chrome.base,
+      wake: async () => {},
+      isLocked: async () => false,
+      openUrl: unsupported('open an address without the DevTools Protocol'),
+      deviceInfo: async () => ({ os: version(), release: release(), arch: arch(), cpu: cpus()[0]?.model.trim() }),
+      screenCapture: unsupported('capture the whole screen'),
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    await this.#scan?.catch(() => {});
+    for (const slot of this.#slots) this.#discard(slot);
+    await Promise.all([this.#removals, this.#sweep]);
+  }
+
+  async #scanAll(): Promise<ScanResult> {
+    if (this.#slots.length === 0) return { devices: [], targets: [] };
+    await Promise.all(this.#slots.map((slot) => this.#keepRunning(slot)));
+
+    const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? describe(backend, browser.version) : []));
+    const status: DeviceStatus = {
+      serial: SERIAL, label: 'This PC', driver: 'local', state: targets.length > 0 ? 'ready' : 'unavailable',
+    };
+    const error = this.#slots.find(({ failure }) => failure)?.failure?.error;
+    if (error) Object.assign(status, { hint: error.hint, error: error.toBody() });
+    return { devices: [status], targets };
+  }
+
+  async #keepRunning(slot: Slot): Promise<void> {
+    if (slot.browser && await isRunning(slot.browser)) return;
+    this.#discard(slot);
+    if (slot.failure && Date.now() < slot.failure.retryAt) return;
+    try {
+      slot.browser = await this.#launch(slot.backend);
+      slot.failure = undefined;
+    } catch (e) {
+      slot.failure = { error: toToolError(e), retryAt: Date.now() + RELAUNCH_DELAY_MS };
+    }
+  }
+
+  async #launch(backend: string): Promise<Slot['browser']> {
+    const { profileRoot, launchTimeoutMs: timeoutMs = LAUNCH_LIMIT_MS } = this.opts;
+    const deadline = Date.now() + timeoutMs;
+    const chrome = await launchChrome({
+      chromePath: findChrome(this.cfg.chromePath),
+      headless: this.cfg.headless,
+      backend,
+      timeoutMs,
+      profileRoot,
+    });
+    try {
+      return { chrome, version: await getVersion(chrome.base, Math.max(1, deadline - Date.now())) };
+    } catch (e) {
+      await chrome.kill();
+      throw e;
+    }
+  }
+
+  // Removing the profile of a dead browser can take several seconds on Windows.
+  #discard(slot: Slot): void {
+    if (!slot.browser) return;
+    this.#removals = Promise.all([this.#removals, slot.browser.chrome.kill()]);
+    slot.browser = undefined;
+  }
+}
+
+function describe(backend: string, { Browser }: CdpVersion): TargetDescriptor {
+  const [name = '', number = ''] = Browser.split('/');
+  return {
+    id: `${SERIAL}:${backend}`,
+    driver: 'local',
+    serial: SERIAL,
+    browser: { slug: backend, name, version: number },
+    capabilities: CAPABILITIES,
+  };
+}
+
+function browserOf({ backend, browser, failure }: Slot): NonNullable<Slot['browser']> {
+  if (browser) return browser;
+  throw failure?.error ?? new ToolError('browser_not_running', `The browser of ${SERIAL}:${backend} is not running`, {
+    hint: 'cdphone starts it again within a few seconds. Run the command again.',
+    retryable: true,
+  });
+}
+
+/** The address holds an identifier unique to each launch, which tells another browser on the same port. */
+async function isRunning({ chrome, version: launched }: NonNullable<Slot['browser']>): Promise<boolean> {
+  try {
+    const { webSocketDebuggerUrl } = await getVersion(chrome.base, ANSWER_LIMIT_MS);
+    return webSocketDebuggerUrl === launched.webSocketDebuggerUrl;
+  } catch (e) {
+    // A browser too busy to answer keeps its pages.
+    return toToolError(e).code === 'timeout';
+  }
+}
