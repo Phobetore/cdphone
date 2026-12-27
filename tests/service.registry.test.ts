@@ -178,17 +178,28 @@ test('the serial number of a device with several browsers → target_ambiguous l
   }
 });
 
-test('the serial number of a phone leaves its WebViews out when it has one browser', async () => {
+test('the serial number of a phone never stands for a WebView, even once its browser is closed', async () => {
   const [shop, news] = ['A:webview:com.example.shop', 'A:webview:com.example.news'];
   const android = phones(shop, 'A:chrome', news);
-  const { reg } = await setUp([android]);
+  const { reg } = await setUp([android], { aliases: { mine: 'A' } });
   assert.equal(reg.resolve('A').id, 'A:chrome');
-  android.find([target(shop)]);
-  await reg.refresh();
-  assert.equal(reg.resolve('A').id, shop);
-  android.find([target(shop), target(news)]);
-  await reg.refresh();
-  assert.throws(() => reg.resolve('A'), failsWith('target_ambiguous', new RegExp(`${shop}, ${news}`)));
+  const refuses = (registry: Registry, selector: string, ids: string[]) => {
+    assert.throws(() => registry.resolve(selector), (e: ToolError) => {
+      for (const id of ids) assert.ok(e.hint.includes(`"--target ${id}"`), e.hint);
+      assert.deepEqual(e.details, { candidates: ids });
+      return failsWith('browser_not_running', /^No browser can be used on the phone A$/)(e);
+    });
+  };
+  for (const ids of [[shop], [shop, news]]) {
+    android.find(ids.map((id) => target(id)));
+    await reg.refresh();
+    for (const selector of ['A', 'mine']) refuses(reg, selector, ids);
+    assert.equal(reg.resolve(shop).id, shop);
+  }
+  // The answer does not depend on what this service has seen before.
+  const { reg: fresh } = await setUp([phones(shop)]);
+  refuses(fresh, 'A', [shop]);
+  assert.equal(fresh.resolve().id, shop);
 });
 
 test('an alias comes before an id, and an id before a serial number', async () => {

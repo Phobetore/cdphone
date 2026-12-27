@@ -36,7 +36,7 @@ interface DoctorContext {
   /**
    * The id or the alias of the only target to check, or the serial number of the only device. By default, every browser
    * of the phones, or else of this PC. Any application can have a WebView, so these only count when no browser is open,
-   * or when that of their phone is silent.
+   * or when that of their phone is silent. They do not count for a serial number, which stands for a browser.
    */
   target?: string;
 }
@@ -178,6 +178,11 @@ class Examination {
     return isDevice ? undefined : this.#wanted;
   }
 
+  /** Whether the target is a whole device, which stands for its browser. */
+  get #isDeviceWanted(): boolean {
+    return this.#wanted !== undefined && this.#wantedId === undefined;
+  }
+
   get #serials(): string[] {
     return this.#phones.map(({ serial }) => serial);
   }
@@ -232,7 +237,9 @@ class Examination {
     const sockets = await onEach(this.#serials, async (serial) => [...(await readSockets(this.#adb, serial)).keys()]);
     this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
     const withBrowser = this.#serials.filter((serial) => this.#hasBrowser(serial));
-    this.#expected = withBrowser.length > 0 ? withBrowser : this.#serials.filter((_, i) => sockets[i]!.length > 0);
+    this.#expected = withBrowser.length > 0 || this.#isDeviceWanted
+      ? withBrowser
+      : this.#serials.filter((_, i) => sockets[i]!.length > 0);
     const found = this.#serials.map((serial, i) => `${serial}: ${sockets[i]!.join(', ') || 'no browser is open'}`);
     if (this.#expected.length === 0) throw new ToolError('browser_not_running', found.join('; '));
     return found.join('; ');
@@ -338,7 +345,7 @@ class Examination {
     return this.#expected.flatMap((expected) => {
       const targets = this.#targets.filter(({ serial }) => serial === expected);
       const browsers = targets.filter(({ id }) => !isWebView(id));
-      return browsers.length > 0 ? browsers : targets;
+      return browsers.length > 0 || this.#isDeviceWanted ? browsers : targets;
     });
   }
 
@@ -390,8 +397,9 @@ class Examination {
     if (this.#wantedId !== undefined) return [this.#wantedId];
     // Where there is no target, the answer of the service says why.
     if (this.#isOnPc) return [...new Set(this.ctx.config.local.backends)].map((backend) => `local:${backend}`);
-    const without = this.#expected.filter((serial) => !this.#targets.some((target) => target.serial === serial));
-    return [...this.#chosen.map(({ id }) => id), ...without.map((serial) => `${serial}:chrome`)];
+    const chosen = this.#chosen;
+    const without = this.#expected.filter((expected) => !chosen.some(({ serial }) => serial === expected));
+    return [...chosen.map(({ id }) => id), ...without.map((serial) => `${serial}:chrome`)];
   }
 
   /** What the service has to say of the devices that can be used, such as a screen that may turn off. */

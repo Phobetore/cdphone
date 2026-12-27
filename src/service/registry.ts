@@ -217,14 +217,14 @@ export class Registry {
   }
 
   /**
-   * The only browser of a device, or undefined when none of its targets is ready. Any application can have a WebView,
-   * so these only count when there is no browser.
+   * The only browser of a device, or undefined when none of its targets is ready. Never a WebView, even alone: once the
+   * browser is closed, the same command would act on the page of an application.
    */
   #browserOf(serial: string): TargetDescriptor | undefined {
     const targets = this.#targets().filter((target) => target.serial === serial);
-    const browsers = targets.filter(({ id }) => !isWebView(id));
-    const [target, ...others] = browsers.length > 0 ? browsers : targets;
+    const [target, ...others] = targets.filter(({ id }) => !isWebView(id));
     if (others.length > 0) throw ambiguous(targets);
+    if (!target && targets.length > 0) throw onlyInApplications(serial, targets);
     const device = this.#devices().find((found) => found.serial === serial);
     if (target && device?.error) {
       // Another browser of this PC may start later, and the same command would then have to choose.
@@ -238,6 +238,16 @@ export class Registry {
 function ambiguous(targets: TargetDescriptor[]): ToolError {
   const candidates = targets.map(({ id }) => id);
   return new ToolError('target_ambiguous', `Several targets are ready: ${candidates.join(', ')}`, {
+    details: { candidates },
+  });
+}
+
+function onlyInApplications(serial: string, targets: TargetDescriptor[]): ToolError {
+  const candidates = targets.map(({ id }) => id);
+  const choices = candidates.map((id) => `"--target ${id}"`).join(' or ');
+  return new ToolError('browser_not_running', `No browser can be used on the phone ${serial}`, {
+    hint: 'Open a browser there, or bring it to the front, then run the command again. To use the page of an '
+      + `application instead, pass ${choices}.`,
     details: { candidates },
   });
 }

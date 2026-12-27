@@ -493,12 +493,13 @@ test('a browser that never answers is told, even when a WebView of its phone can
     const { red, of } = await examine(phones, { ...service, config, target });
     return { red, evaluated: service.evaluated, ...of('page_eval') };
   };
-  const [alone, both, empty, emptyOfTwo, named, webView, silentWebView] = await Promise.all([
+  const [alone, both, empty, emptyOfTwo, named, byDevice, webView, silentWebView] = await Promise.all([
     check([WEBVIEW]),
     check([WEBVIEW, other]),
     check([WEBVIEW], { broken: WEBVIEW }),
     check([WEBVIEW, other], { broken: WEBVIEW }),
     check([WEBVIEW], { target: PHONE, broken: PHONE }),
+    check([WEBVIEW], { target: SERIAL, broken: PHONE }),
     check([WEBVIEW], { target: WEBVIEW }),
     check([PHONE], { target: WEBVIEW, broken: WEBVIEW }),
   ]);
@@ -506,7 +507,9 @@ test('a browser that never answers is told, even when a WebView of its phone can
     assert.deepEqual([red, evaluated], [[], ids]);
     assert.match(detail, advice);
   }
-  for (const [{ red, detail, hint = '' }, id] of [[empty, WEBVIEW], [emptyOfTwo, WEBVIEW], [named, PHONE]] as const) {
+  for (const [{ red, detail, hint = '' }, id] of [
+    [empty, WEBVIEW], [emptyOfTwo, WEBVIEW], [named, PHONE], [byDevice, PHONE],
+  ] as const) {
     assert.deepEqual([red, detail], [['page_eval'], `${id}: No page is open`]);
     assert.ok(hint.startsWith(problem.hint), hint);
     assert.match(hint, advice);
@@ -640,7 +643,7 @@ test('--target of a phone leaves the others out', async () => {
   assert.match(of('devices').detail, new RegExp(`R5CT9999:chrome.*${SERIAL}`));
 });
 
-test('--target of a serial number checks the browsers of this phone, or else its WebViews', async () => {
+test('--target of a serial number checks the browsers of this phone, and never its WebViews', async () => {
   const phones = { [SERIAL]: WITH_WEBVIEW, [OTHER]: { state: 'unauthorized' }, X1: { ...FINE, locked: true } };
   const brave = `${SERIAL}:brave`;
   const targets = ['local:default', PHONE, brave, WEBVIEW, 'X1:chrome'].map((id) => targetOf(id));
@@ -650,11 +653,11 @@ test('--target of a serial number checks the browsers of this phone, or else its
   assert.ok(!of('devices').detail.includes(OTHER), of('devices').detail);
   assert.ok(!of('ports').detail.includes('X1'), of('ports').detail);
 
-  const inApp = fakeService({ targets: [targetOf(WEBVIEW)] });
   const app = await examine({ [SERIAL]: { sockets: { webview_devtools_remote_18279: 10 } } }, {
-    ...inApp, target: 'mine', config: { aliases: { mine: SERIAL } },
+    ...fakeService({ targets: [targetOf(WEBVIEW)] }), target: 'mine', config: { aliases: { mine: SERIAL } },
   });
-  assert.deepEqual([app.red, inApp.evaluated], [[], [WEBVIEW]]);
+  assert.deepEqual([app.red, app.exitCode, app.of('browsers').code], [['browsers'], 4, 'browser_not_running']);
+  assert.match(app.of('browsers').detail, /webview_devtools_remote_18279/);
 
   const missing = await examine(phones, { ...fakeService(), target: 'R5CT9999' });
   assert.deepEqual(missing.red, ['devices']);
