@@ -25,8 +25,9 @@ export interface Result { code: number | null; stdout: string; stderr: string }
  * a service of its own that is stopped at the end.
  */
 export async function newProject(t: Cleanable, { local }: { local?: Partial<Config['local']> } = {}) {
-  // On macOS, the temporary directory is reached through a link, which a command does not see in its own directory.
-  const root = realpathSync(tempDir(t));
+  // On macOS, the temporary directory is reached through a link, which a command does not see in its own directory. On
+  // Windows, its name can be a short one, such as RUNNER~1, which the messages do not always repeat.
+  const root = realpathSync.native(tempDir(t));
   const [home, dir] = [join(root, 'home'), join(root, 'project')];
   mkdirSync(dir);
   writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({

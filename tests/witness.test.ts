@@ -104,9 +104,10 @@ test('the witness bench exits 1 when the page draws something else, stays silent
 test('the witness bench gives its result at once when the connection to the page is lost', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
-  const address = html('<script>window.__cdphone = { ready: new Promise(() => {}) };</script>');
+  const address = html('<title>loaded</title><script>window.__cdphone = { ready: new Promise(() => {}) };</script>');
   const running = runWitness(t, chrome.port, address);
-  const loaded = async () => (await listTabs(chrome.base)).find(({ url }) => url === address);
+  // A tab already has its address while it loads. Closing it then would only cancel this.
+  const loaded = async () => (await listTabs(chrome.base)).find(({ title }) => title === 'loaded');
   let tab = await loaded();
   for (const deadline = Date.now() + 10_000; !tab && Date.now() < deadline; await sleep(20)) tab = await loaded();
   assert.ok(tab, 'the page was not opened');
