@@ -89,10 +89,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const expression = read(body, 'expression', isText, 'the code to run');
       if (expression === undefined) throw missing('expression');
       const awaitPromise = read(body, 'awaitPromise', isFlag, 'true or false');
-      return onTarget('eval', body, call, async ({ handle, page, budget }) => {
-        const session = await page.use(handle, budget);
-        return session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal });
-      });
+      return onTarget('eval', body, call, ({ handle, page, budget }) => page.use(handle, budget, (session) => (
+        session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal })
+      )));
     },
 
     shot: async (body, call) => {
@@ -112,8 +111,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           if (source === 'screen') {
             return withTimeout(handle.screenCapture(), budget.left, 'Capturing the screen', signal);
           }
-          const session = await page.use(handle, budget);
-          return session.screenshot({ timeoutMs: budget.left, signal });
+          return page.use(handle, budget, (session) => session.screenshot({ timeoutMs: budget.left, signal }));
         });
         return { pngBase64: image.toString('base64'), ...pngSize(image) };
       }, check);
@@ -124,10 +122,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const current = ctx.pageOf(targetOf(body, call).id);
       // Reading what is already here does not disturb the phone, even several times per second.
       if (current.hasConsole) return current.console(since);
-      return onTarget('console', body, call, async ({ handle, page, budget }) => {
-        await page.use(handle, budget);
-        return page.console(since);
-      });
+      return onTarget('console', body, call, ({ handle, page, budget }) => (
+        page.use(handle, budget, async () => page.console(since))
+      ));
     },
 
     info: async (body, call) => (
@@ -135,8 +132,10 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
         const { signal } = budget;
         const describePage = async () => {
           const trial = await loadBuiltin('core.page-info');
-          const session = await page.use(handle, budget);
-          return (await runTrial(session, trial, {}, { timeoutMs: budget.left, signal })).result;
+          const { result } = await page.use(handle, budget, (session) => (
+            runTrial(session, trial, {}, { timeoutMs: budget.left, signal })
+          ));
+          return result;
         };
         const [device, described] = await Promise.all([
           withTimeout(handle.deviceInfo(), budget.left, 'Reading the description of the device', signal),
@@ -151,8 +150,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async ({ handle, page, budget }) => {
-        const session = await page.use(handle, budget);
-        await session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal });
+        await page.use(handle, budget, (session) => (
+          session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal })
+        ));
         return {};
       });
     },

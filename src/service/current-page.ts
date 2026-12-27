@@ -15,6 +15,8 @@ const FIRST_TAB_LIMIT_MS = 2000;
 const FIRST_TAB_POLL_MS = 100;
 const NEW_TAB_LIMIT_MS = 5000;
 const CLOSE_LIMIT_MS = 2000;
+/** How long the first "open" waits for the commands in progress, which lose their page with it. */
+const LEAVE_LIMIT_MS = 3000;
 const STATUS_LIMIT_MS = 2000;
 const WAIT_HINT = 'Another command is still opening a page on this target. Wait for it to end, or stop it. '
   + 'You can also allow more time with --timeout.';
@@ -51,6 +53,10 @@ export class CurrentPage {
   /** What was said during the sessions before this one. */
   #past: ConsoleEntry[] = [];
   #turn: Promise<unknown> = Promise.resolve();
+  /** The commands that work on the page, apart from "open". */
+  readonly #inProgress = new Set<Promise<void>>();
+  /** Whether "open" is going to another tab. A new command then waits for this tab. */
+  #isLeaving = false;
   #releases = 0;
 
   constructor(private readonly log: (line: string) => void) {}
@@ -76,16 +82,22 @@ export class CurrentPage {
     return { entries: all.filter(({ seq }) => seq > since), cursor };
   }
 
-  /** The page of the last "open", or else the first tab that accepts a session. It is brought to the front. */
-  async use(handle: TargetHandle, budget: Budget): Promise<PageSession> {
-    const live = this.#live();
-    if (live) {
-      await live.bringToFront({ timeoutMs: budget.left, signal: budget.signal });
-      return live;
+  /**
+   * Does the work of a command on the page of the last "open", or else on the first tab that accepts a session. This
+   * page is brought to the front.
+   */
+  async use<T>(handle: TargetHandle, budget: Budget, work: (page: PageSession) => Promise<T>): Promise<T> {
+    const live = this.#isLeaving ? undefined : this.#live();
+    const { page, end } = live ? this.#begin(live) : await this.#inTurn(budget, async () => {
+      const find = () => (this.#isOpened ? this.#returnToOpened(handle, budget) : this.#attachToFirst(handle, budget));
+      return this.#begin(this.#live() ?? await find());
+    });
+    try {
+      if (live) await live.bringToFront({ timeoutMs: budget.left, signal: budget.signal });
+      return await work(page);
+    } finally {
+      end();
     }
-    return this.#inTurn(budget, async () => (
-      this.#live() ?? (this.#isOpened ? this.#returnToOpened(handle, budget) : this.#attachToFirst(handle, budget))
-    ));
   }
 
   /** Loads an address in the page of the last "open", or in a new tab when there is none or when it does not answer. */
@@ -113,6 +125,15 @@ export class CurrentPage {
     return this.#session?.ended ? undefined : this.#session;
   }
 
+  /** Notes that a command works on this page, until it calls "end". */
+  #begin(page: PageSession): { page: PageSession; end: () => void } {
+    let end = () => {};
+    const work = new Promise<void>((resolve) => { end = resolve; });
+    this.#inProgress.add(work);
+    void work.then(() => this.#inProgress.delete(work));
+    return { page, end };
+  }
+
   /** Two commands at once would otherwise each open a session, or load their pages over each other. */
   async #inTurn<T>(budget: Budget, work: () => Promise<T>): Promise<T> {
     const { left, signal } = budget;
@@ -137,7 +158,14 @@ export class CurrentPage {
     // A WebView opens no tab: there is only the page that its application shows.
     const isInApp = isWebView(handle.descriptor.id);
     const known = this.#isOpened || isInApp ? await this.#responding(handle, budget) : undefined;
-    if (!known && !isInApp) return this.#openTab(handle, url, budget);
+    if (!known && !isInApp) {
+      this.#isLeaving = true;
+      try {
+        return await this.#openTab(handle, url, budget);
+      } finally {
+        this.#isLeaving = false;
+      }
+    }
     const page = known ?? await this.#attachToFirst(handle, budget);
     this.#isOpened = true;
     return { page, isLoading: false };
@@ -223,6 +251,11 @@ export class CurrentPage {
     budget: Budget,
   ): Promise<{ page: PageSession; isLoading: boolean }> {
     const previous = this.#isOwn ? this.#tab : undefined;
+    if (!previous) {
+      const limitMs = Math.min(LEAVE_LIMIT_MS, budget.left / 3);
+      const ended = Promise.all(this.#inProgress);
+      await withTimeout(ended, limitMs, 'The commands in progress', budget.signal).catch(() => {});
+    }
     // Without the signal: even when nobody waits any more, the new tab takes the place of the previous one, or one of
     // them would be left behind.
     const change = new Budget('Changing tabs', budget.left);

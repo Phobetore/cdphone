@@ -7,6 +7,7 @@ import { ToolError } from '../src/core/errors.js';
 import type { TargetHandle } from '../src/drivers/types.js';
 import { openOnDevice } from '../src/gateway/gateway.js';
 import { CurrentPage } from '../src/service/current-page.js';
+import { sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
@@ -14,6 +15,8 @@ import { serve } from './helpers/page.js';
 
 const never = () => new Promise<never>(() => {});
 const url = 'about:blank';
+/** For the commands that only have to find a page. */
+const nothing = async () => {};
 
 test('whatever does not answer, a command given up leaves its turn to the next one', async (t) => {
   const mutePort = await fakeBrowser(t, () => {});
@@ -37,7 +40,7 @@ test('whatever does not answer, a command given up leaves its turn to the next o
     const page = new CurrentPage((line) => { lines.push(line); });
     const handle = { descriptor: { id: 'A:chrome' }, cdpBase, openUrl: never } as unknown as TargetHandle;
     const run = (budget: Budget) => (
-      name === 'open' ? page.open(handle, url, undefined, budget) : page.use(handle, budget)
+      name === 'open' ? page.open(handle, url, undefined, budget) : page.use(handle, budget, nothing)
     );
     const controller = new AbortController();
     const reason = new ToolError('timeout', 'nobody waits any more');
@@ -115,9 +118,9 @@ test('once the page has crashed, a browser that no longer answers is told in its
   await assert.rejects(page.open(handle, url, undefined, new Budget('It', 5000)), failsWith('navigation_failed'));
   crash();
   while (lines.length === 0) await sleep(10);
-  await assert.rejects(page.use(handle, new Budget('It', 5000)), failsWith('page_crashed'));
+  await assert.rejects(page.use(handle, new Budget('It', 5000), nothing), failsWith('page_crashed'));
   isGone = true;
-  await assert.rejects(page.use(handle, new Budget('It', 5000)), failsWith('browser_not_running', /502/));
+  await assert.rejects(page.use(handle, new Budget('It', 5000), nothing), failsWith('browser_not_running', /502/));
 });
 
 test('what the page said before a lost connection is told once, and nothing from that instant is lost', async (t) => {
@@ -138,11 +141,11 @@ test('what the page said before a lost connection is told once, and nothing from
   const page = new CurrentPage(() => {});
   cleanUp(t, () => page.release());
   const texts = () => page.console().entries.map(({ text }) => text);
-  await page.use(handle, new Budget('It', 5000));
+  await page.use(handle, new Budget('It', 5000), nothing);
   assert.deepEqual(texts(), ['{a: 1}', '[1, 2]']);
   for (let i = 0; i < 2; i++) {
     await page.release();
-    await page.use(handle, new Budget('It', 5000));
+    await page.use(handle, new Budget('It', 5000), nothing);
     assert.deepEqual(texts(), ['{a: 1}', '[1, 2]', 'meanwhile']);
   }
 });
@@ -156,7 +159,7 @@ test('what the previous pages said counts in what the console keeps', async (t) 
   const page = new CurrentPage(() => {});
   cleanUp(t, () => page.release());
   for (let session = 1; session <= 3; session++) {
-    await page.use(handle, new Budget('It', 10_000));
+    await page.use(handle, new Budget('It', 10_000), nothing);
     await page.release();
   }
   const { entries, cursor } = page.console();
@@ -169,12 +172,13 @@ test('the first tab of a browser that has just started is waited for, but not fo
   const startedAt = Date.now();
   const page = new CurrentPage(() => {});
   cleanUp(t, () => page.release());
-  await page.use(await talkingBrowser(t, { hasTab: () => Date.now() - startedAt > 500 }), new Budget('It', 10_000));
+  const browser = await talkingBrowser(t, { hasTab: () => Date.now() - startedAt > 500 });
+  await page.use(browser, new Budget('It', 10_000), nothing);
 
   const empty = await talkingBrowser(t, { hasTab: () => false });
   for (const [timeoutMs, limitMs] of [[60_000, 5000], [600, 600]] as const) {
     const begun = performance.now();
-    const attempt = new CurrentPage(() => {}).use(empty, new Budget('It', timeoutMs));
+    const attempt = new CurrentPage(() => {}).use(empty, new Budget('It', timeoutMs), nothing);
     await assert.rejects(attempt, failsWith('browser_not_running', /No page is open/));
     assert.ok(performance.now() - begun < limitMs, `within ${limitMs} ms`);
   }
@@ -183,5 +187,76 @@ test('the first tab of a browser that has just started is waited for, but not fo
   const reason = new ToolError('timeout', 'nobody waits any more');
   setTimeout(() => controller.abort(reason), 200);
   const { signal } = controller;
-  await assert.rejects(new CurrentPage(() => {}).use(empty, new Budget('It', 60_000, { signal })), (e) => e === reason);
+  const givenUp = new CurrentPage(() => {}).use(empty, new Budget('It', 60_000, { signal }), nothing);
+  await assert.rejects(givenUp, (e) => e === reason);
+});
+
+/** A page that no command has used yet, in a real browser, and the means to use it as the commands do. */
+async function unusedPage(t: TestContext) {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return undefined;
+  const handle = { descriptor: { id: 'local:default' }, cdpBase: async () => chrome.base } as unknown as TargetHandle;
+  const page = new CurrentPage(() => {});
+  cleanUp(t, () => page.release());
+  const limits = (timeoutMs = 30_000) => new Budget('It', timeoutMs);
+  return {
+    open: (address: string) => page.open(handle, address, undefined, limits()),
+    evaluate: async (expression: string) => (
+      (await page.use(handle, limits(), (session) => session.evaluate(expression, { timeoutMs: 30_000 }))).value
+    ),
+  };
+}
+
+test('the commands given at the same time as the first open all succeed', async (t) => {
+  const site = await serve(t, { '/': '<title>opened</title>' });
+  for (let i = 0; i < 15; i++) {
+    const page = await unusedPage(t);
+    if (!page) return;
+    // Long enough to be cut off by whatever takes its page away.
+    const work = 'new Promise((done) => setTimeout(done, 40, 1))';
+    const later = (ms: number) => sleep(ms).then(() => page.evaluate(work));
+    const [first, opened, ...others] = await Promise.all([
+      page.evaluate(work), page.open(`${site}/`), ...[0, 10, 20, 40, 80, 120].map(later),
+    ]);
+    assert.deepEqual([first, opened.status, ...others], [1, 200, 1, 1, 1, 1, 1, 1]);
+    assert.equal(await page.evaluate('document.title'), 'opened');
+  }
+});
+
+test('the first open waits for the end of a command in progress, but not for long', async (t) => {
+  const site = await serve(t, { '/': '<title>opened</title>' });
+  const started = async (page: NonNullable<Awaited<ReturnType<typeof unusedPage>>>, expression: string) => {
+    await page.evaluate('delete window.isStarted');
+    const work = page.evaluate(`window.isStarted = true; ${expression}`);
+    while (!await page.evaluate('window.isStarted')) await sleep(10);
+    return work;
+  };
+  const short = await unusedPage(t);
+  const long = await unusedPage(t);
+  if (!short || !long) return;
+  const answer = started(short, 'new Promise((done) => setTimeout(done, 800, "done"))');
+  await sleep(300);
+  assert.deepEqual((await Promise.all([answer, short.open(`${site}/`)]))[0], 'done');
+
+  const endless = assert.rejects(started(long, 'new Promise(() => {})'), failsWith('browser_not_running'));
+  await sleep(300);
+  const startedAt = Date.now();
+  await long.open(`${site}/`);
+  assert.ok(Date.now() - startedAt < 10_000, `${Date.now() - startedAt} ms`);
+  await endless;
+});
+
+test('a command given while the first page is on its way gets this page, and not an empty tab', async (t) => {
+  let isAsked = false;
+  const site = await serve(t, { '/': (_req, res) => {
+    isAsked = true;
+    setTimeout(() => res.writeHead(200, { 'content-type': 'text/html' }).end('<title>opened</title>'), 500);
+  } });
+  const page = await unusedPage(t);
+  if (!page) return;
+  await page.evaluate('1');
+  const opening = page.open(`${site}/`);
+  while (!isAsked) await sleep(10);
+  assert.equal(await page.evaluate('document.title'), 'opened');
+  await opening;
 });
