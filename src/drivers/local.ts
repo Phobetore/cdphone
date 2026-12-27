@@ -6,7 +6,7 @@ import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchedChrome } fr
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
 const SERIAL = 'local';
-const LAUNCH_LIMIT_MS = 15_000;
+export const LAUNCH_LIMIT_MS = 15_000;
 const RELAUNCH_DELAY_MS = 30_000;
 const ANSWER_LIMIT_MS = 5000;
 
@@ -128,20 +128,25 @@ class LocalDriver implements Driver {
       backend,
       timeoutMs,
       profileRoot,
+      onCleanUp: (work) => this.#finishLater(work),
     });
     try {
       return { chrome, version: await getVersion(chrome.base, Math.max(1, deadline - Date.now())) };
     } catch (e) {
-      await chrome.kill();
+      this.#finishLater(chrome.kill());
       throw e;
     }
   }
 
-  // Removing the profile of a dead browser can take several seconds on Windows.
   #discard(slot: Slot): void {
     if (!slot.browser) return;
-    this.#removals = Promise.all([this.#removals, slot.browser.chrome.kill()]);
+    this.#finishLater(slot.browser.chrome.kill());
     slot.browser = undefined;
+  }
+
+  /** Only stop waits for it: removing the profile of a dead browser can take several seconds on Windows. */
+  #finishLater(removal: Promise<void>): void {
+    this.#removals = Promise.all([this.#removals, removal]);
   }
 }
 

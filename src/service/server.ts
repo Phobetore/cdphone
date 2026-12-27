@@ -13,7 +13,7 @@ import {
 } from '../core/state.js';
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
-import { createLocalDriver } from '../drivers/local.js';
+import { createLocalDriver, LAUNCH_LIMIT_MS } from '../drivers/local.js';
 import type { DeviceStatus, Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
 import { startRelay, type Relay } from '../serve/relay.js';
@@ -59,8 +59,8 @@ interface ServiceOptions {
 
 const REFRESH_INTERVAL_MS = 2000;
 const REFRESH_LIMIT_MS = 3000;
-// The browser of this PC can take this long to start.
-const FIRST_REFRESH_LIMIT_MS = 15_000;
+// The first command can come right after the first look, and has to be told why the browser of this PC did not start.
+const FIRST_REFRESH_LIMIT_MS = LAUNCH_LIMIT_MS + 1000;
 const DRIVER_STOP_LIMIT_MS = 30_000;
 const CLOSE_LIMIT_MS = 1000;
 const MAX_BODY = 16 * 1024 * 1024;

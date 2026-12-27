@@ -27,6 +27,11 @@ export interface LaunchOptions {
   timeoutMs: number;
   /** Where the temporary profile is created. Defaults to the temporary directory of the system. */
   profileRoot?: string;
+  /**
+   * Receives the work that goes on once the launch has failed: ending the program and the browser that it may have
+   * started, then removing the profile. This can take half a minute, and the error does not wait for it.
+   */
+  onCleanUp?: (work: Promise<void>) => void;
   /** More command-line switches. Only the tests use this. */
   switches?: string[];
 }
@@ -108,6 +113,7 @@ function usualLocations(): string[] {
 
 /** Resolves once the browser can load pages. */
 export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome> {
+  const { onCleanUp = () => {} } = opts;
   const root = resolve(opts.profileRoot ?? tmpdir());
   await mkdir(root, { recursive: true });
   const profile = await mkdtemp(join(root, PROFILE_PREFIX));
@@ -117,7 +123,7 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
     child = spawnBrowser(opts, profile);
   } catch (e) {
     // Windows refuses a shortcut, a script or a damaged program here, without an "error" event.
-    await removeProfile(profile);
+    onCleanUp(removeProfile(profile));
     throw didNotStart(opts.chromePath, toToolError(e).message);
   }
 
@@ -174,17 +180,17 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
     await sleep(active ? ASK_AGAIN_MS : POLL_MS);
   }
 
-  // Read before kill, which itself makes the process stop.
-  const [cause, endBefore] = [failure, end];
-  await kill();
+  // Read before kill, which can fail in its turn.
+  const cause = failure;
+  onCleanUp(kill());
   if (lacksSandbox) {
     // Without the log, where Chromium advises to go without the sandbox.
     throw didNotStart(opts.chromePath, 'this system does not let it use its sandbox', { hint: SANDBOX_HINT });
   }
   const details = { stderr: log.trim() };
   if (cause !== undefined) throw didNotStart(opts.chromePath, cause, { details });
-  if (endBefore !== undefined) {
-    const problem = `${endBefore}, and no browser answered on a debugging port within ${opts.timeoutMs} ms`;
+  if (end !== undefined) {
+    const problem = `${end}, and no browser answered on a debugging port within ${opts.timeoutMs} ms`;
     throw didNotStart(opts.chromePath, problem, {
       hint: 'If this program only starts a browser, give the path of the browser itself in CDPHONE_CHROME or '
         + `local.chromePath. ${RESTART} Or, ${BUSY_HINT}`,

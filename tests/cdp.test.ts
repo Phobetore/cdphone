@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { CdpClient } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
-import { findChrome, launchChrome, sweepOrphanBrowsers } from '../src/drivers/local-chrome.js';
+import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchOptions } from '../src/drivers/local-chrome.js';
 import { chromeOrSkip, replacePorts, sharedChrome, useLauncher, watchBrowsers } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
@@ -300,28 +300,58 @@ test('findChrome looks for Chrome, then Edge, Brave and Chromium', {
   }
 });
 
+/**
+ * Checks that a launch fails like this, then waits for the end of the work that it leaves. Gives the time that the error
+ * has taken.
+ */
+async function launchFails(
+  opts: Pick<LaunchOptions, 'chromePath' | 'profileRoot'> & Partial<LaunchOptions>,
+  expected: (e: unknown) => boolean,
+): Promise<number> {
+  let left: Promise<void> | undefined;
+  const started = performance.now();
+  await assert.rejects(launchChrome({
+    headless: true, backend: 'default', timeoutMs, onCleanUp: (work) => { left = work; }, ...opts,
+  }), expected);
+  const elapsedMs = performance.now() - started;
+  assert.ok(left, 'nothing tells when the launch has cleaned up');
+  await left;
+  return elapsedMs;
+}
+
 test('launching a binary that is not a browser fails within timeoutMs', async (t) => {
   const profileRoot = tempDir(t);
-  const started = Date.now();
-  await assert.rejects(
-    launchChrome({ chromePath: process.execPath, headless: true, backend: 'default', timeoutMs, profileRoot }),
+  const elapsedMs = await launchFails(
+    { chromePath: process.execPath, profileRoot },
     (e) => failsWith('chrome_not_found', /exit code 9/)(e)
       && /bad option/.test(JSON.stringify((e as ToolError).details)),
   );
-  assert.ok(Date.now() - started < timeoutMs);
+  assert.ok(elapsedMs < timeoutMs);
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('a program that never opens its port is given up in time, and stopped afterwards', async (t) => {
+  const programs = watchBrowsers(t, 'setInterval(() => {}, 1000)');
+  const profileRoot = tempDir(t);
+  const elapsedMs = await launchFails(
+    { chromePath: 'program', timeoutMs: 1000, profileRoot },
+    failsWith('timeout', /^program did not open its debugging port within 1000 ms$/),
+  );
+  // Then, a browser that this program may have started has 5 seconds to open its own port.
+  assert.ok(elapsedMs < 5000, `${elapsedMs} ms`);
+  assert.deepEqual(programs().map(({ pid }) => isRunning(pid!)), [false]);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
 test('a program that ends well without any browser is only given up at the end of the time', async (t) => {
   watchBrowsers(t, '');
   const profileRoot = tempDir(t);
-  const started = Date.now();
-  await assert.rejects(
-    launchChrome({ chromePath: 'program', headless: true, backend: 'default', timeoutMs: 3000, profileRoot }),
+  const elapsedMs = await launchFails(
+    { chromePath: 'program', timeoutMs: 3000, profileRoot },
     (e) => failsWith('chrome_not_found', /exit code 0, and no browser answered .* 3000 ms$/)(e)
       && /the browser itself.*this PC was only busy/.test((e as ToolError).hint),
   );
-  assert.ok(Date.now() - started >= 3000, `${Date.now() - started} ms`);
+  assert.ok(elapsedMs >= 3000 && elapsedMs < 7000, `${elapsedMs} ms`);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
@@ -330,8 +360,8 @@ test('launching a file that cannot be executed rejects and leaves no profile', a
   for (const name of ['chrome.exe', 'chrome.cmd']) {
     const chromePath = join(tempDir(t), name);
     writeFileSync(chromePath, 'not a program');
-    await assert.rejects(
-      launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot }),
+    await launchFails(
+      { chromePath, profileRoot },
       (e) => failsWith('chrome_not_found', /spawn/)(e) && (e as ToolError).message.includes(chromePath),
     );
     assert.deepEqual(readdirSync(profileRoot), []);
@@ -341,10 +371,7 @@ test('launching a file that cannot be executed rejects and leaves no profile', a
 test('launching a missing file rejects and leaves no profile', async (t) => {
   const profileRoot = tempDir(t);
   const chromePath = join(tempDir(t), 'missing.exe');
-  await assert.rejects(
-    launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot }),
-    failsWith('chrome_not_found', /ENOENT/),
-  );
+  await launchFails({ chromePath, profileRoot }, failsWith('chrome_not_found', /ENOENT/));
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
@@ -377,10 +404,7 @@ test('a launch that runs out of time leaves no process and no profile', async (t
   if (!chromePath) return;
   const profileRoot = tempDir(t);
   for (const limit of [1, 30, 60]) {
-    await assert.rejects(
-      launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: limit, profileRoot }),
-      failsWith('timeout'),
-    );
+    await launchFails({ chromePath, timeoutMs: limit, profileRoot }, failsWith('timeout'));
     await profilesAreGone(profileRoot);
   }
 });
@@ -463,10 +487,7 @@ test('a launch that runs out of time also closes the browser that the program ha
         isLate ||= started().length > 0 && (code === 'timeout' || launchers()[0]?.exitCode === 0);
         return now() + (isLate ? 60_000 : 0);
       });
-      await assert.rejects(
-        launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot }),
-        failsWith(code),
-      );
+      await launchFails({ chromePath, timeoutMs: 30_000, profileRoot }, failsWith(code));
       clock.mock.restore();
       assert.equal(started().length, 1);
       assert.ok(await stopsWithin(started()[0]!, 5000));

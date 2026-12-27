@@ -220,6 +220,19 @@ test('stop also closes a browser that has opened its port long after its launch 
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
+test('stop waits until nothing is left of a launch that has failed', async (t) => {
+  const setup = localDriver(t, { launchTimeoutMs: 1000 });
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  const programs = watchBrowsers(t, 'setInterval(() => {}, 1000)');
+  await driver.start();
+  assert.equal((await driver.scan()).devices[0]?.error?.code, 'timeout');
+  assert.equal(readdirSync(profileRoot).length, 1);
+  await driver.stop();
+  assert.deepEqual(programs().map(({ pid }) => isRunning(pid!)), [false]);
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
 test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
   const setup = localDriver(t);
   if (!setup) return;
@@ -258,20 +271,23 @@ test('the time allowed for a launch covers both the port and the first answer', 
   await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
   const { port } = silent.address() as AddressInfo;
 
-  // The browser seems to take 2 seconds to open its port, where it then never answers, and which ends with it.
-  const browsers = watchBrowsers(t);
+  // The browser seems to take 2 seconds to open its port, where it then never answers.
   const opensAt = performance.now() + 2000;
   replacePorts(t, () => {
     if (performance.now() < opensAt) throw new Error('not yet');
-    if (browsers()[0]?.signalCode) close();
     return port;
   });
 
+  const startedAt = performance.now();
   await driver.start();
+  const elapsedMs = performance.now() - startedAt;
   const { devices: [status] } = await driver.scan();
   assert.equal(status?.error?.code, 'timeout');
   const [, limit] = /\/json\/version did not finish within (\d+) ms/.exec(status?.error?.message ?? '') ?? [];
   assert.ok(Number(limit) < 4000, status?.error?.message);
+  // The browser is ended afterwards: with a port that does not answer, this takes 10 more seconds.
+  assert.ok(elapsedMs < 10_000, `${elapsedMs} ms`);
+  close();
   await profilesAreGone(profileRoot);
 });
 

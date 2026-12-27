@@ -15,7 +15,7 @@ import { readState, writeState } from '../src/core/state.js';
 import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
 import type { ConsoleEntry } from '../src/pages/page-session.js';
 import { startService } from '../src/service/server.js';
-import { firstTabs, listTabs, sharedChrome } from './helpers/chrome.js';
+import { firstTabs, listTabs, sharedChrome, watchBrowsers } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, slowAdb } from './helpers/fake-adb.js';
@@ -862,6 +862,15 @@ test('the browser of this PC comes back after it has died, with the same port', 
   assert.equal((await call('status')).targets[0].gatewayPort, gatewayPort);
   const { entries } = await call('console', { target });
   assert.deepEqual(entries.map(({ text }: ConsoleEntry) => text), ['before', 'after']);
+});
+
+test('the first command says why the browser of this PC did not start, even if that takes all the time', async (t) => {
+  watchBrowsers(t, 'setInterval(() => {}, 1000)');
+  const { failure } = await runService(t, await testConfig(process.execPath));
+  const { code, message, hint } = await failure('open', { target: 'local:default', url: 'about:blank', timeoutMs });
+  assert.equal(code, 'timeout');
+  assert.equal(message, `${process.execPath} did not open its debugging port within 15000 ms`);
+  assert.match(hint, /Check that this program is a Chromium-based browser/);
 });
 
 test('gateway port answers /json/version', async (t) => {
