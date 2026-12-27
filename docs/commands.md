@@ -9,6 +9,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 - [Files and the served directory](#files-and-the-served-directory)
 - [The page in use](#the-page-in-use)
 - [What eval can return](#what-eval-can-return)
+- [In a terminal](#in-a-terminal)
 - [Results and exit codes](#results-and-exit-codes)
 - [What each command returns](#what-each-command-returns)
 
@@ -23,7 +24,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
 | `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
 | `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, unless you add `--no-await` to start something long and get the answer at once. |
-| `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. |
+| `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. In a terminal, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. |
 | `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
 | `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. A pinch goes from one distance between the fingers to another. |
@@ -44,12 +45,11 @@ A target is one browser on one device, such as `R5CT1234:chrome` for a phone who
 opens a DevTools socket, and the WebViews that their application allows to debug, as
 `R5CT1234:webview:com.example.app`.
 
-Without `--target`, a command uses the only target found on the phones. If there are several, it fails and lists them.
+Without `--target`, a command uses the only browser found on the phones. If there are several, it fails and lists them.
 It never uses the browser of the PC instead: a script that means to test a phone should not pass somewhere else.
 
 The serial number of a device is enough when it has only one browser: `-t R5CT1234`, or `-t local` for the PC. If it
-has several, the command fails and lists them. It never stands for a WebView, even when no browser is open: give the id
-of the WebView.
+has several, the command fails and lists them. A WebView is only used when you give its id.
 
 ## Files and the served directory
 
@@ -101,6 +101,14 @@ $ cdphone eval "Array.from([1, NaN, Infinity], String)" -t local --json
 
 Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
 single quotes, or use `--file`.
+
+## In a terminal
+
+Results are laid out for reading, with colours if the terminal has them, and a line tells what a long command is doing.
+A mistyped command or option gets a suggestion. `NO_COLOR=1` removes the colours, and `--json` gives what a script
+gets.
+
+As soon as the output goes to a file, a pipe or a script, it is one line of JSON, without any colour.
 
 ## Results and exit codes
 

@@ -11,7 +11,7 @@
 
 ```console
 $ cdphone open https://example.com
-https://example.com/ (200)
+✓ https://example.com/   200   Chrome on Pixel 8   0.4 s
 
 $ cdphone eval "document.title"
 Example Domain
