@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer as createSite } from 'node:http';
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -19,7 +20,7 @@ import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, slowAdb } from './helpers/fake-adb.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
-import { freePort, send } from './helpers/network.js';
+import { freePort, hasIpv6, send } from './helpers/network.js';
 import { html, serve } from './helpers/page.js';
 import { localService, PHONE, phoneService, runService, SERIAL, testConfig } from './helpers/service.js';
 import { profilesAreGone, setEnv, tempDir } from './helpers/system.js';
@@ -361,6 +362,45 @@ test('when nothing answers on a port of this PC, open says so and advises to sta
     assert.match(other.hint, /^Check the address/);
     await service.stop();
   }
+});
+
+test('a server on ::1 only, behind the adb reverse of another tool: open says how to reach it', async (t) => {
+  const phone = hasIpv6 && await phoneService(t);
+  if (!phone) return;
+  const { fake, failure, call, valueOf } = phone;
+  const port = await freePort();
+  const direct = `${SERIAL} tcp:${port} tcp:${port}`;
+  // The browser of this PC goes straight to the server, so this one cuts the connection where adb would.
+  const site = createSite((_req, res) => {
+    if (fake.reverses.has(direct)) res.destroy();
+    else res.setHeader('content-type', 'text/html').end('<title>on ::1</title>');
+  });
+  cleanUp(t, () => {
+    site.close();
+    site.closeAllConnections();
+  });
+  await new Promise<void>((resolve) => { site.listen(port, '::1', resolve); });
+  fake.reverses.add(direct);
+  const url = `http://localhost:${port}/`;
+
+  const { code, message, hint } = await failure('open', { url, timeoutMs });
+  assert.equal(code, 'navigation_failed');
+  assert.deepEqual([...fake.reverses], [direct]);
+  const remove = ['-s', SERIAL, 'reverse', '--remove', `tcp:${port}`];
+  if (process.platform === 'win32') {
+    assert.match(message, new RegExp(`^Cannot load ${url}: .* server on port ${port} of this PC only listens on ::1`));
+    assert.ok(hint.startsWith(`Run "adb ${remove.join(' ')}"`), hint);
+    assert.match(hint, /start the server on 127\.0\.0\.1/);
+  } else {
+    // There, adb also tries ::1: the reason is another one.
+    assert.match(hint, /^Check the address/);
+  }
+
+  // The advice works.
+  assert.equal((await fake.exec(remove, { timeoutMs })).code, 0);
+  assert.deepEqual(await call('open', { url, timeoutMs }), { url, status: 200 });
+  assert.equal(await valueOf('document.title'), 'on ::1');
+  assert.notEqual(hostPortOf(fake, port), port);
 });
 
 test('info returns device and page.webgl2.renderer', async (t) => {

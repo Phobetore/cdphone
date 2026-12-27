@@ -738,9 +738,12 @@ test('a port that another tool has opened is used when it leads to the same port
   const others = [4780, 5173].map((port) => `${SERIAL} tcp:${port} tcp:${port}`);
   for (const entry of others) fake.reverses.add(entry);
   assert.equal((await driver.scan()).devices[0]?.hint, undefined);
-  await (await driver.acquire(`${SERIAL}:chrome`)).reverse?.(5173, 51_000);
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  assert.equal(await handle.reverse?.(5173, 51_000), 5173);
+  assert.equal(await handle.reverse?.(5174, 51_001), 51_001);
+  assert.equal(await handle.reverse?.(5174, 51_001), 51_001, 'opened by cdphone');
   await driver.scan();
-  assert.deepEqual([...fake.reverses], others);
+  assert.deepEqual([...fake.reverses], [...others, `${SERIAL} tcp:5174 tcp:51001`]);
   await driver.stop();
   assert.deepEqual([...fake.reverses], others);
 });

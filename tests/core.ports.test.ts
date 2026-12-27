@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createServer, Server, type AddressInfo } from 'node:net';
-import { networkInterfaces } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { firstFreePort, isTaken, listenOnLocalhost } from '../src/core/ports.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
+import { hasIpv6 } from './helpers/network.js';
 
 /** Takes a port, and returns its number. */
 async function take(t: TestContext, host = '127.0.0.1', port = 0): Promise<number> {
@@ -13,8 +13,6 @@ async function take(t: TestContext, host = '127.0.0.1', port = 0): Promise<numbe
   await new Promise<void>((resolve, reject) => server.on('error', reject).listen(port, host, resolve));
   return (server.address() as AddressInfo).port;
 }
-
-const hasIpv6 = Object.values(networkInterfaces()).flat().some((known) => known?.address === '::1');
 
 test('isTaken sees a program that listens on any of the addresses of localhost', async (t) => {
   for (const host of ['127.0.0.1', '0.0.0.0', ...(hasIpv6 ? ['::1', '::'] : [])]) {

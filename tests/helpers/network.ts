@@ -1,10 +1,14 @@
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { text } from 'node:stream/consumers';
 import { withTimeout } from '../../src/core/errors.js';
 import { firstFreePort } from '../../src/core/ports.js';
 
 const timeoutMs = 10_000;
+
+/** Some systems have no ::1, such as many containers. */
+export const hasIpv6 = Object.values(networkInterfaces()).flat().some((known) => known?.address === '::1');
 
 /** A free port. Test files run at the same time, and would find the same one if they all looked from the same place. */
 export const freePort = () => firstFreePort(20_000 + Math.floor(Math.random() * 20_000));

@@ -5,7 +5,7 @@ import {
 } from 'node:fs';
 import { createServer, request, type IncomingMessage } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { test, type TestContext } from 'node:test';
@@ -14,7 +14,7 @@ import { withTimeout, type ToolError } from '../src/core/errors.js';
 import { startStaticServer } from '../src/serve/static.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { connects, send } from './helpers/network.js';
+import { connects, hasIpv6, send } from './helpers/network.js';
 import { openPage, serve as servePages } from './helpers/page.js';
 
 const timeoutMs = 10_000;
@@ -437,8 +437,7 @@ test('busy port → port_in_use', async (t) => {
   const { root } = await serve(t);
   // Windows lets several programs share a port when they listen on different addresses,
   // and "localhost" then leads to any of them.
-  const hosts = ['127.0.0.1', '0.0.0.0', undefined];
-  if (Object.values(networkInterfaces()).flat().some((known) => known?.address === '::1')) hosts.push('::1');
+  const hosts = ['127.0.0.1', '0.0.0.0', undefined, ...(hasIpv6 ? ['::1'] : [])];
   for (const host of hosts) {
     const other = createServer();
     cleanUp(t, () => other.close());

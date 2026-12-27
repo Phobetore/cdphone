@@ -5,13 +5,10 @@ const HOST = '127.0.0.1';
 export const LAST_PORT = 65_535;
 const PROBE_LIMIT_MS = 1000;
 
-/**
- * Whether a program already answers to "localhost" on this port. Listening is not enough to know: Windows lets a
- * program listen on 127.0.0.1 while another one has the same port on ::1 or on every address, and a browser may
- * reach either of them.
- */
-export async function isTaken(port: number): Promise<boolean> {
-  const answers = await Promise.all([HOST, '::1'].map((host) => new Promise<boolean>((done) => {
+/** The addresses of "localhost" where a program answers on this port. */
+export async function answeringHosts(port: number): Promise<string[]> {
+  const hosts = [HOST, '::1'];
+  const answers = await Promise.all(hosts.map((host) => new Promise<boolean>((done) => {
     const socket = connect({ host, port, timeout: PROBE_LIMIT_MS });
     const settle = (answered: boolean) => () => {
       socket.destroy();
@@ -19,7 +16,16 @@ export async function isTaken(port: number): Promise<boolean> {
     };
     socket.on('connect', settle(true)).on('error', settle(false)).on('timeout', settle(false));
   })));
-  return answers.includes(true);
+  return hosts.filter((_, i) => answers[i]);
+}
+
+/**
+ * Whether a program already answers to "localhost" on this port. Listening is not enough to know: Windows lets a
+ * program listen on 127.0.0.1 while another one has the same port on ::1 or on every address, and a browser may
+ * reach either of them.
+ */
+export async function isTaken(port: number): Promise<boolean> {
+  return (await answeringHosts(port)).length > 0;
 }
 
 /** The first port, from the given one up, where a server can listen on 127.0.0.1 and be the only one on localhost. */

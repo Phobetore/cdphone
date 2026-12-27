@@ -38,14 +38,14 @@ export class ReversePorts {
   }
 
   /**
-   * Makes each of these ports of the phone lead to the given port of this PC, and gives the reasons of the phone for
-   * those that it refuses. Such a port is only asked for again after a while, unless "insist" is set. Rejects when the
-   * phone cannot be reached.
+   * Makes each of these ports of the phone lead to the given port of this PC. Gives the port of this PC where each one
+   * leads, which is its own number when another tool has opened it, or the reason of the phone if it refuses. Such a
+   * port is only asked for again after a while, unless "insist" is set. Rejects when the phone cannot be reached.
    */
-  open(wanted: ReadonlyMap<number, number>, { insist = false } = {}): Promise<Map<number, ToolError>> {
+  open(wanted: ReadonlyMap<number, number>, { insist = false } = {}): Promise<Map<number, number | ToolError>> {
     return this.#inTurn(async () => {
-      const problems = new Map<number, ToolError>();
-      if (this.#isClosed || wanted.size + this.#leftovers.size === 0) return problems;
+      const outcomes = new Map<number, number | ToolError>();
+      if (this.#isClosed || wanted.size + this.#leftovers.size === 0) return outcomes;
       let found: Map<number, string>;
       try {
         found = await this.#list();
@@ -53,25 +53,27 @@ export class ReversePorts {
         const error = toToolError(e);
         if (isOutOfReach(error)) throw error;
         // The phone can still open the pages that are not on this PC.
-        for (const [port, hostPort] of wanted) problems.set(port, refused(port, hostPort, error));
-        return problems;
+        for (const [port, hostPort] of wanted) {
+          outcomes.set(port, refused(port, hostPort, error));
+        }
+        return outcomes;
       }
       await this.#close(this.#leftovers, found);
       for (const [port, hostPort] of wanted) {
         const refusal = this.#refusals.get(port);
         if (refusal && !insist && !found.has(port) && this.opts.now() < refusal.retryAt) {
-          problems.set(port, refusal.error);
+          outcomes.set(port, refusal.error);
           continue;
         }
-        const error = await this.#openOne(port, hostPort, found.get(port));
-        if (error) {
-          problems.set(port, error);
-          this.#refusals.set(port, { error, retryAt: this.opts.now() + RETRY_DELAY_MS });
+        const outcome = await this.#openOne(port, hostPort, found.get(port));
+        outcomes.set(port, outcome);
+        if (outcome instanceof ToolError) {
+          this.#refusals.set(port, { error: outcome, retryAt: this.opts.now() + RETRY_DELAY_MS });
         } else {
           this.#refusals.delete(port);
         }
       }
-      return problems;
+      return outcomes;
     });
   }
 
@@ -112,8 +114,8 @@ export class ReversePorts {
     return done;
   }
 
-  /** Gives the reason of the phone if it refuses. "to" is where the port leads already. */
-  async #openOne(port: number, hostPort: number, to: string | undefined): Promise<ToolError | undefined> {
+  /** Gives the same as "open", for one port. "to" is where it leads already. */
+  async #openOne(port: number, hostPort: number, to: string | undefined): Promise<number | ToolError> {
     const { adb, serial, save } = this.opts;
     if (to === undefined) {
       // Noted first, because the phone can open the port without its answer coming back.
@@ -121,7 +123,7 @@ export class ReversePorts {
       await save();
       try {
         await adb.reverse(serial, port, hostPort);
-        return undefined;
+        return hostPort;
       } catch (e) {
         const error = toToolError(e);
         if (isOutOfReach(error)) throw error;
@@ -133,9 +135,10 @@ export class ReversePorts {
         if (to === undefined) return refused(port, hostPort, error);
       }
     }
-    if (to === `tcp:${this.#opened.get(port) ?? hostPort}`) return undefined;
+    const expected = this.#opened.get(port) ?? hostPort;
+    if (to === `tcp:${expected}`) return expected;
     if (this.#opened.delete(port)) await save();
-    return to === `tcp:${port}` ? undefined : leadsElsewhere(port, hostPort, to, serial);
+    return to === `tcp:${port}` ? port : leadsElsewhere(port, hostPort, to, serial);
   }
 
   /** Closes these ports, except those that lead elsewhere by now. */
@@ -151,6 +154,11 @@ export class ReversePorts {
     }
     await save();
   }
+}
+
+/** The command that closes a port of the phone, for the user to type. */
+export function removalOf(serial: string, port: number): string {
+  return `adb -s ${serial} reverse --remove tcp:${port}`;
 }
 
 /** Whether the phone itself does not answer. The other problems are those of one port. */
@@ -179,7 +187,6 @@ function refused(port: number, hostPort: number, error: ToolError): ToolError {
 function leadsElsewhere(port: number, hostPort: number, to: string, serial: string): ToolError {
   const reason = `another tool makes port ${port} of the phone lead to ${to}`;
   return new ToolError('port_in_use', `${problemWith(port)}: ${reason}`, {
-    hint: `If nothing needs it any more, run "adb -s ${serial} reverse --remove tcp:${port}". Or `
-      + useAnother(port, hostPort),
+    hint: `If nothing needs it any more, run "${removalOf(serial, port)}". Or ${useAnother(port, hostPort)}`,
   });
 }

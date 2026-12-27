@@ -167,9 +167,12 @@ class AndroidDriver implements Driver {
       },
       reverse: async (port, hostPort) => {
         const { phone } = this.#find(id);
-        const refusal = (await phone.reversePorts.open(new Map([[port, hostPort]]), { insist: true })).get(port);
-        if (refusal) throw refusal;
+        const outcomes = await phone.reversePorts.open(new Map([[port, hostPort]]), { insist: true });
+        // Nothing is opened any more once the driver stops.
+        const outcome = outcomes.get(port) ?? hostPort;
+        if (outcome instanceof ToolError) throw outcome;
         phone.ownRoutes.set(port, hostPort);
+        return outcome;
       },
       openUrl: async (url) => {
         const app = target.browser.package ? ` -p ${target.browser.package}` : '';
@@ -363,9 +366,10 @@ class AndroidDriver implements Driver {
     const { silence, known, reversePorts, ownRoutes } = phone;
     if (silence && this.#now() < silence.retryAt) throw silence.error;
     try {
-      const refusals = await reversePorts.open(new Map([...this.#routes, ...ownRoutes]));
+      const outcomes = await reversePorts.open(new Map([...this.#routes, ...ownRoutes]));
       phone.silence = undefined;
-      return [...refusals.values()].map(({ message, hint }) => `${message}. ${hint}`);
+      return [...outcomes.values()].filter((outcome) => outcome instanceof ToolError)
+        .map(({ message, hint }) => `${message}. ${hint}`);
     } catch (e) {
       const error = toToolError(e);
       // adb does this without any program of the phone: the phone does not respond at all. But one command without an

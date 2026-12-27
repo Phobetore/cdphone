@@ -4,7 +4,8 @@ import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
-import { isTaken, LAST_PORT } from '../core/ports.js';
+import { answeringHosts, LAST_PORT } from '../core/ports.js';
+import { removalOf } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
@@ -56,6 +57,8 @@ const SLOW_CAPTURE_MS = 2000;
 /** How long a command that failed waits to know whether its phone is still there. */
 const CHECK_LIMIT_MS = 3000;
 const CHECK_INTERVAL_MS = 200;
+/** The addresses of localhost that adb tries, to reach a server of this PC. */
+const ADB_HOSTS = process.platform === 'win32' ? ['127.0.0.1'] : ['127.0.0.1', '::1'];
 /** What a command can fail with when its phone has just been unplugged. */
 const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found'];
 
@@ -99,11 +102,12 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const port = localPortOf(url);
       return onTarget('open', body, call, async ({ handle, page, budget }) => {
         if (port === undefined) return page.open(handle, url, waitFor, budget);
-        const address = await bringPort(handle, url, port, budget);
+        const hostPort = await bringPort(handle, port, budget);
         try {
-          return await page.open(handle, address, waitFor, budget);
+          return await page.open(handle, hostPort === undefined ? url : withoutIpv6(url), waitFor, budget);
         } catch (e) {
-          throw await explainLocal(toToolError(e), port);
+          const isRelayed = hostPort !== port;
+          throw await explainLocal(toToolError(e), port, isRelayed ? undefined : handle.descriptor.serial);
         }
       });
     },
@@ -214,16 +218,14 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     return target;
   }
 
-  /** On a phone, "localhost" is the phone itself: makes this port of it lead to this PC. Gives the address to open. */
-  async function bringPort(handle: TargetHandle, url: string, port: number, budget: Budget): Promise<string> {
-    if (!handle.reverse) return url;
+  /**
+   * On a phone, "localhost" is the phone itself: makes this port of it lead to this PC. Gives the port of this PC where
+   * it leads, or nothing for the browser of this PC.
+   */
+  async function bringPort(handle: TargetHandle, port: number, budget: Budget): Promise<number | undefined> {
+    if (!handle.reverse) return undefined;
     const opened = ctx.portForPhones(port).then((hostPort) => handle.reverse?.(port, hostPort));
-    await withTimeout(opened, budget.left, `Opening port ${port} on the phone`, budget.signal);
-    const address = new URL(url);
-    if (address.hostname !== '[::1]') return url;
-    // Older versions of Android only open the port on 127.0.0.1.
-    address.hostname = 'localhost';
-    return address.href;
+    return withTimeout(opened, budget.left, `Opening port ${port} on the phone`, budget.signal);
   }
 
   async function wake(handle: TargetHandle, budget: Budget): Promise<void> {
@@ -329,13 +331,36 @@ function localPortOf(address: string): number | undefined {
   return Number(port || (protocol === 'https:' ? 443 : 80)) || undefined;
 }
 
-/** The browser only tells that the connection has failed. Through adb, it even looks as if a server had accepted it. */
-async function explainLocal(error: ToolError, port: number): Promise<ToolError> {
+/** The address for a phone: older versions of Android only open the port on 127.0.0.1. */
+function withoutIpv6(url: string): string {
+  const address = new URL(url);
+  if (address.hostname !== '[::1]') return url;
+  address.hostname = 'localhost';
+  return address.href;
+}
+
+/**
+ * The browser only tells that the connection has failed. Through adb, it even looks as if a server had accepted it.
+ * "serial" is that of the phone when adb connects to the server itself, because another tool has opened the port.
+ */
+async function explainLocal(error: ToolError, port: number, serial: string | undefined): Promise<ToolError> {
   const { code, message, retryable, details } = error;
-  if (code !== 'navigation_failed' || await isTaken(port)) return error;
-  return new ToolError(code, `${message}, as nothing answers on port ${port} of this PC`, {
-    hint: 'Start the server that this page comes from, then run the command again. If it is already running, check the '
-      + 'port in the address.',
+  if (code !== 'navigation_failed') return error;
+  const hosts = await answeringHosts(port);
+  if (hosts.length === 0) {
+    return new ToolError(code, `${message}, as nothing answers on port ${port} of this PC`, {
+      hint: 'Start the server that this page comes from, then run the command again. If it is already running, check '
+        + 'the port in the address.',
+      retryable,
+      details,
+    });
+  }
+  if (serial === undefined || hosts.some((host) => ADB_HOSTS.includes(host))) return error;
+  const reason = `the server on port ${port} of this PC only listens on ::1, which the "adb reverse" already set for `
+    + 'this port does not reach';
+  return new ToolError(code, `${message}, as ${reason}`, {
+    hint: `Run "${removalOf(serial, port)}", then this command again: cdphone then opens the port itself, and reaches `
+      + '::1 too. Or start the server on 127.0.0.1.',
     retryable,
     details,
   });

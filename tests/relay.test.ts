@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
-import { networkInterfaces } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { withTimeout } from '../src/core/errors.js';
 import { isTaken } from '../src/core/ports.js';
 import { startRelay } from '../src/serve/relay.js';
 import { cleanUp } from './helpers/cleanup.js';
-import { freePort } from './helpers/network.js';
+import { freePort, hasIpv6 } from './helpers/network.js';
 
 const timeoutMs = 10_000;
-const hasIpv6 = Object.values(networkInterfaces()).flat().some((known) => known?.address === '::1');
 
 async function listen(t: TestContext, host: string, port: number, onConnection: (socket: Socket) => void) {
   const server: Server = createServer({ allowHalfOpen: true }, onConnection);

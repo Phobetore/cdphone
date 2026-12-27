@@ -38,9 +38,10 @@ export interface TargetHandle {
   isLocked(): Promise<boolean>;
   /**
    * Makes a port of the localhost of the device lead to a port of this PC until the driver stops, even if the device is
-   * unplugged in the meantime. Rejects when the device refuses. Absent when the browser runs on this PC.
+   * unplugged in the meantime. Gives the port of this PC where it leads: it has the same number as on the device when
+   * another tool has opened it already. Rejects when the device refuses. Absent when the browser runs on this PC.
    */
-  reverse?(port: number, hostPort: number): Promise<void>;
+  reverse?(port: number, hostPort: number): Promise<number>;
   /** Opens an address without the DevTools Protocol. */
   openUrl(url: string): Promise<void>;
   deviceInfo(): Promise<Record<string, unknown>>;
