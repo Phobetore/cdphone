@@ -724,7 +724,7 @@ test('a tab opened through the port does not keep the page in use from being tou
   await call('open', { target, url, waitFor: 'document.visibilityState === "visible"', timeoutMs: 5000 });
 });
 
-test('open loads its address in the page of a WebView, which opens no tab', async (t) => {
+test('open loads its address in the page of a WebView that is named, and leaves alone one that is not', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
   const page = await newTarget(chrome.base, html('<title>application</title>'), timeoutMs);
@@ -741,18 +741,26 @@ test('open loads its address in the page of a WebView, which opens no tab', asyn
   const running = await phoneService(t, {
     phone: { sockets: { webview_devtools_remote_18279: Number(new URL(browser).port) } },
   });
-  const { call, failure, fake, valueOf } = running!;
+  const { call, failure, fake } = running!;
+  const target = `${SERIAL}:webview:com.example.shop`;
+  const title = async () => (await call('eval', { target, expression: 'document.title', timeoutMs })).value;
   const site = await serve(t, { '/a': '<title>a</title>', '/b': '<title>b</title>' });
+  const refusal = await failure('open', { url: `${site}/a`, timeoutMs });
+  assert.equal(refusal.code, 'browser_not_running');
+  assert.ok(refusal.hint.includes(`"--target ${target}"`), refusal.hint);
+  assert.equal(await title(), 'application');
   for (const path of ['/a', '/b']) {
-    assert.deepEqual(await call('open', { url: `${site}${path}`, timeoutMs }), { url: `${site}${path}`, status: 200 });
-    assert.equal(await valueOf('document.title'), path.slice(1));
+    const url = `${site}${path}`;
+    assert.deepEqual(await call('open', { target, url, timeoutMs }), { url, status: 200 });
+    assert.equal(await title(), path.slice(1));
   }
   assert.deepEqual(fake.received('am start'), []);
   assert.ok(await isOpen());
 
   await closeTabs(chrome.base, [page]);
-  const { code, hint } = await failure('eval', { expression: '1', timeoutMs });
+  const { code, message, hint } = await failure('eval', { target, expression: '1', timeoutMs });
   assert.equal(code, 'browser_not_running');
+  assert.match(message, /is no longer there$/);
   assert.match(hint, /application/);
 });
 

@@ -371,7 +371,7 @@ test('a page lost in a WebView is a problem, as "open" cannot bring one back the
     new ToolError('browser_not_running', 'The opened page is no longer there', { hint: PAGE_GONE }),
   ]) {
     const service = fakeService({ targets: [targetOf(WEBVIEW)], evaluate: () => { throw problem; } });
-    const { red, exitCode } = await examine({ [SERIAL]: { sockets } }, service);
+    const { red, exitCode } = await examine({ [SERIAL]: { sockets } }, { ...service, target: WEBVIEW });
     assert.deepEqual([red, exitCode], [['page_eval'], 4], problem.code);
   }
 });
@@ -440,11 +440,15 @@ test('a WebView open next to the browser of a phone is only checked when it is n
   }
 });
 
-test('a WebView is checked when no browser is open, as the commands then use it', async () => {
+test('a WebView is not enough when no browser is open, as the commands then refuse to use it', async () => {
   const sockets = { webview_devtools_remote_18279: 9 };
+  const { red, exitCode, of } = await examine({ [SERIAL]: { sockets } }, fakeService({ targets: [targetOf(WEBVIEW)] }));
+  assert.deepEqual([red, exitCode, of('browsers').code], [['browsers'], 4, 'browser_not_running']);
+  assert.match(of('browsers').detail, /webview_devtools_remote_18279/);
+
   const service = fakeService({ targets: [targetOf(WEBVIEW)], serve: { dir: 'www', port: 4780 } });
-  const { red, skipped, exitCode } = await examine({ [SERIAL]: { sockets } }, service);
-  assert.deepEqual([red, skipped, exitCode], [[], ['serve_reachable'], 0]);
+  const named = await examine({ [SERIAL]: { sockets } }, { ...service, target: WEBVIEW });
+  assert.deepEqual([named.red, named.skipped, named.exitCode], [[], ['serve_reachable'], 0]);
   assert.deepEqual([service.evaluated, service.listings], [[WEBVIEW], 1]);
 
   const other = `${OTHER}:chrome`;
@@ -494,27 +498,20 @@ test('a browser that never answers is told, even when a WebView of its phone can
     const { red, of } = await examine(phones, { ...service, config, target });
     return { red, evaluated: service.evaluated, ...of('page_eval') };
   };
-  const [alone, both, empty, emptyOfTwo, named, byDevice, webView, silentWebView] = await Promise.all([
-    check([WEBVIEW]),
-    check([WEBVIEW, other]),
-    check([WEBVIEW], { broken: WEBVIEW }),
-    check([WEBVIEW, other], { broken: WEBVIEW }),
+  const [alone, both, named, byDevice, webView, silentWebView] = await Promise.all([
+    check([WEBVIEW], { broken: PHONE }),
+    check([WEBVIEW, other], { broken: PHONE }),
     check([WEBVIEW], { target: PHONE, broken: PHONE }),
     check([WEBVIEW], { target: SERIAL, broken: PHONE }),
     check([WEBVIEW], { target: WEBVIEW }),
     check([PHONE], { target: WEBVIEW, broken: WEBVIEW }),
   ]);
-  for (const [{ red, evaluated, detail }, ids] of [[alone, [WEBVIEW]], [both, [WEBVIEW, other]]] as const) {
-    assert.deepEqual([red, evaluated], [[], ids]);
-    assert.match(detail, advice);
-  }
-  for (const [{ red, detail, hint = '' }, id] of [
-    [empty, WEBVIEW], [emptyOfTwo, WEBVIEW], [named, PHONE], [byDevice, PHONE],
-  ] as const) {
-    assert.deepEqual([red, detail], [['page_eval'], `${id}: No page is open`]);
+  for (const { red, detail, hint = '' } of [alone, both, named, byDevice]) {
+    assert.deepEqual([red, detail], [['page_eval'], `${PHONE}: No page is open`]);
     assert.ok(hint.startsWith(problem.hint), hint);
     assert.match(hint, advice);
   }
+  assert.deepEqual(both.evaluated, [other, PHONE]);
   assert.equal(webView.detail, `"1+1" gave 2 in ${WEBVIEW}`);
   assert.equal(silentWebView.hint, problem.hint);
 });

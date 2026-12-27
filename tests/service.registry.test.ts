@@ -199,7 +199,31 @@ test('the serial number of a phone never stands for a WebView, even once its bro
   // The answer does not depend on what this service has seen before.
   const { reg: fresh } = await setUp([phones(shop)]);
   refuses(fresh, 'A', [shop]);
-  assert.equal(fresh.resolve().id, shop);
+});
+
+test('no selector → never a WebView, which would load the address inside an application', async () => {
+  const [shop, news, other] = ['A:webview:com.shop', 'A:webview:com.news', 'B:webview:com.shop'];
+  for (const [ids, where] of [
+    [[shop], 'the phone A'], [[shop, news], 'the phone A'], [[shop, other], 'the phones A, B'],
+  ] as const) {
+    const { reg } = await setUp([pc(), phones(...ids)]);
+    assert.throws(() => reg.resolve(), (e: ToolError) => {
+      assert.match(e.hint, /^Open a browser there, .* run the command again\./);
+      for (const id of ids) assert.ok(e.hint.includes(`"--target ${id}"`), e.hint);
+      assert.deepEqual(e.details, { candidates: ids });
+      return failsWith('browser_not_running', new RegExp(`^No browser can be used on ${where}$`))(e);
+    });
+    for (const id of ids) assert.equal(reg.resolve(id).id, id);
+  }
+});
+
+test('no selector → the only browser, whatever the WebViews open beside it', async () => {
+  const { reg } = await setUp([phones('A:webview:com.example.shop', 'B:chrome', 'B:webview:com.example.shop')]);
+  assert.equal(reg.resolve().id, 'B:chrome');
+  const candidates = ['A:chrome', 'A:webview:com.example.shop', 'B:chrome'];
+  const { reg: several } = await setUp([phones(...candidates)]);
+  assert.throws(() => several.resolve(), failsWith('target_ambiguous', new RegExp(candidates.join(', '))));
+  assert.deepEqual(detailsOf(() => several.resolve()), { candidates });
 });
 
 test('an alias comes before an id, and an id before a serial number', async () => {

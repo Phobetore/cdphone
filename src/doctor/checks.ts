@@ -36,8 +36,7 @@ interface DoctorContext {
   call: typeof callService;
   /**
    * The id or the alias of the only target to check, or the serial number of the only device. By default, every browser
-   * of the phones, or else of this PC. Any application can have a WebView, so these only count when no browser is open,
-   * or when that of their phone is silent. They do not count for a serial number, which stands for a browser.
+   * of the phones, or else of this PC. A WebView only counts when it is named, as for the other commands.
    */
   target?: string;
 }
@@ -180,11 +179,6 @@ class Examination {
     return isDevice ? undefined : this.#wanted;
   }
 
-  /** Whether the target is a whole device, which stands for its browser. */
-  get #isDeviceWanted(): boolean {
-    return this.#wanted !== undefined && this.#wantedId === undefined;
-  }
-
   get #serials(): string[] {
     return this.#phones.map(({ serial }) => serial);
   }
@@ -238,10 +232,8 @@ class Examination {
   async #findBrowsers(): Promise<Outcome> {
     const sockets = await onEach(this.#serials, async (serial) => [...(await readSockets(this.#adb, serial)).keys()]);
     this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
-    const withBrowser = this.#serials.filter((serial) => this.#hasBrowser(serial));
-    this.#expected = withBrowser.length > 0 || this.#isDeviceWanted
-      ? withBrowser
-      : this.#serials.filter((_, i) => sockets[i]!.length > 0);
+    const hasSocket = (name: string) => this.#isForWebView || !isWebViewSocket(name);
+    this.#expected = this.#serials.filter((_, i) => sockets[i]!.some(hasSocket));
     const found = this.#serials.map((serial, i) => `${serial}: ${sockets[i]!.join(', ') || 'no browser is open'}`);
     if (this.#expected.length === 0) throw new ToolError('browser_not_running', found.join('; '));
     return found.join('; ');
@@ -307,13 +299,9 @@ class Examination {
       ?? this.#devices.find((device) => device.serial === 'android');
   }
 
-  #hasBrowser(serial: string): boolean {
-    return this.#sockets.get(serial)?.some((name) => !isWebViewSocket(name)) === true;
-  }
-
-  /** Whether a WebView is to be checked on this phone, and not a browser. */
-  #isForWebView(serial: string): boolean {
-    return this.#wantedId === undefined ? !this.#hasBrowser(serial) : isWebView(this.#wantedId);
+  /** Whether a WebView is to be checked, and not a browser. */
+  get #isForWebView(): boolean {
+    return this.#wantedId !== undefined && isWebView(this.#wantedId);
   }
 
   /**
@@ -321,7 +309,7 @@ class Examination {
    * to it. It says that a phone is ready as soon as one application answers.
    */
   #lacksTarget(serial: string): boolean {
-    const isInApp = this.#isForWebView(serial);
+    const isInApp = this.#isForWebView;
     const isAlike = (target: ListedTarget) => target.serial === serial && isWebView(target.id) === isInApp;
     if (this.#targets.some(isAlike)) return false;
     const sockets = this.#sockets.get(serial)?.filter((name) => isWebViewSocket(name) === isInApp) ?? [];
@@ -356,18 +344,15 @@ class Examination {
 
   /** The targets whose page is checked. */
   get #chosen(): ListedTarget[] {
-    return this.#expected.flatMap((expected) => {
-      const targets = this.#targets.filter(({ serial }) => serial === expected);
-      const browsers = targets.filter(({ id }) => !isWebView(id));
-      return browsers.length > 0 || this.#isDeviceWanted ? browsers : targets;
-    });
+    return this.#expected.flatMap((expected) => (
+      this.#targets.filter(({ id, serial }) => serial === expected && isWebView(id) === this.#isForWebView)
+    ));
   }
 
   /** The phones that the service finds ready, although the browser to check there does not answer it. */
   get #silent(): string[] {
-    return this.#expected.filter((serial) => (
-      this.#statusOf(serial)?.state === 'ready' && !this.#isForWebView(serial) && this.#lacksTarget(serial)
-    ));
+    if (this.#isForWebView) return [];
+    return this.#expected.filter((serial) => this.#statusOf(serial)?.state === 'ready' && this.#lacksTarget(serial));
   }
 
   async #evaluate(): Promise<Outcome> {

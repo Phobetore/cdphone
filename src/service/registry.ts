@@ -73,7 +73,7 @@ export class Registry {
 
   /**
    * Gives the target with this alias or this id, or the browser of the device with this serial number. Without a
-   * selector, gives the only phone that is ready, and never the browser of this PC.
+   * selector, gives the only browser of the phones, and never that of this PC.
    */
   resolve(selector?: string): TargetDescriptor {
     if (selector === undefined) return this.#onlyPhone();
@@ -153,9 +153,7 @@ export class Registry {
   }
 
   #onlyPhone(): TargetDescriptor {
-    const targets = this.#targets().filter(isOnPhone);
-    const [target] = targets;
-    if (targets.length > 1) throw ambiguous(targets);
+    const target = onlyBrowserAmong(this.#targets().filter(isOnPhone));
     if (target) return target;
 
     const rank = ({ state }: DeviceStatus) => CLOSEST_TO_READY.indexOf(state);
@@ -216,15 +214,9 @@ export class Registry {
     });
   }
 
-  /**
-   * The only browser of a device, or undefined when none of its targets is ready. Never a WebView, even alone: once the
-   * browser is closed, the same command would act on the page of an application.
-   */
+  /** The only browser of a device, or undefined when none of its targets is ready. */
   #browserOf(serial: string): TargetDescriptor | undefined {
-    const targets = this.#targets().filter((target) => target.serial === serial);
-    const [target, ...others] = targets.filter(({ id }) => !isWebView(id));
-    if (others.length > 0) throw ambiguous(targets);
-    if (!target && targets.length > 0) throw onlyInApplications(serial, targets);
+    const target = onlyBrowserAmong(this.#targets().filter((found) => found.serial === serial));
     const device = this.#devices().find((found) => found.serial === serial);
     if (target && device?.error) {
       // Another browser of this PC may start later, and the same command would then have to choose.
@@ -235,6 +227,17 @@ export class Registry {
   }
 }
 
+/**
+ * The only browser among these targets, or undefined when there is no target at all. Never a WebView, even alone: once
+ * the browser is closed, the same command would act on the page of an application.
+ */
+function onlyBrowserAmong(targets: TargetDescriptor[]): TargetDescriptor | undefined {
+  const [target, ...others] = targets.filter(({ id }) => !isWebView(id));
+  if (others.length > 0) throw ambiguous(targets);
+  if (!target && targets.length > 0) throw onlyInApplications(targets);
+  return target;
+}
+
 function ambiguous(targets: TargetDescriptor[]): ToolError {
   const candidates = targets.map(({ id }) => id);
   return new ToolError('target_ambiguous', `Several targets are ready: ${candidates.join(', ')}`, {
@@ -242,10 +245,12 @@ function ambiguous(targets: TargetDescriptor[]): ToolError {
   });
 }
 
-function onlyInApplications(serial: string, targets: TargetDescriptor[]): ToolError {
+function onlyInApplications(targets: TargetDescriptor[]): ToolError {
   const candidates = targets.map(({ id }) => id);
+  const serials = [...new Set(targets.map(({ serial }) => serial))];
   const choices = candidates.map((id) => `"--target ${id}"`).join(' or ');
-  return new ToolError('browser_not_running', `No browser can be used on the phone ${serial}`, {
+  const where = `the phone${serials.length > 1 ? 's' : ''} ${serials.join(', ')}`;
+  return new ToolError('browser_not_running', `No browser can be used on ${where}`, {
     hint: 'Open a browser there, or bring it to the front, then run the command again. To use the page of an '
       + `application instead, pass ${choices}.`,
     details: { candidates },
