@@ -43,8 +43,11 @@ export function entryLines({ ts, kind, text, url, line }: ConsoleEntry, style: S
 function sourceText(url: string, line: number | undefined): string {
   const place = line === undefined ? '' : `:${line}`;
   const address = onOneLine(url);
-  if (address.length + place.length <= SHORT_ADDRESS) return address + place;
   const parts = URL.canParse(address) ? new URL(address) : undefined;
+  const file = parts?.pathname.split('/').at(-1);
+  // As the DevTools call it. After the name of a host, the line would look like a port.
+  if (parts?.host && !file && place) return `(index)${place}`;
+  if (address.length + place.length <= SHORT_ADDRESS) return address + place;
   if (parts?.protocol === 'data:') return `data:${place}`;
-  return (parts?.pathname.split('/').at(-1) || parts?.host || address) + place;
+  return (file || parts?.host || address) + place;
 }

@@ -17,13 +17,42 @@ export function paragraph(text: string, columns: number, indent: number, paint: 
   ));
 }
 
-/** What was done, then what there is to know about it, on the same line if there is room. */
-export function headline({ columns, dim }: Style, sign: string, text: string, about: string[] = []): string[] {
-  // A part can have its own colour already.
-  const rest = about.filter(Boolean).map((part) => (part.includes('\u001b') ? part : dim(part))).join('   ');
-  const line = `${sign} ${text}`;
-  if (!rest) return [line];
-  return widthOf(line) + 3 + widthOf(rest) <= columns ? [`${line}   ${rest}`] : [line, `  ${rest}`];
+/**
+ * What was done, then what there is to know about it, on the same line if there is room. A text to copy, like a path,
+ * stays whole even when the terminal has to cut it.
+ */
+export function headline(
+  { columns, dim }: Style,
+  sign: string,
+  text: string,
+  about: string[] = [],
+  isToCopy = false,
+): string[] {
+  const title = (isToCopy ? [text] : wrap(text, columns - 2)).map((line, i) => `${i === 0 ? sign : ' '} ${line}`);
+  const parts = about.filter(Boolean).flatMap((part) => (
+    // One that has its own colour already is short.
+    part.includes('\u001b') ? part : wrap(part, columns - 2).map(dim)
+  ));
+  const fits = (line: string) => widthOf(line) <= columns;
+  const line = [...title, ...parts].join('   ');
+  if (title.length === 1 && fits(line)) return [line];
+
+  const others: string[] = [];
+  for (const part of parts) {
+    const joined = `${others.at(-1)}   ${part}`;
+    if (others.length > 0 && fits(joined)) others.splice(-1, 1, joined);
+    else others.push(`  ${part}`);
+  }
+  return [...title, ...others];
+}
+
+/** A command to type now. It stays whole, on a line of its own if it is too long to follow its title. */
+export function suggestion(command: string, { columns, dim, cyan }: Style, indent = 0): string[] {
+  const title = `${spaces(indent)}${dim('Try:')}`;
+  const line = `${title} ${cyan(command)}`;
+  if (widthOf(line) <= columns) return [line];
+  const room = Math.max(0, columns - widthOf(command));
+  return [title, spaces(Math.min(indent + 2, room)) + cyan(command)];
 }
 
 /**

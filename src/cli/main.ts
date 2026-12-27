@@ -160,7 +160,7 @@ async function doctor({ target, timeoutMs }: Flags): Promise<CheckResult[]> {
   const adbPath = findAdb(android.adbPath);
   const adb = adbPath === null ? null : new Adb(realExec(adbPath), Math.min(adbMs, commandMs));
   // The other commands start faster without it.
-  const [{ doctorExitCode, runDoctor }, { checkLines, checkName, verdictLines }] = await Promise.all([
+  const [{ doctorExitCode, runDoctor }, { activityOf, checkLines, verdictLines }] = await Promise.all([
     import('../doctor/checks.js'), import('./views/doctor.js'),
   ]);
   const checks = await runDoctor({
@@ -168,13 +168,16 @@ async function doctor({ target, timeoutMs }: Flags): Promise<CheckResult[]> {
     adb,
     call: callService,
     target,
-    onStart: (id) => out.wait(checkName(id)),
+    onStart: (id) => out.wait(activityOf(id)),
     onResult: (result) => { if (out.style) void out.print(checkLines(result, out.style).join('\n')); },
   });
   verdict = doctorExitCode(checks);
   const { style } = out;
-  // Without the phones, the other commands need -t.
-  const place = target ?? (android.enabled ? undefined : 'local');
-  if (style) await out.print(verdictLines(checks, place, style).join('\n'));
+  if (style) {
+    const { findSelector } = await import('./details.js');
+    // The command to try has to work as it is.
+    const selector = target ?? (verdict === 0 ? await findSelector().catch(() => undefined) : undefined);
+    await out.print(verdictLines(checks, selector, style).join('\n'));
+  }
   return checks;
 }

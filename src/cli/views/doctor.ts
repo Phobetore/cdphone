@@ -1,44 +1,48 @@
-import type { CheckResult } from '../../doctor/checks.js';
-import { advice, paragraph } from '../ui/layout.js';
+import { BROWSER_HERE, type CheckResult } from '../../doctor/checks.js';
+import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { onOneLine, widthOf } from '../ui/text.js';
 
-/** What each check has made sure of when it succeeds. */
-const CHECKS: Record<string, string> = {
-  node: 'Node.js is recent enough',
-  adb: 'adb is installed',
-  devices: 'A phone is connected',
-  authorization: 'The phone trusts this computer',
-  screen: 'The phone is unlocked',
-  browsers: 'A browser is open on the phone',
-  service: 'The service is running',
-  ports: 'Each browser has its port',
-  page_eval: 'JavaScript runs in the page',
-  serve_reachable: 'The served files can be loaded',
+/** What a check has made sure of when it succeeds, what it is about otherwise, and what it does meanwhile. */
+type Names = readonly [success: string, subject: string, activity: string];
+
+const CHECKS: Record<string, Names> = {
+  node: ['Node.js is recent enough', 'Version of Node.js', 'Checking the version of Node.js'],
+  adb: ['adb is installed', 'adb', 'Looking for adb'],
+  devices: ['A phone is connected', 'Phone connection', 'Looking for phones'],
+  authorization: ['The phone trusts this computer', 'Phone authorization', 'Checking the authorization of the phone'],
+  screen: ['The phone is unlocked', 'Phone screen', 'Checking whether the phone is locked'],
+  browsers: ['A browser is open on the phone', 'Browser of the phone', 'Looking for a browser on the phone'],
+  service: ['The service is running', 'Service', 'Asking the service'],
+  ports: ['Each browser has its port', 'Ports of the browsers', 'Checking the ports of the browsers'],
+  page_eval: ['JavaScript runs in the page', 'JavaScript in the page', 'Running JavaScript in the page'],
+  serve_reachable: ['The served files can be loaded', 'Served files', 'Loading a served file'],
 };
-const NAME_WIDTH = Math.max(...Object.values(CHECKS).map(widthOf));
+const NAME_WIDTH = Math.max(...Object.values(CHECKS).flatMap(([success, subject]) => [success, subject]).map(widthOf));
 
 /** The least room for a detail beside the name of its check. */
 const DETAIL_WIDTH = 40;
 
-export const checkName = (id: string) => CHECKS[id] ?? id;
+const namesOf = (id: string): Names => CHECKS[id] ?? [id, id, `Checking ${id}`];
 
-export function checkLines({ id, ok, skipped, detail, hint = '' }: CheckResult, style: Style): string[] {
+/** What to say while a check is running, when nothing is known yet. */
+export const activityOf = (id: string) => namesOf(id)[2];
+
+export function checkLines(result: CheckResult, style: Style): string[] {
+  const { id, ok, skipped, hint } = result;
   const { columns, green, red, dim, signs } = style;
   const sign = ok ? green(signs.ok) : skipped ? dim(signs.none) : red(signs.fail);
-  const name = checkName(id);
-  // The checks that this one needs come before it.
-  const text = onOneLine(detail).replace(/ because of the problem with "\w+"/, ' because of the problem above');
-  const longestWord = Math.max(...`${text} ${hint}`.split(/\s+/).map(widthOf));
+  const [success, subject] = namesOf(id);
+  const name = ok ? success : skipped ? dim(subject) : subject;
+  // The same for every check: they are printed one by one, and still have to line up.
   const beside = 2 + NAME_WIDTH + 3;
-  // A path has more room below.
-  const isBeside = columns - beside >= Math.max(DETAIL_WIDTH, longestWord + 3);
+  const isBeside = columns - beside >= DETAIL_WIDTH;
   const start = isBeside ? beside : 4;
 
   // What is as expected matters less.
   const paint = ok || skipped ? dim : (line: string) => line;
-  const [first = '', ...others] = paragraph(text, columns, start);
-  const title = `${sign} ${skipped ? dim(name) : name}`;
+  const [first = '', ...others] = paragraph(detailOf(result), columns, start);
+  const title = `${sign} ${name}`;
   return [
     ...(isBeside ? [title + ' '.repeat(start - widthOf(title)) + paint(first.trimStart())] : [title, paint(first)]),
     ...others.map(paint),
@@ -46,11 +50,22 @@ export function checkLines({ id, ok, skipped, detail, hint = '' }: CheckResult, 
   ];
 }
 
+function detailOf({ id, ok, detail }: CheckResult): string {
+  const text = onOneLine(detail);
+  // The checks that this one needs come before it.
+  const shown = text.replace(/ because of the problem with "\w+"/, ' because of the problem above');
+  if (id !== 'browsers' || !(ok || shown !== text)) return shown;
+  // The names of the sockets of Android, and the browser that a phone does not use, only help with a problem here.
+  return shown.split(BROWSER_HERE)[0]!.replace(/: [^;]*_devtools_remote[^;]*/g, '');
+}
+
 /** The end of "doctor": how many problems there are, or what to do now. */
 export function verdictLines(checks: CheckResult[], target: string | undefined, style: Style): string[] {
-  const { green, red, dim, cyan } = style;
+  const { columns, green, red } = style;
   const count = checks.filter(({ ok, skipped }) => !ok && !skipped).length;
   if (count > 0) return ['', red(`${count} ${count === 1 ? 'problem' : 'problems'} to fix`)];
   const command = `cdphone open https://example.com${target === undefined ? '' : ` -t ${onOneLine(target)}`}`;
-  return ['', `${green('Everything works.')} ${dim('Try:')} ${cyan(command)}`];
+  const lines = suggestion(command, style);
+  const whole = `${green('Everything works.')} ${lines[0]}`;
+  return ['', ...(lines.length === 1 && widthOf(whole) <= columns ? [whole] : [green('Everything works.'), ...lines])];
 }

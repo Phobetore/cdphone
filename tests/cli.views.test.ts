@@ -5,11 +5,12 @@ import { COMMANDS, parseCli, type CommandName, type Question } from '../src/cli/
 import { GUIDES, helpText } from '../src/cli/help.js';
 import { createStyle, type Look } from '../src/cli/ui/style.js';
 import { widthOf } from '../src/cli/ui/text.js';
-import { checkLines, checkName, verdictLines } from '../src/cli/views/doctor.js';
+import { neededSelector } from '../src/cli/views/devices.js';
+import { activityOf, checkLines, verdictLines } from '../src/cli/views/doctor.js';
 import { resultText, type Details } from '../src/cli/views/result.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError } from '../src/core/errors.js';
-import type { CheckResult } from '../src/doctor/checks.js';
+import { BROWSER_HERE, type CheckResult } from '../src/doctor/checks.js';
 import type { DeviceStatus } from '../src/drivers/types.js';
 import type { ConsoleEntry, Gesture } from '../src/pages/page-session.js';
 import type { ListedTarget } from '../src/service/registry.js';
@@ -59,9 +60,41 @@ test('devices shows each phone with its browsers, what to give to -t, and what t
     '',
   ].join('\n'));
   assert.ok(show('devices', several, {}, { columns: 64 }).includes('-t R5CT1234:chrome   :9222'));
-  assert.ok(show('devices', several, {}, { columns: 45 }).includes([
-    '    └ Samsung Internet 151  :9223',
-    '      -t R5CT1234:samsung',
+});
+
+test('devices gives the browsers the same shape, however narrow the terminal is', () => {
+  const phones = {
+    devices: [phone('3A021JEHN04512', 'Pixel 8'), galaxy],
+    targets: [
+      browser('3A021JEHN04512:chrome', 'Chrome', 29323), browser('3A021JEHN04512:samsung', 'Samsung Internet', 29324),
+    ],
+  };
+  // Without the ports, which a person rarely needs, the names stay aligned.
+  assert.equal(show('devices', phones, {}, { columns: 59 }), [
+    '',
+    '  ● Pixel 8                 3A021JEHN04512',
+    '    ├ Chrome 151            -t 3A021JEHN04512:chrome',
+    '    └ Samsung Internet 151  -t 3A021JEHN04512:samsung',
+    '  ○ Galaxy A54              R58N30XX  unauthorized',
+    '    → Unlock the phone, then accept the request.',
+    '',
+    '  Several browsers are ready on phones: choose one with -t',
+    '  in each command.',
+    '',
+  ].join('\n'));
+  // The serial number of a phone over Wi-Fi is long, and only takes a line of its own.
+  const wireless = phone('adb-R5CT1234ABC-x1Yz2w._adb-tls-connect._tcp', 'Galaxy S22', 'locked');
+  const more = show('devices', { ...phones, devices: [phones.devices[0]!, wireless] }, {}, { columns: 59 });
+  assert.ok(more.includes('    ├ Chrome 151            -t 3A021JEHN04512:chrome\n'), more);
+  assert.ok(more.includes(`  ○ Galaxy S22  locked\n      ${wireless.serial}\n`), more);
+  assert.ok(show('devices', phones, {}, { columns: 45 }).startsWith([
+    '',
+    '  ● Pixel 8  3A021JEHN04512',
+    '    ├ Chrome 151  :29323',
+    '    │ -t 3A021JEHN04512:chrome',
+    '    └ Samsung Internet 151  :29324',
+    '      -t 3A021JEHN04512:samsung',
+    '  ○ Galaxy A54  R58N30XX  unauthorized',
   ].join('\n')));
 });
 
@@ -86,6 +119,14 @@ test('devices ends with what a command does without -t, or with a command to try
   const one = { devices: [phone('R5CT1234', 'Pixel 8')], targets: [pixel[0]!, local] };
   assert.match(show('devices', one), /\n  Without -t, the commands go to Chrome on Pixel 8\.\n$/);
   assert.match(show('devices', { devices: [computer], targets: [local] }), /\n  Try: cdphone open \S+ -t local\n$/);
+});
+
+test('a command to try gets -t when it would not know where to go without it', () => {
+  const two = [computer, phone('R5CT1234', 'Pixel 8')];
+  assert.equal(neededSelector([local, pixel[0]!], two), undefined);
+  assert.equal(neededSelector([local, ...pixel], two), 'R5CT1234:chrome');
+  assert.equal(neededSelector([local], [computer]), 'local');
+  assert.equal(neededSelector([], []), undefined);
 });
 
 test('devices says that no phone is connected, unless the phones are left out', () => {
@@ -148,12 +189,16 @@ test('down, open, touch and shot take one line, or two when the terminal is narr
   const swipe: Gesture = { kind: 'swipe', from: [1, 2], to: [3, 4.5], ms: 250 };
   assert.equal(show('touch', {}, { gesture: swipe, place }), `✓ Swiped from 1, 2 to 3, 4.5 in 250 ms   ${place}`);
   assert.equal(show('touch', {}, { gesture: { kind: 'tap', x: 1, y: 2 } }), '✓ Tapped at 1, 2');
+  const pinch: Gesture = { kind: 'pinch', center: [200, 300], startDistance: 100, endDistance: 300, ms: 1000 };
+  assert.equal(show('touch', {}, { gesture: pinch, place }, { columns: 59 }), [
+    '✓ Pinched around 200, 300, from 100 to 300 pixels, in', '  1000 ms', `  ${place}`,
+  ].join('\n'));
 
   const image = { path: join(process.cwd(), 'out', 'a.png'), width: 1080, height: 2400, bytes: 213_900 };
   assert.equal(show('shot', image), `✓ ${join('out', 'a.png')}   1080 x 2400   214 kB`);
   assert.equal(show('shot', image, { preview: ['##', '##'] }), `${show('shot', image)}\n\n  ##\n  ##\n`);
   // Elsewhere, only the whole path leads to it. It is never cut.
-  const far = join(process.cwd(), '..', 'x'.repeat(60), 'a.png');
+  const far = join(process.cwd(), '..', 'x y'.repeat(20), 'a.png');
   assert.ok(show('shot', { ...image, path: far }, {}, { columns: 40 }).startsWith(`✓ ${far}\n  1080 x 2400`));
 });
 
@@ -191,8 +236,13 @@ test('console aligns the time, the level, the text and the source', () => {
   const source = (url: string) => (
     show('console', { entries: [entry('log', 'x', { url, line: 1 })] }).split(/ +/).at(-1)
   );
-  assert.equal(source('https://example.com/'), 'https://example.com/:1');
-  assert.equal(source('https://a-very-long-name.example.com/'), 'a-very-long-name.example.com:1');
+  assert.equal(source('https://example.com/a.js'), 'https://example.com/a.js:1');
+  // As the DevTools call a page without a file name: after a host, the line would look like a port.
+  for (const url of ['http://localhost:3000/', 'https://shop.preview.a-company.com/?a=1', 'https://example.com/a/']) {
+    assert.equal(source(url), '(index):1');
+  }
+  const whole = entry('log', 'x', { url: 'https://example.com/' });
+  assert.match(show('console', { entries: [whole] }), / https:\/\/example\.com\/$/);
   assert.equal(source(`data:text/html,${'a'.repeat(1000)}`), 'data::1');
   assert.match(show('console', { entries: [entry('error', 'x')] }, {}, { hasColors: true }), /\u001b\[31merror/);
 });
@@ -266,25 +316,50 @@ const check = (id: string, more: Partial<CheckResult>): CheckResult => (
   { id, ok: false, skipped: false, detail: 'detail', ...more }
 );
 
+const lines = (result: CheckResult, look: Partial<Look> = {}) => checkLines(result, styleOf(look)).join('\n');
+
 test('doctor names each check, tells its result with a sign, and puts the advice below', () => {
-  const lines = (result: CheckResult, look: Partial<Look> = {}) => checkLines(result, styleOf(look)).join('\n');
   assert.equal(lines(check('node', { ok: true, detail: 'Node.js 22.16.0' })), (
     '✓ Node.js is recent enough         Node.js 22.16.0'
   ));
-  assert.equal(lines(check('screen', { detail: 'ok\nR5CT', hint: 'Unlock it.\nAccept.' })), [
-    '✗ The phone is unlocked            ok R5CT', '                                   → Unlock it. Accept.',
+  // Only a check that succeeds says that all is well.
+  assert.equal(lines(check('screen', { detail: 'R5CT:\nlocked', hint: 'Unlock it.\nAccept.' })), [
+    '✗ Phone screen                     R5CT: locked', '                                   → Unlock it. Accept.',
+  ].join('\n'));
+  assert.equal(lines(check('service', { detail: 'The service is not running', hint: 'Start it.' }), { columns: 60 }), [
+    '✗ Service', '    The service is not running', '    → Start it.',
   ].join('\n'));
   // The identifiers are for programs.
   const skipped = check('page_eval', { skipped: true, detail: 'Not checked, because of the problem with "devices"' });
-  assert.equal(lines(skipped), '– JavaScript runs in the page      Not checked, because of the problem above');
-  assert.equal(lines(skipped, { columns: 60 }), (
-    '– JavaScript runs in the page\n    Not checked, because of the problem above'
+  assert.equal(lines(skipped), '– JavaScript in the page           Not checked, because of the problem above');
+  assert.equal(activityOf('service'), 'Asking the service');
+  for (const text of [lines(check('unknown_yet', {})), activityOf('unknown_yet')]) assert.match(text, /unknown_yet/);
+});
+
+test('doctor keeps its two columns when a path is long, and leaves out what only helps with a problem', () => {
+  const path = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const columns = 79;
+  assert.equal(lines(check('browsers', { skipped: true, detail: `Not needed${BROWSER_HERE}${path}` }), { columns }), [
+    '– Browser of the phone             Not needed. On this computer, cdphone uses',
+    '                                   C:\\Program',
+    '                                   Files\\Google\\Chrome\\Application\\chrome.exe',
+  ].join('\n'));
+  assert.equal(lines(check('adb', { detail: `There is no adb at C:\\${'folder\\'.repeat(7)}adb.exe` }), { columns }), [
+    '✗ adb                              There is no adb at',
+    `                                   C:\\${'folder\\'.repeat(5)}`,
+    '                                   folder\\folder\\adb.exe',
+  ].join('\n'));
+  const sockets = 'R5CT1234: chrome_devtools_remote, webview_devtools_remote_42; R6: no browser is open';
+  const detail = `${sockets}${BROWSER_HERE}${path}`;
+  assert.equal(lines(check('browsers', { ok: true, detail }), { columns }), (
+    '✓ A browser is open on the phone   R5CT1234; R6: no browser is open'
   ));
-  const path = `/${'a'.repeat(70)}`;
-  assert.equal(lines(check('adb', { detail: `There is no adb at ${path}` })), (
-    `✗ adb is installed\n    There is no adb at ${path}`
+  const blocked = `Not checked, because of the problem with "adb"${BROWSER_HERE}${path}`;
+  assert.equal(lines(check('browsers', { skipped: true, detail: blocked }), { columns }), (
+    '– Browser of the phone             Not checked, because of the problem above'
   ));
-  assert.equal(checkName('unknown_yet'), 'unknown_yet');
+  // A problem is told in full.
+  assert.match(lines(check('browsers', { detail })), /chrome_devtools_remote[^]*On this computer, cdphone uses/);
 });
 
 test('doctor ends with the number of problems, or with a command to try', () => {
@@ -294,9 +369,14 @@ test('doctor ends with the number of problems, or with a command to try', () => 
   assert.equal(verdict([red, red]), '\n2 problems to fix');
   assert.equal(verdict([green, grey]), '\nEverything works. Try: cdphone open https://example.com');
   assert.equal(verdict([green], 'local'), '\nEverything works. Try: cdphone open https://example.com -t local');
+  const command = 'cdphone open https://example.com -t 3A021JEHN04512:chrome';
+  const narrow = (columns: number) => verdictLines([green], '3A021JEHN04512:chrome', styleOf({ columns })).slice(1);
+  assert.deepEqual(narrow(79), ['Everything works.', `Try: ${command}`]);
+  assert.deepEqual(narrow(59), ['Everything works.', 'Try:', `  ${command}`]);
 });
 
 const HOSTILE = '\u001b]0;title\u0007red\u001b[31m\r\u009b2J\ttab 東京 long-enough-to-be-cut-somewhere';
+const long = '3A021JEHN04512:samsung';
 
 /** Every view, with texts that a page or a phone can choose. */
 const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
@@ -306,7 +386,22 @@ const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
     targets: [browser('R5:chrome', HOSTILE, 9222)],
   }, {}, look)],
   ['status', (look) => show('status', { ...service, serve: { dir: HOSTILE, port: 1 } }, { devices: [computer] }, look)],
+  ['status, without any device', (look) => show('status', service, { devices: [], drivers: [] }, look)],
+  ['devices, without a phone', (look) => show('devices', {
+    devices: [computer], targets: [browser('local:default', 'Chrome', 1, 'this-computer')],
+  }, { drivers: ['local', 'android'] }, look)],
+  ['down', (look) => show('down', { wasRunning: false }, {}, look)],
   ['open', (look) => show('open', { url: `https://example.com/${HOSTILE}`, status: 404 }, { place: 'Chrome' }, look)],
+  ['open, on a phone with a long name', (look) => show('open', { url: 'https://example.com/', status: 431 }, {
+    place: 'Samsung Internet on Galaxy S24 Ultra of the test bench',
+  }, look)],
+  ...([
+    { kind: 'swipe', from: [1200.5, 1300.5], to: [1200.5, 1100.5], ms: 10_000 },
+    { kind: 'pinch', center: [200, 300], startDistance: 100, endDistance: 300, ms: 1000 },
+  ] satisfies Gesture[]).map((gesture): (typeof samples)[number] => (
+    [`touch ${gesture.kind}`, (look) => show('touch', {}, { gesture, place: 'Chrome on Pixel 8' }, look)]
+  )),
+  ['shot', (look) => show('shot', { path: join('out', 'a.png'), width: 1080, height: 2400, bytes: 213_900 }, {}, look)],
   ['console', (look) => show('console', { entries: [
     entry('log', HOSTILE, { url: HOSTILE, line: 3 }), entry('error', `${HOSTILE}\n    ${HOSTILE}`),
   ] }, {}, look)],
@@ -316,6 +411,8 @@ const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
   ['eval', (look) => show('eval', { type: 'object', value: { [HOSTILE]: [HOSTILE, { a: HOSTILE }] } }, {}, look)],
   ['error', (look) => showError(new ToolError('page_exception', HOSTILE, { hint: HOSTILE }), look)],
   ['doctor', (look) => checkLines(check('adb', { detail: HOSTILE, hint: HOSTILE }), styleOf(look)).join('\n')],
+  ['doctor, problems', (look) => verdictLines([check('adb', {})], long, styleOf(look)).join('\n')],
+  ['doctor, no problem', (look) => verdictLines([], long, styleOf(look)).join('\n')],
   ...(['start', 'everything'] as const).map((about): (typeof samples)[number] => (
     [`help, ${about}`, (look) => helpText({ about }, styleOf(look))]
   )),
@@ -325,13 +422,16 @@ const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
 ];
 
 test('nothing is wider than the terminal, except the commands to copy', () => {
-  for (const columns of [40, 59, 80, 119, 200]) {
+  for (const columns of [40, 59, 60, 79, 80, 119, 200]) {
     for (const [name, draw] of samples) {
-      for (const line of draw({ columns }).split('\n')) {
-        if (/^ +(cdphone|Try:) /.test(line)) continue;
-        // A value of the page is only cut by the terminal.
-        if (name === 'eval') continue;
-        assert.ok(widthOf(line) <= columns, `${name}, ${columns} columns: ${line}`);
+      for (const hasUnicode of [true, false]) {
+        for (const line of draw({ columns, hasUnicode }).split('\n')) {
+          // One that is alone on its line. Those of the help and of these samples all fit in 60 columns.
+          if (columns < 59 && /^ *cdphone (?!.* {3})/.test(line)) continue;
+          // A value of the page is only cut by the terminal.
+          if (/^eval|diagnostics$/.test(name)) continue;
+          assert.ok(widthOf(line) <= columns, `${name}, ${columns} columns: ${line}`);
+        }
       }
     }
   }

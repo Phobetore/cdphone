@@ -171,16 +171,18 @@ test('doctor prints each check as soon as it is done, then what to conclude', as
   const lines = createInterface(child.stdout)[Symbol.asyncIterator]();
   const next = async () => (await withTimeout(lines.next(), 30_000, 'The line')).value as string;
   assert.match(await next(), /^✓ Node\.js is recent enough   +Node\.js 22/);
-  assert.match(await next(), /^– adb is installed   +Not needed/);
+  assert.match(await next(), /^– adb   +Not needed for the browser of this computer/);
   // The service has not answered yet.
   for (let i = 0; i < 4; i++) assert.match(await next(), /^– |^    /);
   await sleep(500);
   release();
   const rest = [];
   for await (const line of { [Symbol.asyncIterator]: () => lines }) rest.push(line);
-  assert.match(rest.join('\n'), /✗ The service is running [^]*\n\n1 problem to fix$/);
+  assert.match(rest.join('\n'), /✗ Service   [^]*\n\n1 problem to fix$/);
   assert.deepEqual(await ended, [3, null]);
-  assert.ok((await errors).includes('The service is running'), 'the check in progress is named meanwhile');
+  const waiting = await errors;
+  assert.ok(waiting.includes('Asking the service'), 'what is going on is told meanwhile');
+  assert.ok(!waiting.includes('is running'), 'but not as if it had succeeded');
 });
 
 test('a command that lasts says what it does on the error output, then erases it', async (t) => {

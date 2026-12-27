@@ -60,7 +60,7 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
     // Shorter, and as easy to copy.
     const shown = isInside(cwd, path) ? relative(cwd, path) : path;
     const image = preview ? ['', ...preview.map((line) => `  ${line}`), ''] : [];
-    return [...done(style, printable(shown), [`${width} x ${height}`, sizeText(bytes)]), ...image];
+    return [...done(style, printable(shown), [`${width} x ${height}`, sizeText(bytes)], true), ...image];
   },
   console: ({ entries }, { style }) => (
     entries.length > 0 ? entries.flatMap((entry) => entryLines(entry, style)) : [style.dim('The console is empty.')]
@@ -94,8 +94,8 @@ function errorLines({ message, code, hint }: ErrorBody, style: Style): string[] 
   ];
 }
 
-function done(style: Style, text: string, about: string[] = []): string[] {
-  return headline(style, style.green(style.signs.ok), text, about);
+function done(style: Style, text: string, about?: string[], isToCopy?: boolean): string[] {
+  return headline(style, style.green(style.signs.ok), text, about, isToCopy);
 }
 
 function openLines({ url, status }: Results['open'], { details: { place = '' }, style, durationMs }: View): string[] {

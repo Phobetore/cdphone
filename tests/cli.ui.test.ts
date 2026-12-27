@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { WriteStream } from 'node:tty';
+import { headline, suggestion } from '../src/cli/ui/layout.js';
 import { drawImage } from '../src/cli/ui/preview.js';
 import { createStyle, lookOf, type Look } from '../src/cli/ui/style.js';
 import { alignColumns } from '../src/cli/ui/table.js';
@@ -52,6 +53,21 @@ test('wrap breaks between words, keeps the indentation, and cuts what is wider t
   assert.deepEqual(wrap('see /a/long/path now', 8, { longest: 20 }), ['see', '/a/long/path', 'now']);
 });
 
+test('wrap cuts an address rather than leave a short word alone before it', () => {
+  assert.deepEqual(wrap('    at http://localhost:51456/app.js:7:20', 38), [
+    '    at http://localhost:51456/', '    app.js:7:20',
+  ]);
+  assert.deepEqual(wrap('    at C:\\Users\\someone\\site\\app.js:7:20', 30), [
+    '    at C:\\Users\\someone\\site\\', '    app.js:7:20',
+  ]);
+  // Unless it could only be cut in the middle of a name, or at its very beginning.
+  assert.deepEqual(wrap('    at http://a-long-name.example.com', 34), ['    at', '    http://a-long-name.example.com']);
+  assert.deepEqual(wrap('at some.function (http://localhost/a.js:1:2)', 30), [
+    'at some.function', '(http://localhost/a.js:1:2)',
+  ]);
+  assert.deepEqual(wrap('Run "cdphone open https://e.com/a/b"', 34), ['Run', '"cdphone open https://e.com/a/b"']);
+});
+
 test('wrap never breaks a command between quotes, unless it is wider than a line', () => {
   const text = 'Start it with "cdphone up --no-local" now';
   assert.deepEqual(wrap(text, 26), ['Start it with', '"cdphone up --no-local"', 'now']);
@@ -63,6 +79,28 @@ test('a text of a page is wrapped in a time that grows with its length only', ()
     const lines = wrap(`  ${letter.repeat(100_000)}`, 102);
     assert.equal(lines.length, letter === '\u6771' ? 2000 : 1000);
   }
+});
+
+test('headline goes to the next line when there is no room, and only leaves a text to copy whole', () => {
+  const style = createStyle({ ...plain, columns: 30 });
+  const show = (text: string, about?: string[], isToCopy?: boolean) => headline(style, '\u2713', text, about, isToCopy);
+  assert.deepEqual(show('Done', ['Chrome', '', '0.4 s']), ['\u2713 Done   Chrome   0.4 s']);
+  assert.deepEqual(show('Pinched around 200, 300, from 100 to 300 pixels', ['Chrome on Pixel 8', '1.0 s']), [
+    '\u2713 Pinched around 200, 300,', '  from 100 to 300 pixels', '  Chrome on Pixel 8   1.0 s',
+  ]);
+  assert.deepEqual(show('Done', ['200', 'Chrome on a phone with a very long name', '0.4 s']), [
+    '\u2713 Done', '  200', '  Chrome on a phone with a', '  very long name   0.4 s',
+  ]);
+  const path = `C:\\my site\\${'a'.repeat(30)}.png`;
+  assert.deepEqual(show(path, ['2 x 2'], true), [`\u2713 ${path}`, '  2 x 2']);
+});
+
+test('suggestion gives a command to copy on a line of its own when there is no room', () => {
+  const show = (columns: number) => suggestion('cdphone open x -t local', createStyle({ ...plain, columns }), 2);
+  assert.deepEqual(show(30), ['  Try: cdphone open x -t local']);
+  assert.deepEqual(show(29), ['  Try:', '    cdphone open x -t local']);
+  assert.deepEqual(show(24), ['  Try:', ' cdphone open x -t local']);
+  assert.deepEqual(show(20), ['  Try:', 'cdphone open x -t local']);
 });
 
 test('alignColumns pads by displayed width, and leaves nothing at the end of a line', () => {

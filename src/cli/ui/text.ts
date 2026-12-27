@@ -12,6 +12,9 @@ const EMPTY = /^[\p{Mn}\p{Me}\p{Cf}]*$/u;
 /** Far more letters than what looks like one character is made of. */
 const LONGEST_CHARACTER = 32;
 
+/** As long as the "at" of a stack trace, or the "see" of a message. */
+const SHORT_WORD = 4;
+
 /** What a hint gives between quotes for the user to type. */
 export const TO_TYPE = /(?<=")(?:(?:cdphone|winget|brew|sudo|adb|-t) |https?:|--\w)[^"]*(?=")|(?<=you mean ")[^"]+/g;
 
@@ -90,14 +93,28 @@ export function wrap(text: string, columns: number, options: WrapOptions = {}): 
 function endOfLine(text: string, columns: number, longest: number): number {
   const end = fitting(text, columns);
   if (end === text.length) return end;
-  const before = /^[^]*[^ ](?= )/.exec(text.slice(0, end + 1));
-  if (before) return before[0].length;
+  const [before] = /^[^]*[^ ](?= )/.exec(text.slice(0, end + 1)) ?? [];
+  if (before !== undefined) {
+    // An address can have a line of its own, but not at the price of another one for the "at" before it. What is
+    // between quotes can be a command.
+    const isAlone = columns === longest && before.trim().length <= SHORT_WORD;
+    const isAddress = isAlone && !/["\u00a0]/.test(text.slice(before.length, end));
+    return Math.max(before.length, isAddress ? endOfPart(text.slice(0, end)) : 0);
+  }
   const limit = fitting(text, longest);
   const [word = ''] = /^ *[^ ]+/.exec(text.slice(0, limit)) ?? [];
   if (word.length < limit) return Math.max(1, word.length);
-  // An address or a path is easier to read when it is cut between two of its parts.
-  const part = word.slice(Math.floor(limit / 2)).search(/[/\\?&][^/\\?&]*$/);
-  return Math.max(1, part < 0 ? limit : Math.floor(limit / 2) + part + 1);
+  return Math.max(1, endOfPart(word) || limit);
+}
+
+/**
+ * Where the last whole part of an address or of a path ends, in a text that is cut in the middle of it: it is easier to
+ * read this way. Gives 0 when too little would be left.
+ */
+function endOfPart(text: string): number {
+  const half = Math.floor(text.length / 2);
+  const part = text.slice(half).search(/[/\\?&][^/\\?&]*$/);
+  return part < 0 ? 0 : half + part + 1;
 }
 
 /** The length of the longest beginning of a text that takes at most this many columns. */

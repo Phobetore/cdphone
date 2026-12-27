@@ -6,7 +6,7 @@ import type { Parsed } from './args.js';
 import { gestureOf } from './commands.js';
 import { drawImage } from './ui/preview.js';
 import type { Style } from './ui/style.js';
-import { placeOf } from './views/devices.js';
+import { neededSelector, placeOf } from './views/devices.js';
 import type { Details } from './views/result.js';
 
 const ANSWER_LIMIT_MS = 2000;
@@ -43,6 +43,12 @@ async function findPlace(id: string | undefined): Promise<string | undefined> {
   const { targets, devices = [] } = await askStatus();
   const target = targets.find((listed) => listed.id === id);
   return target ? placeOf(target, devices) : id;
+}
+
+/** What a command to try has to give to -t, if anything. */
+export async function findSelector(): Promise<string | undefined> {
+  const { targets, devices = [] } = await askStatus();
+  return neededSelector(targets, devices);
 }
 
 async function askStatus(): Promise<ServiceStatus> {

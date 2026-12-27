@@ -3,18 +3,19 @@ import { isWebView } from '../../drivers/android.js';
 import type { DeviceStatus } from '../../drivers/types.js';
 import type { ListedTarget } from '../../service/registry.js';
 import type { ServiceStatus } from '../../service/server.js';
-import { advice, paragraph } from '../ui/layout.js';
+import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { alignColumns } from '../ui/table.js';
 import { cutMiddle, onOneLine, widthOf } from '../ui/text.js';
 
 interface Found { devices: DeviceStatus[]; targets: ListedTarget[]; drivers?: ServiceStatus['drivers'] }
 
-interface Row { name: string; selector: string; port: number | string }
+/** Below a browser, "side" links it to the next one. */
+interface Row { name: string; selector: string; port: number | string; side?: string }
 
 /** The devices, each with its browsers and what to give to -t. */
 export function deviceLines({ devices: found, targets, drivers }: Found, style: Style): string[] {
-  const { dim, signs } = style;
+  const { columns, dim, signs } = style;
   // The phones first: this computer is always there.
   const devices = [...found].sort((a, b) => Number(a.driver === 'local') - Number(b.driver === 'local'));
   const rows = devices.map((device) => rowsOf(device, targets, style));
@@ -29,7 +30,9 @@ export function deviceLines({ devices: found, targets, drivers }: Found, style: 
   if (drivers?.includes('android') && !devices.some(({ driver }) => driver === 'android')) {
     text.unshift(`  ${dim(signs.off)} No phone is connected`, ...advice(hintFor('no_device'), style, 4));
   }
-  if (text.length === 0) return [`  ${dim('The service was started without the phones and without this computer.')}`];
+  if (text.length === 0) {
+    return paragraph('The service was started without the phones and without this computer.', columns, 2).map(dim);
+  }
   const next = nextStep(targets, devices, style);
   return next.length > 0 ? [...text, '', ...next] : text;
 }
@@ -48,35 +51,51 @@ function rowsOf(device: DeviceStatus, targets: ListedTarget[], style: Style): Ro
     serial === 'android'
       ? { name, selector: problem, port: '' }
       : { name, selector: dim(onOneLine(serial)), port: problem },
-    ...browsers.map((target, i) => ({
-      name: `  ${dim(i === browsers.length - 1 ? signs.last : signs.fork)} ${cut(browserName(target))}`,
-      selector: cyan(`-t ${onOneLine(selectorOf(target, targets, device))}`),
-      port: target.gatewayPort ?? yellow('no port yet'),
-    })),
+    ...browsers.map((target, i) => {
+      const isLast = i === browsers.length - 1;
+      return {
+        name: `  ${dim(isLast ? signs.last : signs.fork)} ${cut(browserName(target))}`,
+        selector: cyan(`-t ${onOneLine(selectorOf(target, targets, device))}`),
+        port: target.gatewayPort ?? yellow('no port yet'),
+        side: isLast ? ' ' : dim(signs.side),
+      };
+    }),
   ];
 }
 
-/** Gives the lines of each row, with as much as the terminal has room for. */
+/** Gives the lines of each row, with as much as the terminal has room for. The browsers all get the same shape. */
 function layOut(rows: Row[], { columns, dim }: Style): string[][] {
+  const fits = (line: string) => widthOf(line) + 2 <= columns;
   const cellsOf = ({ name, selector, port }: Row, host: string) => (
     [name, selector, typeof port === 'number' ? dim(`${host}:${port}`) : port]
   );
-  const fits = (line: string) => widthOf(line) + 2 <= columns;
-  const wide = alignColumns(rows.map((row) => cellsOf(row, '127.0.0.1')));
-  if (wide.every(fits)) return wide.map((line) => [line]);
-  const aligned = alignColumns(rows.map((row) => cellsOf(row, '')), 2);
-  if (aligned.every(fits)) return aligned.map((line) => [line]);
-  return rows.map((row) => {
+  for (const [host, gap] of [['127.0.0.1', 3], ['', 2]] as const) {
+    const lines = alignColumns(rows.map((row) => cellsOf(row, host)), gap);
+    if (lines.every(fits)) return lines.map((line) => [line]);
+  }
+  // Without the ports: only scripts need them, and --json always gives them.
+  const aligned = alignColumns(rows.map(({ name, selector, port }) => (
+    [name, joined(selector, typeof port === 'number' ? '' : port)]
+  )), 2);
+  const isBrowser = ({ side }: Row) => side !== undefined;
+  const areAligned = rows.every((row, i) => !isBrowser(row) || fits(aligned[i]!));
+  return rows.map((row, i) => {
     const [name = '', selector = '', port = ''] = cellsOf(row, '');
-    const line = [name, selector, port].filter(Boolean).join('  ');
-    // What designates a browser is never cut: it is there to be copied.
-    return fits(line) ? [line] : [[name, port].filter(Boolean).join('  '), `    ${selector}`];
+    const line = areAligned ? aligned[i]! : joined(name, selector, port);
+    if (fits(line) && (areAligned || !isBrowser(row))) return [line];
+    // What designates a phone or a browser is never cut: it is there to be copied.
+    return [joined(name, port), `  ${row.side ?? ' '} ${selector}`];
   });
 }
 
+const joined = (...cells: string[]) => cells.filter(Boolean).join('  ');
+
+const isOnPhone = ({ driver }: ListedTarget) => driver !== 'local';
+
 /** What to type now, or what a command does without -t. */
-function nextStep(targets: ListedTarget[], devices: DeviceStatus[], { columns, dim, cyan }: Style): string[] {
-  const onPhones = targets.filter(({ driver }) => driver !== 'local');
+function nextStep(targets: ListedTarget[], devices: DeviceStatus[], style: Style): string[] {
+  const { columns, dim } = style;
+  const onPhones = targets.filter(isOnPhone);
   const [target] = onPhones;
   if (target) {
     const text = onPhones.length === 1
@@ -84,10 +103,16 @@ function nextStep(targets: ListedTarget[], devices: DeviceStatus[], { columns, d
       : 'Several browsers are ready on phones: choose one with -t in each command.';
     return paragraph(text, columns, 2).map(dim);
   }
-  const [local] = targets;
-  if (!local) return [];
-  const selector = selectorOf(local, targets, devices.find(({ serial }) => serial === local.serial));
-  return [`  ${dim('Try:')} ${cyan(`cdphone open https://example.com -t ${selector}`)}`];
+  const selector = neededSelector(targets, devices);
+  return selector === undefined ? [] : suggestion(`cdphone open https://example.com -t ${selector}`, style, 2);
+}
+
+/** What to give to -t for a command to know where to go. Undefined when it knows without it, or has nowhere to go. */
+export function neededSelector(targets: ListedTarget[], devices: DeviceStatus[]): string | undefined {
+  const onPhones = targets.filter(isOnPhone);
+  const [target] = onPhones.length > 0 ? onPhones : targets;
+  if (!target || onPhones.length === 1) return undefined;
+  return selectorOf(target, targets, devices.find(({ serial }) => serial === target.serial));
 }
 
 function labelOf({ driver, label, serial }: DeviceStatus): string {

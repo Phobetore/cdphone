@@ -16,15 +16,17 @@ export function valueText(type: string, value: unknown, { columns, hasColors, ye
   });
 }
 
+/** What was done, with no-break spaces where a line must not end. */
 export function gestureText(gesture: Gesture): string {
-  const at = ([x, y]: readonly [number, number]) => `${x}, ${y}`;
+  const at = ([x, y]: readonly [number, number]) => `${x},\u00a0${y}`;
+  const time = (ms: number) => `${ms}\u00a0ms`;
   switch (gesture.kind) {
     case 'tap': return `Tapped at ${at([gesture.x, gesture.y])}`;
-    case 'hold': return `Held at ${at([gesture.x, gesture.y])} for ${gesture.ms} ms`;
-    case 'swipe': return `Swiped from ${at(gesture.from)} to ${at(gesture.to)} in ${gesture.ms} ms`;
+    case 'hold': return `Held at ${at([gesture.x, gesture.y])} for ${time(gesture.ms)}`;
+    case 'swipe': return `Swiped from ${at(gesture.from)} to ${at(gesture.to)} in ${time(gesture.ms)}`;
     case 'pinch': {
       const { center, startDistance, endDistance, ms } = gesture;
-      return `Pinched around ${at(center)}, from ${startDistance} to ${endDistance} pixels, in ${ms} ms`;
+      return `Pinched around ${at(center)}, from ${startDistance} to ${endDistance} pixels, in ${time(ms)}`;
     }
   }
 }
