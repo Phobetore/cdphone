@@ -312,6 +312,7 @@ test('a command given while the first page is on its way gets this page, and not
   await page.evaluate('1');
   const opening = page.open(`${site}/`);
   while (!isAsked) await sleep(10);
-  assert.equal(await page.evaluate('document.title'), 'opened');
+  // Chrome holds the command until the page arrives, and may then run it before it reads anything of the page.
+  assert.equal(await page.evaluate('location.href'), `${site}/`);
   await opening;
 });
