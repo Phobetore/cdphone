@@ -233,6 +233,18 @@ test('stop waits until nothing is left of a launch that has failed', async (t) =
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
+test('stop waits for the end of a browser whose program has failed', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver, profileRoot } = setup;
+  const { started } = useLauncher(t, { givesOutput: false, exitCode: 3 });
+  await driver.start();
+  await driver.stop();
+  // At once: left alone, this browser would end a little later in any case, as long as this process runs.
+  assert.deepEqual(started().map(isRunning), [false]);
+  assert.deepEqual(readdirSync(profileRoot), []);
+});
+
 test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
   const setup = localDriver(t);
   if (!setup) return;
