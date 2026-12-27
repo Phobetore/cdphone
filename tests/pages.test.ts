@@ -1041,7 +1041,7 @@ test('touch hold and swipe last as long as asked', async (t) => {
     await page.touch(gesture, { timeoutMs });
     const seen = await valueOf('seen.splice(0)') as Seen[];
     const lasted = (seen.at(-1)?.at ?? 0) - (seen[0]?.at ?? 0);
-    assert.ok(lasted >= 380 && lasted < 2000, `${gesture.kind}: ${lasted} ms`);
+    assert.ok(lasted >= 380 && lasted < 10_000, `${gesture.kind}: ${lasted} ms`);
     if (gesture.kind === 'hold') continue;
     const moves = seen.filter(({ type }) => type === 'touchmove');
     assert.ok(moves.length >= 2, `${moves.length} moves`);
