@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  fstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
+  fstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
 } from 'node:fs';
 import { createServer, request, type IncomingMessage } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
@@ -245,8 +245,7 @@ test('a directory that nobody has named keeps what is hidden in it, except the f
 
   const secrets = [
     '/.env', '/%2eenv', '/a/../.env', '/a/..%5c.env', '/.git/config', '/.git', '/a/.cache/', '/a/.cache', '/.missing',
-    // The short names that Windows can give to them.
-    ...(process.platform === 'win32' ? ['/ENV~1', '/GIT~1/config', '/a/CACHE~1/index.html', '/.env::$DATA'] : []),
+    ...(process.platform === 'win32' ? ['/.env::$DATA'] : []),
   ];
   for (const path of [...secrets, '/.draft.html']) {
     const { status, body } = await send(server.port, path);
@@ -269,6 +268,43 @@ test('a directory that nobody has named keeps what is hidden in it, except the f
   assert.equal((await send(server.port, '/.env')).status, 403);
   // Whoever names a directory gets all of it.
   assert.equal((await send(named.port, '/.env')).body, 'SECRET');
+});
+
+test('a name with a tilde is only refused when it is the short one that Windows gives to a hidden name', async (t) => {
+  const { root } = await serve(t, {
+    'chunk~1.js': 'chunk',
+    'backup~2/page.html': 'page',
+    'backup~2/.env': 'SECRET',
+    '.env': 'SECRET',
+    '.git/config': 'SECRET',
+    'a/.cache/index.html': 'SECRET',
+  });
+  const server = await startStaticServer({ root, port: 0, isImplicit: true });
+  cleanUp(t, () => server.close());
+  for (const [path, status, body] of [
+    ['/chunk~1.js', 200, 'chunk'], ['/backup~2/page.html', 200, 'page'], ['/missing~1.js', 404, '404 Not Found'],
+  ] as const) {
+    const answer = await send(server.port, path);
+    assert.deepEqual([answer.status, answer.body], [status, body], path);
+  }
+  assert.equal(server.urlFor(join(root, 'chunk~1.js')), `http://localhost:${server.port}/chunk~1.js`);
+
+  for (const [name, rest] of [
+    ['.env', ''], ['backup~2/.env', ''], ['.git', '/config'], ['a/.cache', '/index.html'], ['a/.cache', '/'],
+  ] as const) {
+    // It stays the same on another system, and on a drive that gives no short names.
+    const short = process.platform === 'win32' ? shortName(join(root, name)) : basename(name);
+    const path = `/${join(dirname(name), short).replaceAll('\\', '/')}${rest}`;
+    const { status, body } = await send(server.port, path);
+    assert.deepEqual([status, body], [403, '403 Forbidden'], path);
+  }
+
+  // What such a drive cannot show.
+  if (process.platform !== 'win32') return;
+  const { native } = realpathSync;
+  t.mock.method(realpathSync, 'native', (path: string) => native(path.replace('GITHUB~1', '.git')));
+  assert.equal((await send(server.port, '/GITHUB~1/config')).status, 403);
+  assert.equal((await send(server.port, '/chunk~1.js')).status, 200);
 });
 
 test('a link is followed inside the directory, and refused when it leads out of it', async (t) => {

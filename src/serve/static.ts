@@ -1,7 +1,7 @@
 import { existsSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
@@ -29,8 +29,10 @@ interface StaticOptions {
 const LOCAL_NAME = /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
 const PING_PATH = '/__cdphone/ping';
 const ICON_PATH = '/favicon.ico';
-/** A name that starts with a dot, or that can be the short one that Windows gives to it, as ENV~1 to .env. */
-const HIDDEN = process.platform === 'win32' ? /^\.(?!\.?$)|~\d/ : /^\.(?!\.?$)/;
+/** A name that starts with a dot. */
+const HIDDEN = /^\.(?!\.?$)/;
+/** A name that can be the short one that Windows gives to another, as ENV~1 to .env. */
+const SHORT = /~\d/;
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -82,7 +84,7 @@ export async function startStaticServer({ isImplicit = false, ...opts }: StaticO
 
   /** What the user has opened by name, which is no secret. */
   const opened = new Set<string>();
-  const isSecret = (path: string) => isImplicit && isHidden(path) && !opened.has(path);
+  const isSecret = (path: string) => isImplicit && isHidden(root, path) && !opened.has(path);
   const server = createServer((req, res) => {
     answer(root, isSecret, req, res).catch((e: unknown) => fail(res, e));
   });
@@ -223,9 +225,13 @@ function notServed(problem: string, root: string): ToolError {
   });
 }
 
-/** Whether a path, which starts from the served directory, goes through a hidden name. */
-function isHidden(path: string): boolean {
-  return path.split(sep).some((name) => HIDDEN.test(name));
+/** Whether a path, which starts from the served directory, goes through a hidden name, or the short one of it. */
+function isHidden(root: string, path: string): boolean {
+  const names = path.split(sep);
+  return names.some((name, i) => {
+    if (process.platform !== 'win32' || !SHORT.test(name)) return HIDDEN.test(name);
+    return HIDDEN.test(name) || HIDDEN.test(basename(realPathOf(join(root, ...names.slice(0, i + 1)))));
+  });
 }
 
 function encodePath(path: string): string {
