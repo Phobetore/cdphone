@@ -496,6 +496,17 @@ test('a launch that runs out of time also closes the browser that the program ha
   }
 });
 
+test('a program that fails once it has started a browser does not leave this browser behind', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const profileRoot = join(tempDir(t), 'profiles');
+  const { started } = useLauncher(t, { givesOutput: false, exitCode: 3 });
+  await launchFails({ chromePath, timeoutMs: 30_000, profileRoot }, failsWith('chrome_not_found', /exit code 3$/));
+  assert.equal(started().length, 1);
+  assert.ok(await stopsWithin(started()[0]!, 5000), 'the browser still runs');
+  await profilesAreGone(profileRoot);
+});
+
 test('a browser left by the program that has started it is asked again which process it is', async (t) => {
   const chromePath = chromeOrSkip(t);
   if (!chromePath) return;

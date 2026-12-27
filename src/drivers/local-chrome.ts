@@ -158,10 +158,7 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
     return browserPid !== undefined && browserPid !== child.pid && isAlive(browserPid);
   };
   let stopping: Promise<void> | undefined;
-  const kill = () => stopping ??= stop(child, exited, profile, {
-    isApart: browserPid !== child.pid,
-    lateMs: failure === undefined ? LATE_LIMIT_MS : 0,
-  });
+  const kill = () => stopping ??= stop(child, exited, profile, { isApart: browserPid !== child.pid });
 
   const deadline = Date.now() + opts.timeoutMs;
   // The caller has a first answer to get in the same time.
@@ -292,8 +289,8 @@ async function stop(
   child: ChildProcess,
   exited: Promise<void>,
   profile: string,
-  /** Whether the browser can be another process, that this one has started, and how long it can take to be known. */
-  { isApart, lateMs }: { isApart: boolean; lateMs: number },
+  /** Whether the browser can be another process, that this one has started. */
+  { isApart }: { isApart: boolean },
 ): Promise<void> {
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
     child.kill(signal);
@@ -302,7 +299,7 @@ async function stop(
   endGroup(child.pid);
   // On macOS, Chrome starts its updater, which outlives it and holds this pipe too. Node would wait for its end.
   child.stderr?.destroy();
-  await (isApart ? sweepProfile(profile, SWEEP_LIMIT_MS, lateMs) : removeProfile(profile));
+  await (isApart ? sweepProfile(profile, SWEEP_LIMIT_MS, LATE_LIMIT_MS) : removeProfile(profile));
 }
 
 /** The processes of a browser can outlive it for a while, or for good, and write in its profile again. */

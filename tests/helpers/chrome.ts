@@ -113,12 +113,12 @@ export function watchBrowsers(t: TestContext, script?: string): () => ChildProce
 
 /**
  * Has each browser started by a program that is not a browser, like those of some package managers. It ends after this
- * time, and gives its error output to the browser or not. Gives the process ids of the browsers, and the processes of
- * these programs.
+ * time with this exit code, and gives its error output to the browser or not. Gives the process ids of the browsers,
+ * and the processes of these programs.
  */
 export function useLauncher(
   t: TestContext,
-  { staysMs = 0, givesOutput = true } = {},
+  { staysMs = 0, givesOutput = true, exitCode = 0 } = {},
 ): { started: () => number[]; launchers: () => ChildProcess[] } {
   const file = join(tempDir(t), 'started');
   writeFileSync(file, '');
@@ -128,6 +128,7 @@ export function useLauncher(
     const browser = require('node:child_process').spawn(path, args, { detached: true, stdio });
     require('node:fs').appendFileSync(${JSON.stringify(file)}, browser.pid + ' ');
     browser.unref();
+    process.exitCode = ${exitCode};
     setTimeout(() => {}, ${staysMs});`);
   const started = () => readFileSync(file, 'utf8').split(' ').filter(Boolean).map(Number);
   cleanUp(t, () => { for (const pid of started().filter(isRunning)) process.kill(pid, 'SIGKILL'); });
