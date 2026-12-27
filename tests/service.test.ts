@@ -281,6 +281,28 @@ test('a directory served later is told even when its page does not open, and rea
   assert.deepEqual([...fake.reverses], []);
 });
 
+test('when nothing answers on a port of this PC, open says so and advises to start the server', async (t) => {
+  const port = await freePort();
+  const site = await serve(t, { '/cut': (_req, res) => { res.destroy(); } });
+  for (const start of [localService, phoneService]) {
+    const running = await start(t);
+    if (!running) return;
+    const { service, failure } = running;
+    const target = 'fake' in running ? PHONE : 'local:default';
+    const { code, message, hint } = await failure('open', { target, url: `http://localhost:${port}/`, timeoutMs });
+    assert.equal(code, 'navigation_failed');
+    assert.match(message, new RegExp(`^Cannot load http://localhost:${port}/: `));
+    assert.match(message, new RegExp(`nothing answers on port ${port} of this PC$`));
+    assert.match(hint, /^Start the server/);
+
+    // Another failure keeps its own advice.
+    const other = await failure('open', { target, url: `${site}/cut`, timeoutMs });
+    assert.doesNotMatch(other.message, /nothing answers/);
+    assert.match(other.hint, /^Check the address/);
+    await service.stop();
+  }
+});
+
 test('info returns device and page.webgl2.renderer', async (t) => {
   const running = await localService(t, { local: { backends: ['swiftshader'] } });
   if (!running) return;

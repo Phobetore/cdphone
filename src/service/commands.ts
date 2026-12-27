@@ -4,7 +4,7 @@ import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
-import { LAST_PORT } from '../core/ports.js';
+import { isTaken, LAST_PORT } from '../core/ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
@@ -94,7 +94,14 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     open: async (body, call) => {
       const url = await addressOf(body, call, ctx);
       const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
-      return onTarget('open', body, call, ({ handle, page, budget }) => page.open(handle, url, waitFor, budget));
+      const port = localPortOf(url);
+      return onTarget('open', body, call, async ({ handle, page, budget }) => {
+        try {
+          return await page.open(handle, url, waitFor, budget);
+        } catch (e) {
+          throw port === undefined ? e : await explainLocal(toToolError(e), port);
+        }
+      });
     },
 
     eval: async (body, call) => {
@@ -295,6 +302,26 @@ async function addressOf(body: Body, call: Call, { cwd, serve }: CommandContext)
   throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
     hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a directory that contains this file.',
     details: { served: null },
+  });
+}
+
+/** The port of the localhost of the device that this address leads to, if any. */
+function localPortOf(address: string): number | undefined {
+  if (!URL.canParse(address)) return undefined;
+  const { protocol, hostname, port } = new URL(address);
+  if (!/^https?:$/.test(protocol) || !/^(?:(?:.+\.)?localhost|127\.0\.0\.1|\[::1\])$/.test(hostname)) return undefined;
+  return Number(port || (protocol === 'https:' ? 443 : 80)) || undefined;
+}
+
+/** The browser only tells that the connection has failed. */
+async function explainLocal(error: ToolError, port: number): Promise<ToolError> {
+  const { code, message, retryable, details } = error;
+  if (code !== 'navigation_failed' || await isTaken(port)) return error;
+  return new ToolError(code, `${message}, as nothing answers on port ${port} of this PC`, {
+    hint: 'Start the server that this page comes from, then run the command again. If it is already running, check the '
+      + 'port in the address.',
+    retryable,
+    details,
   });
 }
 
