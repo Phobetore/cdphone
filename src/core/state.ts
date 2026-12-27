@@ -11,6 +11,7 @@ const STATE_FILE = 'state.json';
 const PORTS_FILE = 'ports.json';
 const SCREENS_FILE = 'device-settings.json';
 const FORWARDS_FILE = 'forwards.json';
+const REVERSES_FILE = 'reverses.json';
 
 export function stateDir(): string {
   const custom = process.env.CDPHONE_HOME;
@@ -71,6 +72,15 @@ export async function readForwards(): Promise<Record<string, number>> {
 
 export async function writeForwards(ports: Record<string, number>): Promise<void> {
   await writeJson(FORWARDS_FILE, ports);
+}
+
+/** The ports that cdphone has opened on the phones, by serial number and port, with the port of this PC behind each. */
+export async function readReverses(): Promise<Record<string, number>> {
+  return readRecord(REVERSES_FILE, isPort);
+}
+
+export async function writeReverses(ports: Record<string, number>): Promise<void> {
+  await writeJson(REVERSES_FILE, ports);
 }
 
 /** What cannot be read or makes no sense is left out. */

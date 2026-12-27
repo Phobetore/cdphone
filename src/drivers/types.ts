@@ -36,6 +36,11 @@ export interface TargetHandle {
   wake(): Promise<void>;
   /** Whether the screen is locked or off at this moment. It then cannot be captured, and neither can the page. */
   isLocked(): Promise<boolean>;
+  /**
+   * Makes a port of the localhost of the device lead to a port of this PC until the driver stops, even if the device is
+   * unplugged in the meantime. Rejects when the device refuses. Absent when the browser runs on this PC.
+   */
+  reverse?(port: number, hostPort: number): Promise<void>;
   /** Opens an address without the DevTools Protocol. */
   openUrl(url: string): Promise<void>;
   deviceInfo(): Promise<Record<string, unknown>>;
@@ -55,10 +60,10 @@ export interface Driver {
   scan(): Promise<ScanResult>;
   acquire(id: string): Promise<TargetHandle>;
   /**
-   * From now on, makes a port of this PC answer at the same port of the localhost of every device. A device that
-   * refuses it says so in its status. Absent when the browsers run on this PC.
+   * Does the same on every device, even those that come later. The two ports are the same by default. A device that
+   * refuses says so in its status.
    */
-  reverse?(port: number): Promise<void>;
+  reverse?(port: number, hostPort?: number): Promise<void>;
   /**
    * Releases every device, whatever goes wrong with one of them. It then rejects if a phone could not get its own
    * settings back: the driver has stopped all the same, and the user has to be told.

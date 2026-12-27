@@ -67,16 +67,22 @@ test('forward on a port in use → port_in_use', async () => {
   await assert.rejects(adb.forward(SERIAL, 9300, 'chrome_devtools_remote'), failsWith('port_in_use', /tcp:9300/));
 });
 
-test('reverse maps a port of the phone to a port of this PC', async () => {
+test('reverse maps a port of the phone to a port of this PC, but never replaces what is there', async () => {
   const { adb, calls } = scripted({ stdout: '4780\n' });
   await adb.reverse(SERIAL, 4780, 51000);
   await adb.removeReverse(SERIAL, 4780);
   await adb.removeForward(SERIAL, 41234);
   assert.deepEqual(calls, [
-    ['-s', SERIAL, 'reverse', 'tcp:4780', 'tcp:51000'],
+    ['-s', SERIAL, 'reverse', '--no-rebind', 'tcp:4780', 'tcp:51000'],
     ['-s', SERIAL, 'reverse', '--remove', 'tcp:4780'],
     ['-s', SERIAL, 'forward', '--remove', 'tcp:41234'],
   ]);
+});
+
+test('listReverses reads the ports open on one phone', async () => {
+  const { adb, calls } = scripted({ stdout: 'UsbFfs tcp:4780 tcp:51000\n\n' });
+  assert.deepEqual(await adb.listReverses(SERIAL), new Map([[4780, 'tcp:51000']]));
+  assert.deepEqual(calls, [['-s', SERIAL, 'reverse', '--list']]);
 });
 
 test('removing a forward or a reverse that adb has already dropped succeeds', async () => {

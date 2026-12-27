@@ -8,14 +8,15 @@ import { fail, ok, type Ok } from '../core/envelope.js';
 import { hintFor, LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { listenOnLocalhost } from '../core/ports.js';
 import {
-  clearState, readForwards, readPorts, readScreenSettings, readState, stateDir, writeForwards, writePorts,
-  writeScreenSettings, writeState,
+  clearState, readForwards, readPorts, readReverses, readScreenSettings, readState, stateDir, writeForwards, writePorts,
+  writeReverses, writeScreenSettings, writeState,
 } from '../core/state.js';
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
 import { createLocalDriver } from '../drivers/local.js';
 import type { Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
+import { startRelay, type Relay } from '../serve/relay.js';
 import { startStaticServer, type StaticServer } from '../serve/static.js';
 import { STOPPING } from './client.js';
 import { createTargetCommands, type Body, type Call, type Command, type ToServe } from './commands.js';
@@ -96,6 +97,7 @@ function createDrivers({ local, android, timeouts }: Config, reversePorts: numbe
       reversePorts,
       savedSettings: { read: readScreenSettings, write: writeScreenSettings },
       savedForwards: { read: readForwards, write: writeForwards },
+      savedReverses: { read: readReverses, write: writeReverses },
     }));
   }
   return drivers;
@@ -129,6 +131,8 @@ class Service implements RunningService {
   readonly #problems = new Map<string, string>();
   /** Kept when a target goes away, for its console to go on when it comes back. */
   readonly #pages = new Map<string, CurrentPage>();
+  /** What leads the phones to the servers of this PC, by the port of the server. */
+  readonly #relays = new Map<number, Promise<Relay>>();
   readonly #ending = new AbortController();
   #files: StaticServer | undefined;
   #serving: Promise<unknown> = Promise.resolve();
@@ -158,6 +162,7 @@ class Service implements RunningService {
         cwd,
         registry: this.#registry,
         serve: (wanted, call) => this.#serve(wanted, call),
+        portForPhones: (port) => this.#portForPhones(port),
         listTargets,
         pageOf: (id) => this.#pageOf(id),
         isStopping: () => this.#isStopping,
@@ -283,6 +288,18 @@ class Service implements RunningService {
     return files;
   }
 
+  async #portForPhones(port: number): Promise<number> {
+    if (port === this.#files?.port) return port;
+    if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
+    let relay = this.#relays.get(port);
+    if (!relay) {
+      relay = startRelay(port);
+      this.#relays.set(port, relay);
+      relay.catch(() => this.#relays.delete(port));
+    }
+    return (await relay).port;
+  }
+
   #pageOf(id: string): CurrentPage {
     const page = this.#pages.get(id) ?? new CurrentPage((line) => this.opts.log(`${id}: ${line}`));
     this.#pages.set(id, page);
@@ -314,6 +331,7 @@ class Service implements RunningService {
     await Promise.all([...this.#gateways.values()].map((gateway) => gateway.close()));
     await this.#serving;
     await this.#files?.close();
+    await Promise.allSettled([...this.#relays.values()].map(async (relay) => (await relay).close()));
     await Promise.all(this.opts.drivers.map((driver) => attempt(() => (
       withTimeout(driver.stop(), DRIVER_STOP_LIMIT_MS, `Stopping the ${driver.name} driver`)
     ))));

@@ -3,7 +3,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { MAX_DELAY_MS, ToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { isFile } from '../core/files.js';
 import { PNG_SIGNATURE } from '../core/png.js';
-import { parseDevices, type AdbDevice } from './parse.js';
+import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
 
 export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<ExecResult>;
 
@@ -196,8 +196,14 @@ export class Adb {
     await this.remove(['-s', serial, 'forward', '--remove', `tcp:${localPort}`]);
   }
 
+  /** Fails when this port of the phone already leads somewhere. */
   async reverse(serial: string, devicePort: number, hostPort: number): Promise<void> {
-    await this.text(['-s', serial, 'reverse', `tcp:${devicePort}`, `tcp:${hostPort}`]);
+    await this.text(['-s', serial, 'reverse', '--no-rebind', `tcp:${devicePort}`, `tcp:${hostPort}`]);
+  }
+
+  /** Where the ports of the phone lead, whoever has opened them. */
+  async listReverses(serial: string): Promise<Map<number, string>> {
+    return parseReverses(await this.text(['-s', serial, 'reverse', '--list']));
   }
 
   async removeReverse(serial: string, devicePort: number): Promise<void> {

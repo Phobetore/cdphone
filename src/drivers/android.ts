@@ -4,6 +4,7 @@ import {
 } from '../adb/parse.js';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { ReversePorts } from './reverse-ports.js';
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
 const STAY_ON = 'global stay_on_while_plugged_in';
@@ -32,15 +33,19 @@ const NAMES = new Map([['chrome', 'Chrome'], ['brave', 'Brave'], ['samsung', 'Sa
 
 interface AndroidOptions {
   adb: Adb;
-  /** Ports of this PC that the phone can reach at the same port of its own localhost. */
+  /** Ports of this PC that every phone can reach at the same port of its own localhost. */
   reversePorts: number[];
   /** Where the screen setting of each phone is kept while it is changed, by the identifier of the phone in Android. */
   savedSettings?: { read(): Promise<Record<string, string>>; write(v: Record<string, string>): Promise<void> };
   /** Where the ports that lead to the phones are kept while they are open, by "<serial> <name of the socket>". */
-  savedForwards?: { read(): Promise<Record<string, number>>; write(ports: Record<string, number>): Promise<void> };
+  savedForwards?: SavedPorts;
+  /** The same for the ports of the phones that lead to this PC, by "<serial> <port>". */
+  savedReverses?: SavedPorts;
   /** A clock in milliseconds. */
   now?: () => number;
 }
+
+interface SavedPorts { read(): Promise<Record<string, number>>; write(ports: Record<string, number>): Promise<void> }
 
 interface Socket {
   readonly name: string;
@@ -74,9 +79,11 @@ interface Phone {
   /** The look in progress, which can go on after the scan that began it. */
   look?: Promise<void>;
   readonly sockets: Map<string, Socket>;
-  readonly reversed: Set<number>;
-  /** Why some ports could not be opened, and when to try again. */
-  readonly refusals: Map<number, { error: ToolError; retryAt: number }>;
+  readonly reversePorts: ReversePorts;
+  /** The ports that only this phone needs, each with the port of this PC where it leads. */
+  readonly ownRoutes: Map<number, number>;
+  /** Set when the phone does not respond at all, unless it was ready just before. It is then left alone for a while. */
+  silence?: { error: ToolError; retryAt: number };
   /** The last check that has succeeded. */
   lockCheck?: { at: number; isLocked: boolean };
   screen?: Screen;
@@ -98,17 +105,17 @@ class AndroidDriver implements Driver {
   readonly #phones = new Map<string, Phone>();
   /** By the identifier of the phone in Android. */
   readonly #screens = new Map<string, Screen>();
-  readonly #reversePorts: Set<number>;
-  /** The opening of a port on the phones that were there when it was added. */
-  #reversing: Promise<unknown> = Promise.resolve();
+  /** The ports that every phone needs, each with the port of this PC where it leads. */
+  readonly #routes: Map<number, number>;
   #writing: Promise<void> = Promise.resolve();
   #savingForwards: Promise<void> = Promise.resolve();
+  #savingReverses: Promise<void> = Promise.resolve();
   #scan: Promise<ScanResult> | undefined;
   #stopped = false;
 
   constructor(private readonly opts: AndroidOptions) {
     this.#adb = opts.adb;
-    this.#reversePorts = new Set(opts.reversePorts);
+    this.#routes = new Map(opts.reversePorts.map((port) => [port, port]));
     this.#now = opts.now ?? (() => performance.now());
   }
 
@@ -117,6 +124,11 @@ class AndroidDriver implements Driver {
     const saved = await this.opts.savedSettings?.read() ?? {};
     for (const [id, value] of Object.entries(saved)) {
       if (isSetting(value)) this.#screens.set(id, { original: value, isChanged: true, turn: Promise.resolve() });
+    }
+    // The ports open on the phones can only be closed once their phone answers.
+    for (const [key, hostPort] of Object.entries(await this.opts.savedReverses?.read() ?? {})) {
+      const [, serial, port] = /^(.+) (\d+)$/.exec(key) ?? [];
+      if (serial) this.#phoneOf(serial).reversePorts.addLeftover(Number(port), hostPort);
     }
     await this.#closeLeftovers().catch(() => {});
   }
@@ -153,6 +165,12 @@ class AndroidDriver implements Driver {
         const answer = await readWindow(this.#adb, serial);
         return parseKeyguard(answer) === true || parseAwake(answer) === false;
       },
+      reverse: async (port, hostPort) => {
+        const { phone } = this.#find(id);
+        const refusal = (await phone.reversePorts.open(new Map([[port, hostPort]]), { insist: true })).get(port);
+        if (refusal) throw refusal;
+        phone.ownRoutes.set(port, hostPort);
+      },
       openUrl: async (url) => {
         const app = target.browser.package ? ` -p ${target.browser.package}` : '';
         // Depending on the version of Android, a failure is an exit code or only a message on the error output.
@@ -167,22 +185,21 @@ class AndroidDriver implements Driver {
     };
   }
 
-  async reverse(port: number): Promise<void> {
-    this.#reversePorts.add(port);
+  async reverse(port: number, hostPort = port): Promise<void> {
+    this.#routes.set(port, hostPort);
     const phones = [...this.#phones.values()].filter(({ connected }) => connected);
     // The next look at the phone tries again, and tells what goes wrong.
-    this.#reversing = Promise.allSettled(phones.map((phone) => this.#openReversePort(phone, port)));
-    await this.#reversing;
+    await Promise.allSettled(phones.map(({ reversePorts }) => reversePorts.open(new Map([[port, hostPort]]))));
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
-    await Promise.all([this.#reversing, this.#scan?.catch(() => {})]);
+    await this.#scan?.catch(() => {});
     const phones = [...this.#phones.values()];
     // A look in progress can still change the setting of its phone.
     await Promise.all(phones.map(({ look }) => look));
     const [problems] = await Promise.all([this.#restoreScreens(phones), this.#closePorts(phones)]);
-    await this.#saveForwards();
+    await Promise.all([this.#saveForwards(), this.#savingReverses]);
     this.#phones.clear();
     const [first] = problems;
     if (!first) return;
@@ -211,7 +228,9 @@ class AndroidDriver implements Driver {
   }
 
   #phoneOf(serial: string): Phone {
-    const phone = this.#phones.get(serial) ?? newPhone(serial);
+    const phone = this.#phones.get(serial) ?? newPhone(serial, new ReversePorts({
+      adb: this.#adb, serial, now: this.#now, save: () => this.#saveReverses(),
+    }));
     this.#phones.set(serial, phone);
     return phone;
   }
@@ -339,31 +358,22 @@ class AndroidDriver implements Driver {
     return this.#writing;
   }
 
-  // At each scan, because adb drops these ports without a word when the connection is lost, even for less time than
-  // between two scans. Opening a port again does not disturb the connections that use it.
-  async #openReversePorts(phone: Phone): Promise<(string | undefined)[]> {
-    return allDone([...this.#reversePorts].map(async (port) => {
-      const refusal = phone.refusals.get(port);
-      const error = refusal && this.#now() < refusal.retryAt ? refusal.error : await this.#openReversePort(phone, port);
-      // adb does this without any program of the phone: the phone does not respond at all.
-      if (error?.code === 'timeout') throw error;
-      return error && `The phone cannot reach port ${port} of this PC: ${error.message}`;
-    }));
-  }
-
-  async #openReversePort(phone: Phone, port: number): Promise<ToolError | undefined> {
-    const { serial, reversed, refusals, known } = phone;
+  /** Gives what to say of the ports that the phone refuses. */
+  async #openReversePorts(phone: Phone): Promise<string[]> {
+    const { silence, known, reversePorts, ownRoutes } = phone;
+    if (silence && this.#now() < silence.retryAt) throw silence.error;
     try {
-      await this.#adb.reverse(serial, port, port);
-      reversed.add(port);
-      refusals.delete(port);
-      return undefined;
+      const refusals = await reversePorts.open(new Map([...this.#routes, ...ownRoutes]));
+      phone.silence = undefined;
+      return [...refusals.values()].map(({ message, hint }) => `${message}. ${hint}`);
     } catch (e) {
-      const error = rethrowIfUnreachable(e);
-      // One command without an answer does not tell that a phone which was ready has stopped responding.
-      const isPassing = error.code === 'timeout' && known?.state === 'ready';
-      if (!isPassing) refusals.set(port, { error, retryAt: this.#now() + RETRY_DELAY_MS });
-      return error;
+      const error = toToolError(e);
+      // adb does this without any program of the phone: the phone does not respond at all. But one command without an
+      // answer does not tell it of a phone which was ready.
+      if (error.code === 'timeout' && known?.state !== 'ready') {
+        phone.silence = { error, retryAt: this.#now() + RETRY_DELAY_MS };
+      }
+      throw error;
     }
   }
 
@@ -457,6 +467,18 @@ class AndroidDriver implements Driver {
     return this.#savingForwards;
   }
 
+  /** The same for the ports of the phones. */
+  #saveReverses(): Promise<void> {
+    this.#savingReverses = this.#savingReverses.then(async () => {
+      const ports: Record<string, number> = {};
+      for (const { serial, reversePorts } of this.#phones.values()) {
+        for (const [port, hostPort] of reversePorts.opened) ports[`${serial} ${port}`] = hostPort;
+      }
+      await this.opts.savedReverses?.write(ports);
+    }).catch(() => {});
+    return this.#savingReverses;
+  }
+
   #find(id: string): { phone: Phone; socket: Socket; target: TargetDescriptor } {
     for (const phone of this.#phones.values()) {
       const { serial, connected, known } = phone;
@@ -546,7 +568,7 @@ class AndroidDriver implements Driver {
   // Failures do not matter here: adb drops what is left of these ports when the phone is unplugged.
   async #closePorts(phones: Phone[]): Promise<void> {
     await Promise.allSettled(phones.flatMap((phone) => [
-      ...[...phone.reversed].map((port) => this.#adb.removeReverse(phone.serial, port)),
+      phone.reversePorts.close(),
       ...[...phone.sockets.values()].map((socket) => this.#closePort(phone, socket)),
     ]));
   }
@@ -589,15 +611,15 @@ export function silentBrowserHint(phone: string): string {
   return `A browser is open on ${phone}, but does not answer. Bring it to the front, then wait 10 seconds.`;
 }
 
-function newPhone(serial: string): Phone {
+function newPhone(serial: string, reversePorts: ReversePorts): Phone {
   return {
     serial,
     connected: false,
     losses: 0,
     failures: 0,
     sockets: new Map(),
-    reversed: new Set(),
-    refusals: new Map(),
+    reversePorts,
+    ownRoutes: new Map(),
     staysOn: false,
     stayOnRetryAt: -Infinity,
   };
@@ -606,13 +628,15 @@ function newPhone(serial: string): Phone {
 function disconnect(phone: Phone): void {
   phone.connected = false;
   phone.losses++;
+  phone.reversePorts.forget();
   forget(phone);
 }
 
 /** Forgets what a new connection can change. The ports stay known, so that they are asked for again. */
 function forget(phone: Phone): void {
   phone.known = undefined;
-  phone.refusals.clear();
+  phone.silence = undefined;
+  phone.reversePorts.forgetRefusals();
   for (const socket of phone.sockets.values()) {
     socket.target = undefined;
     socket.retryAt = -Infinity;

@@ -1,0 +1,185 @@
+import type { Adb } from '../adb/adb.js';
+import { ToolError, toToolError } from '../core/errors.js';
+
+const RETRY_DELAY_MS = 10_000;
+
+interface Options {
+  adb: Adb;
+  serial: string;
+  now: () => number;
+  /** Called when "opened" has changed. Never rejects. */
+  save: () => Promise<void>;
+}
+
+/**
+ * The ports of the localhost of one phone that lead to this PC. Those that another tool has opened are used when they
+ * lead to the same place, and are neither replaced nor closed.
+ */
+export class ReversePorts {
+  /** Those that cdphone has opened, each with the port of this PC where it leads. */
+  readonly #opened = new Map<number, number>();
+  /** The same for a service that was killed. */
+  readonly #leftovers = new Map<number, number>();
+  /** Why the phone refuses some ports, and when to try again. */
+  readonly #refusals = new Map<number, { error: ToolError; retryAt: number }>();
+  #turn: Promise<unknown> = Promise.resolve();
+  #isClosed = false;
+
+  constructor(private readonly opts: Options) {}
+
+  /** What has to be closed one day. */
+  get opened(): ReadonlyMap<number, number> {
+    return new Map([...this.#leftovers, ...this.#opened]);
+  }
+
+  /** Notes a port opened by a service that was killed, which is closed as soon as the phone is reached. */
+  addLeftover(port: number, hostPort: number): void {
+    this.#leftovers.set(port, hostPort);
+  }
+
+  /**
+   * Makes each of these ports of the phone lead to the given port of this PC, and gives the reasons of the phone for
+   * those that it refuses. Such a port is only asked for again after a while, unless "insist" is set. Rejects when the
+   * phone cannot be reached.
+   */
+  open(wanted: ReadonlyMap<number, number>, { insist = false } = {}): Promise<Map<number, ToolError>> {
+    return this.#inTurn(async () => {
+      const problems = new Map<number, ToolError>();
+      if (this.#isClosed || wanted.size + this.#leftovers.size === 0) return problems;
+      let found: Map<number, string>;
+      try {
+        found = await this.#list();
+      } catch (e) {
+        const error = toToolError(e);
+        if (isOutOfReach(error)) throw error;
+        // The phone can still open the pages that are not on this PC.
+        for (const [port, hostPort] of wanted) problems.set(port, refused(port, hostPort, error));
+        return problems;
+      }
+      await this.#close(this.#leftovers, found);
+      for (const [port, hostPort] of wanted) {
+        const refusal = this.#refusals.get(port);
+        if (refusal && !insist && !found.has(port) && this.opts.now() < refusal.retryAt) {
+          problems.set(port, refusal.error);
+          continue;
+        }
+        const error = await this.#openOne(port, hostPort, found.get(port));
+        if (error) {
+          problems.set(port, error);
+          this.#refusals.set(port, { error, retryAt: this.opts.now() + RETRY_DELAY_MS });
+        } else {
+          this.#refusals.delete(port);
+        }
+      }
+      return problems;
+    });
+  }
+
+  /** Closes what cdphone has opened. Nothing is opened afterwards. */
+  close(): Promise<void> {
+    this.#isClosed = true;
+    return this.#inTurn(async () => {
+      if (this.opened.size === 0) return;
+      const found = await this.#list();
+      await this.#close(this.#leftovers, found);
+      await this.#close(this.#opened, found);
+    });
+  }
+
+  /** To be called when the phone may have changed its mind. */
+  forgetRefusals(): void {
+    this.#refusals.clear();
+  }
+
+  /** To be called when the phone is unplugged: adb has then closed its ports. */
+  forget(): void {
+    this.#refusals.clear();
+    if (this.opened.size === 0) return;
+    this.#opened.clear();
+    this.#leftovers.clear();
+    void this.opts.save();
+  }
+
+  /** Asked each time: adb closes these ports without a word when the connection is lost, even for a moment. */
+  #list(): Promise<Map<number, string>> {
+    return this.opts.adb.listReverses(this.opts.serial);
+  }
+
+  /** One thing at a time: a port that has just been opened must not look like that of another tool. */
+  #inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const done = this.#turn.then(work);
+    this.#turn = done.catch(() => {});
+    return done;
+  }
+
+  /** Gives the reason of the phone if it refuses. "to" is where the port leads already. */
+  async #openOne(port: number, hostPort: number, to: string | undefined): Promise<ToolError | undefined> {
+    const { adb, serial, save } = this.opts;
+    if (to === undefined) {
+      // Noted first, because the phone can open the port without its answer coming back.
+      this.#opened.set(port, hostPort);
+      await save();
+      try {
+        await adb.reverse(serial, port, hostPort);
+        return undefined;
+      } catch (e) {
+        const error = toToolError(e);
+        if (isOutOfReach(error)) throw error;
+        this.#opened.delete(port);
+        await save();
+        if (!error.message.includes('cannot rebind')) return refused(port, hostPort, error);
+        // Opened just now by another tool, or by cdphone when the same phone is connected by USB and over Wi-Fi.
+        to = (await this.#list()).get(port);
+        if (to === undefined) return refused(port, hostPort, error);
+      }
+    }
+    if (to === `tcp:${this.#opened.get(port) ?? hostPort}`) return undefined;
+    if (this.#opened.delete(port)) await save();
+    return to === `tcp:${port}` ? undefined : leadsElsewhere(port, hostPort, to, serial);
+  }
+
+  /** Closes these ports, except those that lead elsewhere by now. */
+  async #close(ports: Map<number, number>, found: Map<number, string>): Promise<void> {
+    if (ports.size === 0) return;
+    const { adb, serial, save } = this.opts;
+    for (const [port, hostPort] of ports) {
+      if (found.get(port) === `tcp:${hostPort}`) {
+        await adb.removeReverse(serial, port);
+        found.delete(port);
+      }
+      ports.delete(port);
+    }
+    await save();
+  }
+}
+
+/** Whether the phone itself does not answer. The other problems are those of one port. */
+function isOutOfReach({ code }: ToolError): boolean {
+  return code === 'device_offline' || code === 'device_unauthorized' || code === 'timeout';
+}
+
+const problemWith = (port: number) => `The phone cannot reach port ${port} of this PC`;
+
+/** A port that leads to itself is that of the files that cdphone serves. The others are those of the user's servers. */
+const useAnother = (port: number, hostPort: number) => (port === hostPort
+  ? 'set serve.port to another port in cdphone.config.json, then run "cdphone down" and "cdphone up".'
+  : 'start the server on another port.');
+
+function refused(port: number, hostPort: number, error: ToolError): ToolError {
+  const { code, message, retryable, details } = error;
+  if (code !== 'port_in_use') return new ToolError(code, `${problemWith(port)}: ${message}`, error);
+  const [reason, hint] = /permission denied/i.test(message)
+    ? [`Android does not let adb open port ${port}`, 'Only the ports from 1024 up can be used there: ']
+    : ['this port is already in use on the phone', 'Close the application of the phone that uses it, or '];
+  return new ToolError(code, `${problemWith(port)}: ${reason}`, {
+    hint: hint + useAnother(port, hostPort), retryable, details,
+  });
+}
+
+function leadsElsewhere(port: number, hostPort: number, to: string, serial: string): ToolError {
+  const reason = `another tool makes port ${port} of the phone lead to ${to}`;
+  return new ToolError('port_in_use', `${problemWith(port)}: ${reason}`, {
+    hint: `If nothing needs it any more, run "adb -s ${serial} reverse --remove tcp:${port}". Or `
+      + useAnother(port, hostPort),
+  });
+}

@@ -121,34 +121,47 @@ export class FakeAdb {
     switch (name) {
       case 'shell': return this.#shell(phone, args.join(' '));
       case 'exec-out': return phone.screen;
-      case 'forward': return this.#port(this.forwards, serial, args, phone);
-      case 'reverse':
-        if (phone.takenPorts.some((port) => args[0] === `tcp:${port}`)) {
-          throw new Error('adb: error: cannot bind listener: Address already in use');
-        }
-        return this.#port(this.reverses, serial, args);
+      case 'forward': return this.#forward(serial, phone, args);
+      case 'reverse': return this.#reverse(serial, phone, args);
       default: throw new Error(`adb: unknown command ${name}`);
     }
   }
 
-  #port(ports: Set<string>, serial: string, [from = '', to = '']: string[], phone?: FakePhone): string {
+  #remove(ports: Set<string>, entry: string | undefined, from: string): string {
+    if (!entry) throw new Error(`adb: error: listener '${from}' not found`);
+    ports.delete(entry);
+    return '';
+  }
+
+  /** The ports belong to the phone: each of its connections lists and removes those of the others too. */
+  #reverse(serial: string, phone: FakePhone, args: string[]): string {
+    const serials = Object.keys(this.phones).filter((other) => this.phones[other]!.androidId === phone.androidId);
+    const open = [...this.reverses].filter((entry) => serials.some((other) => entry.startsWith(`${other} `)));
+    if (args[0] === '--list') return open.map((entry) => entry.replace(/^.* (?=tcp:\d+ )/, 'UsbFfs ')).join('\n');
+    const canReplace = args[0]?.startsWith('tcp:');
+    const [from = '', to = ''] = canReplace ? args : args.slice(1);
+    const entry = open.find((known) => known.includes(` ${from} `));
+    if (args[0] === '--remove') return this.#remove(this.reverses, entry, from);
+    if (entry && !canReplace) throw new Error('adb: error: cannot rebind existing socket');
+    const port = Number(from.replace('tcp:', ''));
+    if (port < 1024) throw new Error('adb: error: cannot bind listener: Permission denied');
+    if (phone.takenPorts.includes(port)) throw new Error('adb: error: cannot bind listener: Address already in use');
+    if (entry) this.reverses.delete(entry);
+    this.reverses.add(`${serial} ${from} ${to}`);
+    return '';
+  }
+
+  #forward(serial: string, { sockets }: FakePhone, [from = '', to = '']: string[]): string {
     if (from === '--remove') {
-      const entry = [...ports].find((open) => open.startsWith(`${serial} ${to} `));
-      if (!entry) throw new Error(`adb: error: listener '${to}' not found`);
-      ports.delete(entry);
-      return '';
-    }
-    if (!phone) {
-      ports.add(`${serial} ${from} ${to}`);
-      return '';
+      return this.#remove(this.forwards, [...this.forwards].find((open) => open.startsWith(`${serial} ${to} `)), to);
     }
     const asked = Number(from.replace('tcp:', ''));
-    const browser = phone.sockets[to.replace('localabstract:', '')];
+    const browser = sockets[to.replace('localabstract:', '')];
     // The browser listens on this port of the PC, so no other port can lead to it.
     if (asked && browser && asked !== browser) throw new Error(`adb: error: cannot bind listener: ${from} is in use`);
     // The real adb also opens a port for a socket that does not exist. Nothing answers on port 1.
     const port = asked || browser || 1;
-    ports.add(`${serial} tcp:${port} ${to}`);
+    this.forwards.add(`${serial} tcp:${port} ${to}`);
     return asked ? '' : `${port}\n`;
   }
 

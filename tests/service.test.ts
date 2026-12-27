@@ -281,6 +281,66 @@ test('a directory served later is told even when its page does not open, and rea
   assert.deepEqual([...fake.reverses], []);
 });
 
+/** Where a port of the phone leads on this PC. */
+function hostPortOf(fake: FakeAdb, port: number): number {
+  const prefix = `${SERIAL} tcp:${port} tcp:`;
+  const entry = [...fake.reverses].find((open) => open.startsWith(prefix));
+  assert.ok(entry, `port ${port} is not open: ${[...fake.reverses]}`);
+  return Number(entry.replace(prefix, ''));
+}
+
+test('open makes the port of a server of this PC reachable from the phone, whatever its name', async (t) => {
+  const phone = await phoneService(t);
+  if (!phone) return;
+  const { service, fake, call, valueOf } = phone;
+  for (const name of ['localhost', '127.0.0.1', '[::1]', 'app.localhost']) {
+    const port = Number(new URL(await serve(t, { '/page?a=1': '<title>from the PC</title>' })).port);
+    // A phone may only open the port on 127.0.0.1.
+    const reached = name === '[::1]' ? 'localhost' : name;
+    assert.deepEqual(await call('open', { url: `http://${name}:${port}/page?a=1#top`, timeoutMs }), {
+      url: `http://${reached}:${port}/page?a=1#top`, status: 200,
+    });
+    assert.equal(await valueOf('document.title'), 'from the PC');
+    const { status, body } = await send(hostPortOf(fake, port), '/page?a=1');
+    assert.deepEqual([status, body], [200, '<title>from the PC</title>'], name);
+  }
+  const ports = [...fake.reverses];
+  assert.equal(ports.length, 4);
+  for (const url of ['about:blank', html('localhost:5173'), 'http://127.0.0.2:1/']) {
+    await phone.ask('open', { url, timeoutMs });
+  }
+  assert.deepEqual([...fake.reverses], ports);
+
+  // Also after a connection that was lost.
+  fake.unplug(SERIAL);
+  await call('devices');
+  fake.replug(SERIAL);
+  await call('devices');
+  assert.deepEqual([...fake.reverses].sort(), ports.sort());
+  const relay = Number(ports[0]!.split(':').at(-1));
+  assert.equal(await isTaken(relay), true);
+  await service.stop();
+  assert.equal(fake.reverses.size, 0);
+  assert.equal(await isTaken(relay), false);
+});
+
+test('a port that the phone refuses is told before its page is asked for', async (t) => {
+  const phone = await phoneService(t);
+  if (!phone) return;
+  const { failure, fake, call } = phone;
+  const { port } = new URL(await serve(t, {}));
+  fake.phones[SERIAL]!.takenPorts = [Number(port)];
+  for (const [url, asked] of [
+    [`http://localhost:${port}/`, port], ['http://localhost/', 80], ['https://localhost/', 443],
+  ]) {
+    const { code, message, hint } = await failure('open', { url, timeoutMs });
+    assert.equal(code, 'port_in_use');
+    assert.match(message, new RegExp(`port ${asked} of this PC`));
+    assert.match(hint, /another port/);
+  }
+  assert.equal((await call('devices')).devices[0].hint, undefined);
+});
+
 test('when nothing answers on a port of this PC, open says so and advises to start the server', async (t) => {
   const port = await freePort();
   const site = await serve(t, { '/cut': (_req, res) => { res.destroy(); } });
@@ -1240,10 +1300,11 @@ test('a phone reaches the served files at the same port, and gets its screen set
   const saved = (name: string) => JSON.parse(readFileSync(join(home, name), 'utf8'));
   assert.deepEqual([fake.phones[SERIAL]!.stayOn, saved('device-settings.json')], ['2', { [SERIAL]: '7' }]);
   assert.deepEqual(saved('forwards.json'), { [`${SERIAL} chrome_devtools_remote`]: sockets.chrome_devtools_remote });
+  assert.deepEqual(saved('reverses.json'), { [`${SERIAL} ${port}`]: port });
 
   await service.stop();
   assert.deepEqual([fake.phones[SERIAL]!.stayOn, saved('device-settings.json')], ['7', {}]);
-  assert.deepEqual(saved('forwards.json'), {});
+  assert.deepEqual([saved('forwards.json'), saved('reverses.json')], [{}, {}]);
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
 });
 

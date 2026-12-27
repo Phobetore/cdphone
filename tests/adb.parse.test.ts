@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, quoteForDeviceShell,
-  slugForPackage,
+  parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, parseReverses,
+  quoteForDeviceShell, slugForPackage,
 } from '../src/adb/parse.js';
 
 // These files follow the documented formats. They were not recorded on a phone.
@@ -56,6 +56,18 @@ test('parseDevtoolsInodes finds the socket of a browser with its own prefix', ()
 test('parseDevtoolsInodes gives the inode of the sockets that listen, not those of their connections', () => {
   assert.deepEqual([...parseDevtoolsInodes(fixture('proc-net-unix.txt'))].sort(),
     [['chrome_devtools_remote', '915602'], ['webview_devtools_remote_18279', '901377']]);
+});
+
+test('parseReverses gives where each port of the phone leads, whatever its version of Android calls it', () => {
+  assert.deepEqual([...parseReverses([
+    'UsbFfs tcp:5173 tcp:5173',
+    'host-19 tcp:8081 tcp:49152\r',
+    '(reverse) tcp:3000 localabstract:other',
+    // The port is the one of this PC here, and no port of the phone leads there.
+    'UsbFfs localabstract:scrcpy_1a2b tcp:27183',
+    '',
+  ].join('\n'))], [[5173, 'tcp:5173'], [8081, 'tcp:49152'], [3000, 'localabstract:other']]);
+  assert.equal(parseReverses('\n').size, 0);
 });
 
 test('parseGlesLine extracts vendor, renderer, driver version', () => {

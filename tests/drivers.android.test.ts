@@ -24,11 +24,13 @@ type Saved = Record<string, string>;
 /** A driver on a fake adb, with a clock that the test moves and settings that outlive the driver. */
 function setUp(
   phones: Record<string, Partial<FakePhone>>,
-  opts: { reversePorts?: number[]; saved?: Saved; forwards?: Record<string, number> } = {},
+  opts: {
+    reversePorts?: number[]; saved?: Saved; forwards?: Record<string, number>; reverses?: Record<string, number>;
+  } = {},
 ) {
   const fake = new FakeAdb(phones);
   const clock = { ms: 0 };
-  const store = { saved: opts.saved ?? {}, forwards: opts.forwards ?? {} };
+  const store = { saved: opts.saved ?? {}, forwards: opts.forwards ?? {}, reverses: opts.reverses ?? {} };
   const newDriver = (exec = fake.exec) => createAndroidDriver({
     adb: new Adb(exec, 5000),
     reversePorts: opts.reversePorts ?? [4780],
@@ -39,6 +41,10 @@ function setUp(
     savedForwards: {
       read: async () => ({ ...store.forwards }),
       write: async (ports) => { store.forwards = ports; },
+    },
+    savedReverses: {
+      read: async () => ({ ...store.reverses }),
+      write: async (ports) => { store.reverses = ports; },
     },
     now: () => clock.ms,
   });
@@ -254,7 +260,7 @@ test('a phone that was ready keeps its targets until three looks in a row have f
     [DUMPSYS, "*** SERVICE 'window' DUMP TIMEOUT (10000ms) EXPIRED ***\n", /did not say whether it is locked/],
     [DUMPSYS, TIMED_OUT, /did not finish/],
     ['cat /proc/net/unix', new Error('cat: /proc/net/unix: Permission denied'), /Permission denied/],
-    ['reverse tcp:4780', TIMED_OUT, /did not finish/],
+    ['reverse --list', TIMED_OUT, /did not finish/],
   ] as const) {
     let isFailing = false;
     const { fake, clock, newDriver } = setUp({ [SERIAL]: { sockets: { [CHROME]: port } } });
@@ -369,7 +375,7 @@ test('a port added later is opened at once on the phones that are there, then on
   const late = createAndroidDriver({ adb: new Adb(slow.exec, 5000), reversePorts: [] });
   await driver.stop();
   await late.scan();
-  slow.hold('reverse tcp:4781');
+  slow.hold('reverse --no-rebind tcp:4781');
   const opened = late.reverse?.(4781);
   const stopped = late.stop();
   slow.release();
@@ -651,18 +657,202 @@ test('a phone that refuses a port can still be used, and its status names the po
   const { devices: [status], targets } = await driver.scan();
   assert.equal(status?.state, 'ready');
   assert.deepEqual(targets.map(({ id }) => id), [`${SERIAL}:chrome`]);
-  assert.match(status?.hint ?? '', /port 5173 .*already in use/i);
+  assert.match(status?.hint ?? '', /port 5173 of this PC: .*already in use on the phone/);
   assert.doesNotMatch(status?.hint ?? '', /port 4780/);
   assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:4780 tcp:4780`]);
 
   fake.phones[SERIAL]!.takenPorts = [];
   clock.ms = 9999;
   assert.deepEqual((await driver.scan()).devices, [status]);
-  assert.equal(fake.received('reverse tcp:5173').length, 1);
-  assert.equal(fake.received('reverse tcp:4780').length, 2, 'adb may have dropped the port that was open');
+  assert.equal(fake.received('--no-rebind tcp:5173').length, 1);
+  assert.equal(fake.received('reverse --list').length, 2, 'adb may have dropped the port that was open');
   clock.ms = 10_000;
   assert.equal((await driver.scan()).devices[0]?.hint, undefined);
   assert.equal(fake.reverses.size, 2);
+});
+
+test('a phone whose adb cannot list its ports can still be used, and its status says so', async (t) => {
+  const { fake, newDriver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } });
+  const driver = newDriver(async (args, opts) => (args.includes('--list')
+    ? { code: 1, stdout: Buffer.alloc(0), stderr: 'adb: error: unknown service\n' }
+    : fake.exec(args, opts)));
+  const { devices: [status], targets } = await driver.scan();
+  assert.deepEqual([status?.state, targets.length], ['ready', 1]);
+  assert.match(status?.hint ?? '', /cannot reach port 4780 of this PC: .*unknown service/);
+});
+
+test('a port opened for one target stays open on its phone only, until stop', async (t) => {
+  const port = await versionPort(t, {});
+  const { fake, store, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: port } }, B: {} }, { reversePorts: [] });
+  await driver.scan();
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  await handle.reverse?.(5173, 51_000);
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:5173 tcp:51000`]);
+  assert.deepEqual(store.reverses, { [`${SERIAL} 5173`]: 51_000 });
+
+  // The next look finds a connection that was lost for a moment, then one that was lost for longer.
+  fake.dropPorts(SERIAL);
+  await driver.scan();
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:5173 tcp:51000`]);
+  fake.unplug(SERIAL);
+  await driver.scan();
+  assert.deepEqual(store.reverses, {});
+  fake.replug(SERIAL);
+  await driver.scan();
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:5173 tcp:51000`]);
+
+  await driver.stop();
+  assert.deepEqual([[...fake.reverses], store.reverses], [[], {}]);
+});
+
+test('a port that the phone refuses is named with what to do, and only prevents its own page', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, driver } = setUp({ [SERIAL]: { sockets, takenPorts: [5173] } }, { reversePorts: [] });
+  await driver.scan();
+  const reverse = async (port: number, hostPort: number) => (
+    (await driver.acquire(`${SERIAL}:chrome`)).reverse!(port, hostPort)
+  );
+  const refusal = (port: number, message: RegExp, hint: RegExp) => (e: ToolError) => {
+    failsWith('port_in_use', new RegExp(`^The phone cannot reach port ${port} of this PC: ${message.source}`))(e);
+    assert.match(e.hint, hint);
+    return true;
+  };
+  await assert.rejects(reverse(80, 51_000), (
+    refusal(80, /Android does not let adb open port 80$/, /from 1024 up.* start the server on another port/)
+  ));
+  await assert.rejects(reverse(5173, 51_000), (
+    refusal(5173, /this port is already in use on the phone$/, /^Close the application .* start the server on another/)
+  ));
+  await assert.rejects(reverse(5173, 5173), refusal(5173, /this port/, /serve\.port/));
+  assert.equal((await driver.scan()).devices[0]?.hint, undefined);
+
+  // The next command does not wait before it asks again.
+  fake.phones[SERIAL]!.takenPorts = [];
+  await reverse(5173, 51_000);
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:5173 tcp:51000`]);
+});
+
+test('a port that another tool has opened is used when it leads to the same port, and never closed', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, driver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [4780] });
+  const others = [4780, 5173].map((port) => `${SERIAL} tcp:${port} tcp:${port}`);
+  for (const entry of others) fake.reverses.add(entry);
+  assert.equal((await driver.scan()).devices[0]?.hint, undefined);
+  await (await driver.acquire(`${SERIAL}:chrome`)).reverse?.(5173, 51_000);
+  await driver.scan();
+  assert.deepEqual([...fake.reverses], others);
+  await driver.stop();
+  assert.deepEqual([...fake.reverses], others);
+});
+
+test('a port that another tool makes lead elsewhere is an error, and stays as it is', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, clock, driver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [4780] });
+  const others = [`${SERIAL} tcp:4780 tcp:9000`, `${SERIAL} tcp:5173 tcp:8080`];
+  for (const entry of others) fake.reverses.add(entry);
+  const { devices: [status], targets } = await driver.scan();
+  assert.equal(targets.length, 1);
+  assert.match(status?.hint ?? '', /port 4780 of this PC: another tool .* lead to tcp:9000/);
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  await assert.rejects(handle.reverse!(5173, 51_000), (e: ToolError) => {
+    failsWith('port_in_use', /port 5173 of this PC: another tool .* lead to tcp:8080/)(e);
+    assert.ok(e.hint.includes(`"adb -s ${SERIAL} reverse --remove tcp:5173"`), e.hint);
+    return true;
+  });
+  assert.deepEqual([...fake.reverses], others);
+
+  // The advice works.
+  const { code } = await fake.exec(['-s', SERIAL, 'reverse', '--remove', 'tcp:5173'], { timeoutMs: 5000 });
+  assert.equal(code, 0);
+  await handle.reverse!(5173, 51_000);
+  clock.ms += 10_000;
+  await driver.stop();
+  assert.deepEqual([...fake.reverses], [others[0]]);
+});
+
+test('a port that another tool has taken over is left to it, even just before stop', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, store, driver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [] });
+  await driver.scan();
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  for (const port of [5173, 5174]) await handle.reverse?.(port, port + 40_000);
+  const takeOver = (port: number) => (
+    fake.exec(['-s', SERIAL, 'reverse', `tcp:${port}`, `tcp:${port}`], { timeoutMs: 5000 })
+  );
+  await takeOver(5173);
+  assert.equal((await driver.scan()).devices[0]?.hint, undefined);
+  assert.deepEqual(store.reverses, { [`${SERIAL} 5174`]: 45_174 });
+  await takeOver(5174);
+  await driver.stop();
+  assert.deepEqual([...fake.reverses].sort(), [5173, 5174].map((port) => `${SERIAL} tcp:${port} tcp:${port}`));
+  assert.deepEqual(store.reverses, {});
+});
+
+test('a port that was opened although the command did not end in time is closed by stop', async (t) => {
+  const { fake, newDriver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } }, {
+    reversePorts: [],
+  });
+  const driver = newDriver(async (args, opts) => {
+    const result = await fake.exec(args, opts);
+    if (args.includes('--no-rebind')) throw TIMED_OUT;
+    return result;
+  });
+  await driver.scan();
+  await assert.rejects((await driver.acquire(`${SERIAL}:chrome`)).reverse!(5173, 51_000), failsWith('timeout'));
+  assert.equal(fake.reverses.size, 1);
+  await driver.stop();
+  assert.equal(fake.reverses.size, 0);
+});
+
+test('a port opened by another tool at the same moment is used too', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, newDriver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [4780, 5173] });
+  const others = [`${SERIAL} tcp:4780 tcp:4780`, `${SERIAL} tcp:5173 tcp:8080`];
+  const driver = newDriver(async (args, opts) => {
+    const result = await fake.exec(args, opts);
+    if (args.includes('--list')) for (const entry of others) fake.reverses.add(entry);
+    return result;
+  });
+  const { devices: [status] } = await driver.scan();
+  assert.doesNotMatch(status?.hint ?? '', /4780/);
+  assert.match(status?.hint ?? '', /port 5173 of this PC: another tool .* lead to tcp:8080/);
+  await driver.stop();
+  assert.deepEqual([...fake.reverses], others);
+});
+
+test('a phone connected by USB and over Wi-Fi has each port once, and none after stop', async (t) => {
+  const { fake, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } }, {
+    reversePorts: [4780, 5173],
+  });
+  fake.phones[WIFI] = fake.phones[SERIAL]!;
+  const { devices } = await driver.scan();
+  assert.deepEqual(devices.map(({ state, hint }) => [state, hint]), [['ready', undefined], ['ready', undefined]]);
+  assert.equal(fake.reverses.size, 2);
+  // The ports of the connection that is lost are taken over by the other one.
+  const lost = [...fake.reverses][0]!.startsWith(SERIAL) ? SERIAL : WIFI;
+  fake.unplug(lost);
+  await driver.scan();
+  assert.equal(fake.reverses.size, 2);
+  await driver.stop();
+  assert.equal(fake.reverses.size, 0);
+});
+
+test('the ports that a killed driver has opened on a phone are closed, and only those', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, store, newDriver } = setUp({ [SERIAL]: { sockets } }, {
+    reversePorts: [4780],
+    // The port 3000 now leads elsewhere, and the phone B is no longer there.
+    reverses: { [`${SERIAL} 4780`]: 4780, [`${SERIAL} 5173`]: 51_000, [`${SERIAL} 3000`]: 52_000, 'B 5173': 51_000 },
+  });
+  const other = `${SERIAL} tcp:3000 tcp:3000`;
+  for (const entry of [`${SERIAL} tcp:4780 tcp:4780`, `${SERIAL} tcp:5173 tcp:51000`, other]) fake.reverses.add(entry);
+  const driver = newDriver();
+  await driver.start();
+  await driver.scan();
+  assert.deepEqual([...fake.reverses].sort(), [other, `${SERIAL} tcp:4780 tcp:4780`]);
+  assert.deepEqual(store.reverses, { [`${SERIAL} 4780`]: 4780 });
+  await driver.stop();
+  assert.deepEqual([[...fake.reverses], store.reverses], [[other], {}]);
 });
 
 test('a phone plugged in again is asked at once for a port that it had refused', async () => {
@@ -810,7 +1000,7 @@ test('a driver whose adb cannot list the ports starts all the same', async (t) =
     forwards: { [`${SERIAL} ${CHROME}`]: 61_203 },
   });
   const driver = newDriver(async (args, opts) => {
-    if (args.includes('--list')) throw new ToolError('timeout', 'adb did not finish within 5000 ms');
+    if (args.join(' ') === 'forward --list') throw new ToolError('timeout', 'adb did not finish within 5000 ms');
     return fake.exec(args, opts);
   });
   await driver.start();

@@ -37,6 +37,8 @@ export interface CommandContext {
   registry: Registry;
   /** Gives the file server. When there is none, starts it on the given directory, if any. */
   serve(wanted: ToServe | undefined, call: Call): Promise<StaticServer | undefined>;
+  /** Gives the port of this PC that adb has to lead a phone to, for it to reach the server of this one. */
+  portForPhones(port: number): Promise<number>;
   listTargets(): ListedTarget[];
   pageOf(id: string): CurrentPage;
   isStopping(): boolean;
@@ -96,10 +98,12 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
       const port = localPortOf(url);
       return onTarget('open', body, call, async ({ handle, page, budget }) => {
+        if (port === undefined) return page.open(handle, url, waitFor, budget);
+        const address = await bringPort(handle, url, port, budget);
         try {
-          return await page.open(handle, url, waitFor, budget);
+          return await page.open(handle, address, waitFor, budget);
         } catch (e) {
-          throw port === undefined ? e : await explainLocal(toToolError(e), port);
+          throw await explainLocal(toToolError(e), port);
         }
       });
     },
@@ -210,6 +214,18 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     return target;
   }
 
+  /** On a phone, "localhost" is the phone itself: makes this port of it lead to this PC. Gives the address to open. */
+  async function bringPort(handle: TargetHandle, url: string, port: number, budget: Budget): Promise<string> {
+    if (!handle.reverse) return url;
+    const opened = ctx.portForPhones(port).then((hostPort) => handle.reverse?.(port, hostPort));
+    await withTimeout(opened, budget.left, `Opening port ${port} on the phone`, budget.signal);
+    const address = new URL(url);
+    if (address.hostname !== '[::1]') return url;
+    // Older versions of Android only open the port on 127.0.0.1.
+    address.hostname = 'localhost';
+    return address.href;
+  }
+
   async function wake(handle: TargetHandle, budget: Budget): Promise<void> {
     try {
       const { left, signal } = budget;
@@ -313,7 +329,7 @@ function localPortOf(address: string): number | undefined {
   return Number(port || (protocol === 'https:' ? 443 : 80)) || undefined;
 }
 
-/** The browser only tells that the connection has failed. */
+/** The browser only tells that the connection has failed. Through adb, it even looks as if a server had accepted it. */
 async function explainLocal(error: ToolError, port: number): Promise<ToolError> {
   const { code, message, retryable, details } = error;
   if (code !== 'navigation_failed' || await isTaken(port)) return error;
