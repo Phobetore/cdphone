@@ -278,12 +278,17 @@ test('a name with a tilde is only refused when it is the short one that Windows 
     '.env': 'SECRET',
     '.git/config': 'SECRET',
     '.git/objects/pack': 'SECRET',
+    'node_modules/.pnpm/foo@1.0.0/node_modules/foo/dist/main.js': 'main',
+    'node_modules/.pnpm/foo@1.0.0/node_modules/foo/dist/chunk~1.js': 'linked chunk',
     'a/.cache/index.html': 'SECRET',
   });
+  // The way in which pnpm lays out the packages.
+  symlinkSync(join(root, 'node_modules/.pnpm/foo@1.0.0/node_modules/foo'), join(root, 'node_modules/foo'), 'junction');
   const server = await startStaticServer({ root, port: 0, isImplicit: true });
   cleanUp(t, () => server.close());
   for (const [path, status, body] of [
     ['/chunk~1.js', 200, 'chunk'], ['/backup~2/page.html', 200, 'page'], ['/missing~1.js', 404, '404 Not Found'],
+    ['/node_modules/foo/dist/main.js', 200, 'main'], ['/node_modules/foo/dist/chunk~1.js', 200, 'linked chunk'],
   ] as const) {
     const answer = await send(server.port, path);
     assert.deepEqual([answer.status, answer.body], [status, body], path);

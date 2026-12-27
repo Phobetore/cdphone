@@ -231,9 +231,11 @@ function isHidden(root: string, path: string): boolean {
   if (names.some((name) => HIDDEN.test(name))) return true;
   return process.platform === 'win32' && names.some((name, i) => {
     if (!SHORT.test(name)) return false;
-    // The whole real path counts: the hidden name can itself be a link to a plain name in a hidden directory.
-    const real = relative(realPathOf(root), realPathOf(join(root, ...names.slice(0, i + 1))));
-    return real.split(sep).some((part) => HIDDEN.test(part));
+    // The hidden name can itself be a link to a plain name in a hidden directory, so the whole way there counts. The
+    // names before this one do not: they can be links into such a directory too.
+    const parent = join(root, ...names.slice(0, i));
+    const way = relative(realPathOf(parent), realPathOf(join(parent, name)));
+    return way.split(sep).some((part) => HIDDEN.test(part));
   });
 }
 
