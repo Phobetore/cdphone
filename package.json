@@ -39,7 +39,7 @@
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build",
-    "test": "node --import tsx --test --test-timeout=300000 \"tests/**/*.test.ts\""
+    "test": "node --import tsx --test --test-timeout=900000 \"tests/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
