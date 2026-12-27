@@ -26,9 +26,14 @@ const charactersOf = (text: string) => {
   return segmenter.segment(text);
 };
 
-/** A page chooses its texts, which could otherwise send commands to the terminal. */
+/** A page chooses its texts, which could send commands to the terminal, or turn around what follows on the line. */
 export function printable(text: string): string {
-  return text.replace(/[^\P{Cc}\n\t]/gu, '');
+  return text.replace(/[^\P{Cc}\n\t]|[\u202a-\u202e\u2066-\u2069]/gu, '');
+}
+
+/** The same for a text that has its colours already. */
+export function printableColours(text: string): string {
+  return text.replace(/\u001b(?!\[[\d;]*m)|[^\P{Cc}\n\t\u001b]|[\u202a-\u202e\u2066-\u2069]/gu, '');
 }
 
 export function onOneLine(text: string): string {

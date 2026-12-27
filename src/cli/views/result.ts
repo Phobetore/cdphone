@@ -9,7 +9,7 @@ import type { ListedTarget } from '../../service/registry.js';
 import type { ServiceStatus } from '../../service/server.js';
 import { advice, headline, paragraph } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
-import { cutMiddle, onOneLine, printable, widthOf } from '../ui/text.js';
+import { cutMiddle, onOneLine, printable, printableColours, widthOf } from '../ui/text.js';
 import { entryLines } from './console.js';
 import { deviceLines } from './devices.js';
 import { infoLines, type Info } from './info.js';
@@ -73,9 +73,12 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
 
 /** The text of an answer for a terminal. */
 export function resultText(command: string, env: Envelope<unknown>, details: Details, style: Style): string {
-  if (!env.ok) return errorLines(env.error, style).join('\n');
   const view = VIEWS[command as keyof Results] as (data: unknown, view: View) => string[];
-  return view(env.data, { details, style, durationMs: env.durationMs }).join('\n');
+  const lines = env.ok
+    ? view(env.data, { details, style, durationMs: env.durationMs })
+    : errorLines(env.error, style);
+  // The views only write texts that they have checked. This is in case one of them forgets it.
+  return (style.hasColors ? printableColours : printable)(lines.join('\n'));
 }
 
 function errorLines({ message, code, hint }: ErrorBody, style: Style): string[] {

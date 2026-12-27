@@ -7,6 +7,7 @@ import { valueText } from './values.js';
 interface Size { width: number; height: number }
 interface Floats { precision: number }
 
+/** The page can change what its browser tells: it can put anything in place of a number or of a list. */
 export interface Info {
   target: ListedTarget;
   device: Record<string, unknown>;
@@ -96,24 +97,25 @@ function aboutGraphics({ webgl2, webgl1 }: Info['page'], { gles }: Info['device'
       driver,
     ];
   }
-  const { version, extensions = [], maxTextureSize, precision } = webgl2;
+  const { version, extensions, maxTextureSize, precision } = webgl2;
   const { highp, mediump } = precision?.fragment ?? {};
+  const [high, medium] = [text(highp?.precision), text(mediump?.precision)];
   return [
     ['WebGL2', text(version), signOf(true)],
     // The others are often the same for every device.
     ['Renderer', text(webgl2.unmaskedRenderer ?? webgl2.renderer)],
     ['Vendor', text(webgl2.unmaskedVendor ?? webgl2.vendor)],
     driver,
-    ['Textures', maxTextureSize ? `Up to ${maxTextureSize} pixels wide` : ''],
-    ['Precision', highp && mediump
-      ? `highp ${highp.precision} bits, mediump ${mediump.precision} bits, in fragment shaders`
-      : ''],
-    ['Extensions', `${extensions.length} extensions, --json lists them`],
+    ['Textures', maxTextureSize ? `Up to ${text(maxTextureSize)} pixels wide` : ''],
+    ['Precision', high && medium ? `highp ${high} bits, mediump ${medium} bits, in fragment shaders` : ''],
+    ['Extensions', Array.isArray(extensions) ? `${extensions.length} extensions, --json lists them` : ''],
   ];
 }
 
-const sizeOf = ({ width, height }: Size) => `${width} x ${height}`;
+const sizeOf = ({ width, height }: Size) => `${text(width) || '?'} x ${text(height) || '?'}`;
 
 function text(value: unknown): string {
-  return value === undefined || value === null || Number.isNaN(value) ? '' : onOneLine(String(value));
+  if (value === undefined || value === null || Number.isNaN(value)) return '';
+  // A page can give an object that has no way to become a text.
+  return onOneLine(typeof value === 'object' ? JSON.stringify(value) : String(value));
 }

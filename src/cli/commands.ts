@@ -279,8 +279,8 @@ async function follow(
 ): Promise<Envelope<unknown> | undefined> {
   const end = Date.now() + timeoutMs;
   let state: 'new' | 'following' | 'interrupted' = 'new';
-  // Only loaded for a terminal, like the other views: a program gets its result sooner without them.
-  const { entryLines } = out.style ? await import('./views/console.js') : {};
+  // Only loaded for a terminal: a program gets its result sooner without it.
+  const { resultText } = out.style ? await import('./views/result.js') : {};
   for (;;) {
     const startedAt = Date.now();
     const answer = await ask<{ entries: ConsoleEntry[]; cursor: number }>({ since }, Math.max(1, end - startedAt))
@@ -295,7 +295,9 @@ async function follow(
       if (state === 'new' && out.canWait) out.note('Following the console. Ctrl+C to stop.');
       for (const entry of entries) {
         const { style } = out;
-        const text = style && entryLines ? entryLines(entry, style).join('\n') : toJson(entry);
+        const text = style && resultText
+          ? resultText('console', { ...answer, data: { entries: [entry] } }, {}, style)
+          : toJson(entry);
         if (!await out.print(text)) return undefined;
       }
       since = cursor;

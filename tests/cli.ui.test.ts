@@ -5,7 +5,7 @@ import { headline, suggestion } from '../src/cli/ui/layout.js';
 import { drawImage } from '../src/cli/ui/preview.js';
 import { createStyle, lookOf, type Look } from '../src/cli/ui/style.js';
 import { alignColumns } from '../src/cli/ui/table.js';
-import { cutEnd, cutMiddle, onOneLine, printable, widthOf, wrap } from '../src/cli/ui/text.js';
+import { cutEnd, cutMiddle, onOneLine, printable, printableColours, widthOf, wrap } from '../src/cli/ui/text.js';
 import { createWait } from '../src/cli/ui/wait.js';
 
 const plain: Look = { columns: 80, rows: 24, hasColors: false, hasImages: false, hasUnicode: true };
@@ -25,6 +25,21 @@ test('printable keeps the lines and the tabs, and onOneLine neither', () => {
   const text = '\u001b]0;title\u0007red\u001b[31m\r\u009b2J\ttab\n end ';
   assert.equal(printable(text), ']0;titlered[31m2J\ttab\n end ');
   assert.equal(onOneLine(text), ']0;titlered[31m2J tab end');
+});
+
+test('printable leaves out what would turn the rest of the line around, but not what a language needs', () => {
+  assert.equal(printable('hi \u202e {a: 1}\u202c \u2066b\u2069'), 'hi  {a: 1} b');
+  // Hebrew with a number and a mark, then Persian with a joiner.
+  for (const text of ['\u05e9\u05dc\u05d5\u05dd 12\u200f!', '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645']) {
+    assert.equal(printable(text), text);
+  }
+});
+
+test('printableColours keeps the colours, and nothing else that a terminal would obey', () => {
+  const coloured = '\u001b[31mred\u001b[39m\t\u001b[38;2;1;2;3mx\u001b[39;49m\n';
+  assert.equal(printableColours(coloured), coloured);
+  const others = '\u001b]52;c;cm0=\u0007\u001b[2J\u001b[?25l\u009b2J\r\u202eend';
+  assert.equal(printableColours(others), ']52;c;cm0=[2J[?25l2Jend');
 });
 
 test('cutMiddle keeps both ends of an address, and cutEnd its beginning', () => {

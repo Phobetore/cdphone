@@ -79,12 +79,12 @@ async function toText(env: Envelope<unknown>): Promise<string> {
 /** Writes on the error output, which can be a terminal even when the result goes elsewhere. */
 function tell(message: string, kind?: 'warning' | 'error'): void {
   wait.stop();
+  const text = stderr.isTTY ? printable(message) : message;
   if (!canWait) {
-    stderr.write(`${kind ? `${kind}: ` : ''}${message}\n`);
+    stderr.write(`${kind ? `${kind}: ` : ''}${text}\n`);
     return;
   }
   const { columns, dim, yellow, red, cyan } = createStyle(lookOf(stderr));
-  const text = printable(message);
   const lines = kind
     ? paragraph(`${kind}: ${text}`, columns, 0, cyan).map((line, i) => (
       i === 0 ? line.replace(`${kind}:`, kind === 'warning' ? yellow : red) : line

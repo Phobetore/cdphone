@@ -283,6 +283,14 @@ test('info says clearly that WebGL2 is missing, and leaves out what it does not 
   assert.doesNotMatch(text, /Processor|undefined|NaN/);
 });
 
+test('info shows what the page says, even when the page has changed what the browser tells', () => {
+  const screen = { width: { toString: 1, valueOf: 1 }, height: undefined };
+  const webgl2 = { ...page.webgl2, extensions: null, precision: { fragment: { highp: {}, mediump: {} } } };
+  const text = show('info', { target: local, device: {}, page: { ...page, screen, webgl2 } });
+  assert.match(text, /\n    Page +412 x 785 in CSS pixels, on a screen of \{"toString":1,"valueOf":1\} x \?\n/);
+  assert.doesNotMatch(text, /Extensions|Precision/);
+});
+
 test('an error shows its message, its code, then what to do, where the commands stand out', () => {
   const error = new ToolError('device_locked', 'The phone is locked', { hint: 'Unlock it. Or run "cdphone up".' });
   assert.equal(showError(error), '✗ The phone is locked   device_locked\n  → Unlock it. Or run "cdphone up".');
@@ -375,7 +383,7 @@ test('doctor ends with the number of problems, or with a command to try', () => 
   assert.deepEqual(narrow(59), ['Everything works.', 'Try:', `  ${command}`]);
 });
 
-const HOSTILE = '\u001b]0;title\u0007red\u001b[31m\r\u009b2J\ttab 東京 long-enough-to-be-cut-somewhere';
+const HOSTILE = '\u001b]0;title\u0007red\u001b[31m\r\u009b2J\ttab 東京 \u202elong-enough-to-be-cut-somewhere';
 const long = '3A021JEHN04512:samsung';
 
 /** Every view, with texts that a page or a phone can choose. */
@@ -407,6 +415,24 @@ const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
   ] }, {}, look)],
   ['info', (look) => show('info', {
     target: pixel[0], device: { ...device, model: HOSTILE }, page: { ...page, userAgent: HOSTILE },
+  }, {}, look)],
+  ['info, all of it hostile', (look) => show('info', {
+    target: browser('local:default', HOSTILE, 9224),
+    device: { os: HOSTILE, release: HOSTILE, arch: HOSTILE, cpu: HOSTILE, size: HOSTILE, density: 1, gles: [HOSTILE] },
+    page: {
+      ...page,
+      devicePixelRatio: HOSTILE,
+      screen: { width: HOSTILE, height: HOSTILE },
+      viewport: { width: HOSTILE, height: { [HOSTILE]: HOSTILE } },
+      webgl2: {
+        supported: true, renderer: HOSTILE, vendor: HOSTILE, version: HOSTILE, maxTextureSize: HOSTILE,
+        extensions: HOSTILE,
+        precision: { fragment: { highp: { precision: HOSTILE }, mediump: { precision: HOSTILE } } },
+      },
+    },
+  }, {}, look)],
+  ['info, hostile diagnostics', (look) => show('info', {
+    target: local, device: {}, page: { ...page, diagnostics: { [HOSTILE]: HOSTILE } },
   }, {}, look)],
   ['eval', (look) => show('eval', { type: 'object', value: { [HOSTILE]: [HOSTILE, { a: HOSTILE }] } }, {}, look)],
   ['error', (look) => showError(new ToolError('page_exception', HOSTILE, { hint: HOSTILE }), look)],
@@ -441,7 +467,7 @@ test('the colours add nothing to the text, and what a page says cannot control t
   for (const [name, draw] of samples) {
     for (const hasUnicode of [true, false]) {
       const plain = draw({ hasUnicode });
-      assert.doesNotMatch(plain, /[^\P{Cc}\n]/u, name);
+      assert.doesNotMatch(plain, /[^\P{Cc}\n]|[\u202a-\u202e\u2066-\u2069]/u, name);
       const coloured = draw({ hasUnicode, hasColors: true });
       assert.notEqual(coloured, plain, name);
       assert.equal(withoutColours(coloured), plain, name);
@@ -451,6 +477,13 @@ test('the colours add nothing to the text, and what a page says cannot control t
     // The data can hold any character, but not what cdphone adds.
     if (name.startsWith('help')) assert.match(draw({ hasUnicode: false }), /^[\n -~]+$/, name);
   }
+});
+
+test('a view that would forget to check a text cannot send commands to the terminal either', () => {
+  const pid = '\u001b[2J\u001b]0;title\u0007\u202e42';
+  assert.match(show('status', { ...service, pid }), /   process \[2J\]0;title42   /);
+  const coloured = show('status', { ...service, pid }, {}, { hasColors: true });
+  assert.equal(withoutColours(coloured), show('status', { ...service, pid }));
 });
 
 test('the help lists every command with its usage and what it does', () => {
