@@ -22,8 +22,6 @@ export interface Details {
   gesture?: Gesture;
   devices?: DeviceStatus[];
   drivers?: ServiceStatus['drivers'];
-  /** The lines of the image, drawn. */
-  preview?: string[];
 }
 
 interface View { details: Details; style: Style; durationMs: number }
@@ -55,12 +53,11 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
   ),
   open: openLines,
   eval: ({ type, value }, { style }) => [valueText(type, value, style)],
-  shot: ({ path, width, height, bytes }, { details: { preview }, style }) => {
+  shot: ({ path, width, height, bytes }, { style }) => {
     const cwd = process.cwd();
     // Shorter, and as easy to copy.
     const shown = isInside(cwd, path) ? relative(cwd, path) : path;
-    const image = preview ? ['', ...preview.map((line) => `  ${line}`), ''] : [];
-    return [...done(style, printable(shown), [`${width} x ${height}`, sizeText(bytes)], true), ...image];
+    return done(style, printable(shown), [`${width} x ${height}`, sizeText(bytes)], true);
   },
   console: ({ entries }, { style }) => (
     entries.length > 0 ? entries.flatMap((entry) => entryLines(entry, style)) : [style.dim('The console is empty.')]

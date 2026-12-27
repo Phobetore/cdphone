@@ -196,7 +196,6 @@ test('down, open, touch and shot take one line, or two when the terminal is narr
 
   const image = { path: join(process.cwd(), 'out', 'a.png'), width: 1080, height: 2400, bytes: 213_900 };
   assert.equal(show('shot', image), `✓ ${join('out', 'a.png')}   1080 x 2400   214 kB`);
-  assert.equal(show('shot', image, { preview: ['##', '##'] }), `${show('shot', image)}\n\n  ##\n  ##\n`);
   // Elsewhere, only the whole path leads to it. It is never cut.
   const far = join(process.cwd(), '..', 'x y'.repeat(20), 'a.png');
   assert.ok(show('shot', { ...image, path: far }, {}, { columns: 40 }).startsWith(`✓ ${far}\n  1080 x 2400`));

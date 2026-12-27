@@ -22,7 +22,15 @@ if (!existsSync(MAIN)) throw new Error('These tests run what users run. Run "npm
 export interface Result { code: number | null; stdout: string; stderr: string }
 
 /** What a command finds in place of its output and of its error output. */
-export interface FakeTerminal { columns?: number; colours?: number; streams?: ('stdout' | 'stderr')[] }
+export interface FakeTerminal {
+  columns?: number;
+  colours?: number;
+  streams?: ('stdout' | 'stderr')[];
+  /** Whether it is that of a build server. */
+  isCi?: boolean;
+  /** Ends each part of the output that is written at once with a form feed. */
+  marksWrites?: boolean;
+}
 
 /**
  * A directory where the commands run like those of a user, with a configuration that uses no fixed port and no adb, and
@@ -54,7 +62,14 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
     const { cwd, env } = options();
     return spawn(process.execPath, ['--import', TERMINAL, MAIN, ...args], {
       cwd,
-      env: { ...env, FAKE_TERMINAL: JSON.stringify(terminal), TERM: 'xterm-256color', LC_ALL: 'C.UTF-8' },
+      env: {
+        ...env,
+        FAKE_TERMINAL: JSON.stringify(terminal),
+        TERM: 'xterm-256color',
+        LC_ALL: 'C.UTF-8',
+        // These tests can run on a build server themselves.
+        CI: terminal.isCi ? 'true' : undefined,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   };

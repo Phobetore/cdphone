@@ -121,6 +121,15 @@ test('shot draws the image in a terminal that has every colour, unless it is tol
   assert.ok((await shot(1)).startsWith(`✓ cdphone-out${sep}shot-R5CT1234-chrome-`));
 });
 
+test('shot tells where the image is before it draws it', async (t) => {
+  const { runInTerminal } = await projectWithPhone(t);
+  const { stdout } = await runInTerminal({ colours: 2 ** 24, marksWrites: true }, 'shot', '--out', 'a.png');
+  const [first = '', second = '', ...others] = stdout.split('\f');
+  assert.match(first, /✓\S* a\.png .*2 x 2.*bytes\S*\n$/);
+  assert.match(second, /^\n  \S*▀.*\n\n$/);
+  assert.deepEqual(others, ['']);
+});
+
 test('an image that cannot be drawn is saved all the same', async (t) => {
   const { runInTerminal } = await projectWithPhone(t, { shot: (_req, res) => {
     const data = { pngBase64: Buffer.from('not a PNG').toString('base64'), width: 3, height: 4 };
@@ -204,6 +213,18 @@ test('a command that lasts says what it does on the error output, then erases it
   assert.match(failed.stdout, /^✗ Too late   timeout\n/);
   assert.ok(failed.stderr.includes('Running the script') && failed.stderr.endsWith(ERASED));
   assert.equal((await runInTerminal({ streams: ['stdout'] }, 'open', 'https://example.com/')).stderr, '');
+});
+
+test('a build server gets no animation in its log, even when it gives its commands a terminal', async (t) => {
+  const { runInTerminal } = await projectWithPhone(t, { open: (_req, res) => {
+    const data = { url: 'https://example.com/\u001b[2J', status: 404 };
+    setTimeout(() => res.end(JSON.stringify(ok(data, { startedAt: Date.now() }))), 700);
+  } });
+  const open = async (streams?: ('stdout' | 'stderr')[]) => (
+    (await runInTerminal({ isCi: true, streams }, 'open', 'https://example.com/')).stderr
+  );
+  assert.equal(await open(), '');
+  assert.equal(await open(['stderr']), 'warning: https://example.com/[2J answered 404\n');
 });
 
 test('Ctrl+C during a wait leaves the terminal as it was, and ends the command as usual', {

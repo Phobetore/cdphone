@@ -16,18 +16,12 @@ const PREVIEW_ROWS = 20;
 const OTHER_ROWS = 6;
 
 /** Gets what the terminal shows of a result that succeeded besides its data. */
-export async function detailsOf(
-  { command, positionals, flags }: Parsed,
-  { target, data }: { target?: string; data: any },
-  style: Style,
-): Promise<Details> {
+export async function detailsOf({ command, positionals, flags }: Parsed, target?: string): Promise<Details> {
   switch (command) {
     case 'open':
       return { place: await findPlace(target) };
     case 'touch':
       return { gesture: gestureOf(positionals, flags.ms), place: await findPlace(target) };
-    case 'shot':
-      return flags.noPreview || !style.hasImages ? {} : { preview: await preview(data.path, style) };
     case 'up':
     case 'status':
     case 'devices': {
@@ -57,9 +51,11 @@ async function askStatus(): Promise<ServiceStatus> {
   throw new Error(answer.error.message);
 }
 
-async function preview(path: string, { columns, rows }: Style): Promise<string[]> {
+/** Draws an image for a terminal that has every colour. */
+export async function drawingOf(path: string, { columns, rows }: Style): Promise<string> {
   const image = decodePng(await readFile(path));
   // Its first two columns stay free.
   const room = { columns: Math.min(PREVIEW_COLUMNS, columns - 2), rows: Math.min(PREVIEW_ROWS, rows - OTHER_ROWS) };
-  return drawImage(image, room.columns, Math.max(1, room.rows));
+  const lines = drawImage(image, room.columns, Math.max(1, room.rows));
+  return ['', ...lines.map((line) => `  ${line}`), ''].join('\n');
 }

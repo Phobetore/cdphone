@@ -21,8 +21,11 @@ const RESULT_LOST = 3;
 const { stdout, stderr } = process;
 /** What has ended the output, if anything. */
 let problem: NodeJS.ErrnoException | undefined;
-/** What happens besides the result is only laid out for a terminal that can erase a line. */
-const canWait = stderr.isTTY === true && process.env.TERM !== 'dumb';
+/**
+ * What happens besides the result is only laid out for a terminal that can erase a line. A build server can give one to
+ * its commands, but then keeps everything in its log.
+ */
+const canWait = stderr.isTTY === true && process.env.TERM !== 'dumb' && !isOnBuildServer(process.env.CI);
 const wait = createWait((text) => { stderr.write(text); }, () => createStyle(lookOf(stderr)));
 const out: Output = {
   // Read again each time: the window can change.
@@ -60,7 +63,11 @@ if (envelope) {
     envelope = fail(e instanceof RangeError ? tooLong(e) : e, { target: envelope.target, startedAt });
     text = await toText(envelope);
   }
-  await out.print(text);
+  const isRead = await out.print(text);
+  // This takes a while, and nobody has to wait for it to know where the image is.
+  if (isRead && envelope.ok && parsed?.command === 'shot') {
+    await draw(envelope.data as { path: string }, parsed.flags);
+  }
 }
 wait.stop();
 const exitCode = isResultLost() ? RESULT_LOST : (envelope && exitCodeOf(envelope)) || verdict;
@@ -72,8 +79,21 @@ async function toText(env: Envelope<unknown>): Promise<string> {
   if (!style) return toJson(env);
   // Only loaded for a terminal: a program gets its result sooner without them.
   const [{ detailsOf }, { resultText }] = await Promise.all([import('./details.js'), import('./views/result.js')]);
-  const details = parsed && env.ok ? await detailsOf(parsed, env, style).catch(() => ({})) : {};
+  const details = parsed && env.ok ? await detailsOf(parsed, env.target).catch(() => ({})) : {};
   return resultText(parsed?.command ?? '', env, details, style);
+}
+
+async function draw({ path }: { path: string }, { noPreview }: Flags): Promise<void> {
+  const { style } = out;
+  if (!style?.hasImages || noPreview) return;
+  const { drawingOf } = await import('./details.js');
+  const drawing = await drawingOf(path, style).catch(() => undefined);
+  if (drawing !== undefined) await out.print(drawing);
+}
+
+/** Travis, GitHub, GitLab and most of the others set this variable. */
+function isOnBuildServer(ci = ''): boolean {
+  return !['', '0', 'false'].includes(ci);
 }
 
 /** Writes on the error output, which can be a terminal even when the result goes elsewhere. */
