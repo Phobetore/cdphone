@@ -60,14 +60,18 @@ export function decodePng(buf: Buffer): Image {
   return { width, height, rgba };
 }
 
-/** The data of the chunks, by type. Those of the same type follow each other. */
+/** The data of the chunks, by type, up to the end of the image. Those of the same type follow each other. */
 function readChunks(buf: Buffer): Map<string, Buffer> {
   const parts = new Map<string, Buffer[]>();
   for (let at = PNG_SIGNATURE.length; at + 8 <= buf.length;) {
     const type = buf.toString('latin1', at + 4, at + 8);
+    if (type === 'IEND') break;
     const start = at + 8;
     const end = start + buf.readUInt32BE(at);
-    parts.set(type, [...parts.get(type) ?? [], buf.subarray(start, end)]);
+    const data = buf.subarray(start, end);
+    const others = parts.get(type);
+    if (others) others.push(data);
+    else parts.set(type, [data]);
     // After a checksum of 4 bytes.
     at = end + 4;
   }

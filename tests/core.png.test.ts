@@ -59,6 +59,17 @@ test('decodes each filter, and data cut into several chunks', () => {
   }
 });
 
+test('reads an image in a time that does not depend on what surrounds its data', () => {
+  const startedAt = performance.now();
+  // Zeros read as empty chunks: these are tens of thousands.
+  const zeros = Buffer.alloc(600_000);
+  const image = png(1, 1, [[0, 0]], { colorType: 3, extra: [chunk('PLTE', Buffer.from([1, 2, 3])), zeros] });
+  assert.deepEqual(pixels(image), [[1, 2, 3, 255]]);
+  // Nothing counts after the end of the image.
+  assert.deepEqual(pixels(Buffer.concat([image, chunk('tRNS', Buffer.from([0])), zeros])), [[1, 2, 3, 255]]);
+  assert.ok(performance.now() - startedAt < 5000);
+});
+
 test('refuses to decode what it does not know, or what is damaged', () => {
   const rows = [[0, 1, 2, 3]];
   const valid = png(1, 1, rows, { colorType: 2 });
