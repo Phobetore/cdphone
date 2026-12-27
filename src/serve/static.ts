@@ -1,7 +1,7 @@
 import { existsSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
-import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
@@ -228,9 +228,12 @@ function notServed(problem: string, root: string): ToolError {
 /** Whether a path, which starts from the served directory, goes through a hidden name, or the short one of it. */
 function isHidden(root: string, path: string): boolean {
   const names = path.split(sep);
-  return names.some((name, i) => {
-    if (process.platform !== 'win32' || !SHORT.test(name)) return HIDDEN.test(name);
-    return HIDDEN.test(name) || HIDDEN.test(basename(realPathOf(join(root, ...names.slice(0, i + 1)))));
+  if (names.some((name) => HIDDEN.test(name))) return true;
+  return process.platform === 'win32' && names.some((name, i) => {
+    if (!SHORT.test(name)) return false;
+    // The whole real path counts: the hidden name can itself be a link to a plain name in a hidden directory.
+    const real = relative(realPathOf(root), realPathOf(join(root, ...names.slice(0, i + 1))));
+    return real.split(sep).some((part) => HIDDEN.test(part));
   });
 }
 

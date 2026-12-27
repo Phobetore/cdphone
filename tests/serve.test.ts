@@ -277,6 +277,7 @@ test('a name with a tilde is only refused when it is the short one that Windows 
     'backup~2/.env': 'SECRET',
     '.env': 'SECRET',
     '.git/config': 'SECRET',
+    '.git/objects/pack': 'SECRET',
     'a/.cache/index.html': 'SECRET',
   });
   const server = await startStaticServer({ root, port: 0, isImplicit: true });
@@ -302,9 +303,15 @@ test('a name with a tilde is only refused when it is the short one that Windows 
   // What such a drive cannot show.
   if (process.platform !== 'win32') return;
   const { native } = realpathSync;
-  t.mock.method(realpathSync, 'native', (path: string) => native(path.replace('GITHUB~1', '.git')));
+  const names: Record<string, string> = { 'GITHUB~1': '.git', 'LINKED~1': '.linked' };
+  const longName = (path: string) => path.replace(/[A-Z]+~1/g, (name) => names[name] ?? name);
+  t.mock.method(realpathSync, 'native', (path: string) => native(longName(path)));
   assert.equal((await send(server.port, '/GITHUB~1/config')).status, 403);
   assert.equal((await send(server.port, '/chunk~1.js')).status, 200);
+  // A hidden name can lead to a name that is not hidden itself, in a hidden directory.
+  symlinkSync(join(root, '.git', 'objects'), join(root, '.linked'), 'junction');
+  assert.equal((await send(server.port, '/.linked/pack')).status, 403);
+  assert.equal((await send(server.port, '/LINKED~1/pack')).status, 403);
 });
 
 test('a link is followed inside the directory, and refused when it leads out of it', async (t) => {
