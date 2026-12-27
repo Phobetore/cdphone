@@ -84,7 +84,7 @@ test('no argument, --help, -h and help give three examples and the usage, and --
   }
   for (const argv of [['shot', '--help'], ['--help', 'shot'], ['shot', '-h', '--out', 'a.png'], ['help', 'shot']]) {
     const text = textAskedFor(argv) ?? '';
-    assert.match(text, /^Usage: cdphone shot \[--out.* \[-t <browser>\]\n.*-t or --target <id\|/, argv.join(' '));
+    assert.match(text, /^Usage: cdphone shot \[--out.*\n.*-t or --target <id\|alias\|serial>/, argv.join(' '));
     assert.doesNotMatch(text, /cdphone up/);
   }
   for (const [command, takesTarget] of [
@@ -94,8 +94,6 @@ test('no argument, --help, -h and help give three examples and the usage, and --
     const text = textAskedFor([command, '--help']) ?? '';
     assert.ok(text.includes(`cdphone ${command}`), text);
     assert.equal(text.includes('-t local'), takesTarget, command);
-    const usages = [...text.matchAll(/cdphone \w+.*/g)].map(([line]) => line);
-    for (const line of usages) assert.equal(line.endsWith(' [-t <browser>]'), takesTarget, line);
   }
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
   for (const argv of [['--version'], ['version'], ['-v'], ['-V']]) assert.equal(textAskedFor(argv), version, argv[0]);
@@ -181,7 +179,7 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['status', 'now'], /"now"/, /cdphone status/],
     [['touch'], /gesture/, /cdphone touch tap [^]*cdphone touch pinch/],
     [['touch', 'press', '1', '2'], /"press"/, /cdphone touch tap/],
-    [['touch', 'tap', '1'], /takes <x> <y>$/, /^Usage: cdphone touch tap <x> <y> \[-t <browser>\]$/],
+    [['touch', 'tap', '1'], /<x> <y>/, /cdphone touch tap <x> <y>$/m],
     [['touch', 'tap', '1', '2', '3'], /<x> <y>/, /cdphone touch tap/],
     [['touch', 'tap', '1', 'left'], /"left"/, /cdphone touch tap/],
     [['touch', 'tap', '1', '0x10'], /"0x10"/, /cdphone touch tap/],

@@ -69,7 +69,7 @@ export async function runOnService(
         ? openFile(resolve(first), config, flags, budget, argv, (place, limitMs) => (
           open(place, flags, <T>(body?: object) => ask<T>(body, limitMs), out)
         ))
-        : open({ url: checkAddress(first) }, flags, ask, out);
+        : open({ url: checkAddress(first, out) }, flags, ask, out);
     case 'eval':
       return ask({
         expression: flags.file === undefined ? first : await readScript(flags.file),
@@ -200,7 +200,7 @@ function isNotServed(details: unknown): boolean {
   return typeof details === 'object' && details !== null && 'served' in details;
 }
 
-function checkAddress(text: string): string {
+function checkAddress(text: string, { style }: Output): string {
   if (/^(?:https?|data|about):/i.test(text)) return text;
   // The usual address of a development server, which rarely has a certificate.
   if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(text)) return `http://${text}`;
@@ -212,9 +212,9 @@ function checkAddress(text: string): string {
       hint: `Open a file in it, such as ${join(text, 'index.html')}.`,
     });
   }
-  // The address bar of a browser takes "example.com/page" for a site.
+  // Whoever types "example.com/page" means a site, as in the address bar of a browser. For a script, it is a file.
   const [, ending] = /^(?:[\p{L}\d-]+\.)+(\p{L}{2,})(?:[/?#]|$)/u.exec(text) ?? [];
-  if (ending && !FILE_EXTENSIONS.includes(ending.toLowerCase())) {
+  if (style && ending && !FILE_EXTENSIONS.includes(ending.toLowerCase())) {
     throw new ToolError('bad_usage', `"${text}" is not a complete address, and there is no such file`, {
       hint: `For a site, write "https://${text}". For a file, check its path: ${resolve(text)}`,
     });

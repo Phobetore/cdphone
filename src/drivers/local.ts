@@ -64,7 +64,7 @@ class LocalDriver implements Driver {
 
   async acquire(id: string): Promise<TargetHandle> {
     const slot = this.#slots.find(({ backend }) => id === `${SERIAL}:${backend}`);
-    if (!slot) throw new ToolError('target_not_found', `There is no target ${id} on this computer`);
+    if (!slot) throw new ToolError('target_not_found', `There is no target ${id} on this PC`);
     const unsupported = (action: string) => async (): Promise<never> => {
       throw new ToolError('unsupported_on_target', `${id} cannot ${action}`);
     };

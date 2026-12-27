@@ -6,7 +6,7 @@ import type { ServiceStatus } from '../../service/server.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { alignColumns } from '../ui/table.js';
-import { cutMiddle, onOneLine, widthOf } from '../ui/text.js';
+import { cutMiddle, onOneLine, screenWords, widthOf } from '../ui/text.js';
 
 interface Found { devices: DeviceStatus[]; targets: ListedTarget[]; drivers?: ServiceStatus['drivers'] }
 
@@ -24,7 +24,7 @@ export function deviceLines({ devices: found, targets, drivers }: Found, style: 
   const text = devices.flatMap((device, i) => {
     const own = lines.splice(0, rows[i]!.length).flat().map((line) => `  ${line}`);
     const { error, hint } = device;
-    const problem = onOneLine([error && `${error.message}.`, hint].filter(Boolean).join(' '));
+    const problem = screenWords(onOneLine([error && `${error.message}.`, hint].filter(Boolean).join(' ')));
     return problem ? [...own, ...advice(problem, style, 4)] : own;
   });
   if (drivers?.includes('android') && !devices.some(({ driver }) => driver === 'android')) {

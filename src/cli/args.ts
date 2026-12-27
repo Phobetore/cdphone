@@ -56,7 +56,7 @@ export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'ope
 
 export const COMMON: Option[] = ['timeout', 'json'];
 
-/** The usages leave out -t, which several commands take: "withTarget" adds it. */
+/** The usages leave out -t, which several commands take: "withTarget" adds it for a terminal. */
 export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] }> = {
   up: {
     usage: ['up [--serve <dir>] [--foreground] [--no-local] [--no-android]'],
@@ -95,9 +95,9 @@ const OTHER_NAMES: Record<string, string> = {
 const EXAMPLES = `Examples:
   cdphone open https://example.com            opens this page on the phone
   cdphone shot                                saves an image of it
-  cdphone open https://example.com -t local   opens it in a browser of this computer instead`;
+  cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
 
-const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.';
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
@@ -112,7 +112,8 @@ export class Misuse extends ToolError {
   toShort(): ToolError {
     const [command] = this.usage?.[0]?.split(' ') ?? [];
     const more = command ? `"cdphone ${command} --help" tells more.` : '"cdphone --help" lists the commands.';
-    const hint = [...didYouMean(this.suggestion), ...(this.usage ? [usageText(this.usage)] : []), more].join('\n');
+    const usage = this.usage ? [usageText(this.usage.map(withTarget))] : [];
+    const hint = [...didYouMean(this.suggestion), ...usage, more].join('\n');
     return new ToolError('bad_usage', this.message, { hint });
   }
 }
@@ -248,20 +249,20 @@ function didYouMean(suggestion: string | undefined): string[] {
   return suggestion === undefined ? [] : [`Did you mean "${suggestion}"?`];
 }
 
-/** A usage that is read alone. */
+/** A usage that is read alone, in a terminal. */
 export function withTarget(usage: string): string {
   const { options } = COMMANDS[usage.split(' ')[0] as CommandName];
   return options.includes('target') ? `${usage} [-t <browser>]` : usage;
 }
 
 function usageText(usage?: string[]): string {
-  const all = usage?.map(withTarget) ?? Object.values(COMMANDS).flatMap((command) => command.usage);
-  const lines = all.map((line) => `cdphone ${line}`);
+  const all = usage ?? Object.values(COMMANDS).flatMap((command) => command.usage);
+  // Scripts have always read the option of this command here.
+  const lines = all.map((line) => `cdphone ${line === 'doctor' ? 'doctor [--target <id|alias|serial>]' : line}`);
   if (!usage) {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
     lines.push('From "devices" to "touch", they start the service when it is not running.');
-    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this '
-      + 'computer. So does "doctor".');
+    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

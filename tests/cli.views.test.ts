@@ -138,7 +138,7 @@ test('devices says that no phone is connected, unless the phones are left out', 
 });
 
 test('devices tells what is wrong when no phone can be looked at, or when adb does not know a phone', () => {
-  const error = new ToolError('adb_not_found', 'adb was not found on this computer').toBody();
+  const error = new ToolError('adb_not_found', 'adb was not found on this PC').toBody();
   const missing: DeviceStatus = {
     serial: 'android', label: 'Android phones', driver: 'android', state: 'unavailable', hint: 'Install adb.', error,
   };
@@ -298,7 +298,7 @@ test('an error shows its message, its code, then what to do, where the commands 
     '  \u001b[2m→\u001b[22m Unlock it. Or run "\u001b[36mcdphone up\u001b[39m".',
   ].join('\n'));
   const quotes = (hint: string) => showError(new ToolError('internal', 'x', { hint }), { hasColors: true });
-  for (const typed of ['-t local', '--target local', 'http://localhost', 'winget install x']) {
+  for (const typed of ['-t local', '--serve site', 'http://localhost', 'winget install x']) {
     assert.ok(quotes(`Use "${typed}".`).includes(`"\u001b[36m${typed}\u001b[39m"`), typed);
   }
   for (const other of ['adb-R5CT1234', 'page or screen']) {
@@ -307,6 +307,10 @@ test('an error shows its message, its code, then what to do, where the commands 
   assert.equal(showError(new ToolError('page_exception', 'Uncaught Error: x\n    at y', { hint: 'Fix it.' })), [
     '✗ Uncaught Error: x   page_exception', '      at y', '  → Fix it.',
   ].join('\n'));
+  const thrown = new ToolError('page_exception', 'Uncaught Error: use --target on this PC', { hint: 'See this PC.' });
+  assert.equal(showError(thrown), [
+    '✗ Uncaught Error: use --target on this PC   page_exception', '  → See this computer.',
+  ].join('\n'), 'what the page says is not changed');
   const late = new ToolError('timeout', 'It did not finish within 300 ms', { hint: 'Wait.' });
   assert.equal(showError(late, { columns: 30 }), [
     '✗ It did not finish within 300', '  ms   timeout', '  → Wait.',
@@ -335,6 +339,12 @@ test('doctor names each check, tells its result with a sign, and puts the advice
   ].join('\n'));
   assert.equal(lines(check('service', { detail: 'The service is not running', hint: 'Start it.' }), { columns: 60 }), [
     '✗ Service', '    The service is not running', '    → Start it.',
+  ].join('\n'));
+  const hint = 'Install adb. To check the browser of this PC only, use --target local.';
+  assert.equal(lines(check('adb', { detail: 'adb was not found on this PC', hint }), { columns: 150 }), [
+    '✗ adb                              adb was not found on this computer',
+    '                                   → Install adb. To check the browser of this computer only: '
+      + '"cdphone doctor -t local".',
   ].join('\n'));
   // The identifiers are for programs.
   const skipped = check('page_eval', { skipped: true, detail: 'Not checked, because of the problem with "devices"' });

@@ -40,6 +40,15 @@ export function onOneLine(text: string): string {
   return printable(text).replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * The sentences that programs also get keep saying "this PC" and "--target". On a screen, they say "this computer" and
+ * "-t" like everything around them. What the user has typed, or named a folder, stays as it is.
+ */
+export function screenWords(sentence: string): string {
+  return sentence.replace(/(?<![\w"'\\/])([Tt]his) PC(?![\w"'\\/])/g, '$1 computer')
+    .replace(/(?<=\b(?:[Uu]se|with) |")--target(?=[ .])/g, '-t');
+}
+
 /** The number of columns that a line takes in a terminal, whatever its colours. */
 export function widthOf(line: string): number {
   const text = line.replace(COLOURS, '');

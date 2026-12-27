@@ -173,6 +173,21 @@ test('in a terminal, a mistake gets a short answer, and the same exit code', asy
   assert.match((await runInTerminal({}, 'open', '--help')).stdout, /\n  Usage\n    cdphone open <url\|file> /);
 });
 
+test('in a terminal, a site typed without https:// gets the address to copy', async (t) => {
+  const { dir, runInTerminal } = await newProject(t);
+  for (const [address, message, hint] of [
+    ['example.com', '"example.com" is not a complete address', 'For a site, write "https://example.com". For a file,'],
+    ['www.example.co.uk/a?b=1#c', 'is not a complete address', '"https://www.example.co.uk/a?b=1#c"'],
+    ['pages.v2/a', 'File not found', 'Check the path'],
+    ['old.html/a.js', 'File not found', 'Check the path'],
+    ['.\\example.com', 'File not found', 'Check the path'],
+  ] as const) {
+    const { code, stdout } = await runInTerminal({ columns: 200 + dir.length }, 'open', address);
+    assert.equal(code, 2);
+    assert.ok(stdout.startsWith('✗ ') && stdout.includes(message) && stdout.includes(hint), stdout);
+  }
+});
+
 test('doctor prints each check as soon as it is done, then what to conclude', async (t) => {
   let release = () => {};
   const released = new Promise<void>((resolve) => { release = resolve; });

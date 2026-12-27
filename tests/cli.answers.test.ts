@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { newProject, type Result } from './helpers/cli.js';
+import { FakeAdb, type FakePhone } from './helpers/fake-adb.js';
+import { freePort } from './helpers/network.js';
+import { serve } from './helpers/page.js';
+import { runService, testConfig } from './helpers/service.js';
+
+// Scripts compare these texts, or look for words in them. What only a screen should say is changed in src/cli.
+const HELP = `Examples:
+  cdphone open https://example.com            opens this page on the phone
+  cdphone shot                                saves an image of it
+  cdphone open https://example.com -t local   opens it in a browser of this PC instead
+
+Usage:
+  cdphone up [--serve <dir>] [--foreground] [--no-local] [--no-android]
+  cdphone down
+  cdphone doctor [--target <id|alias|serial>]
+  cdphone status
+  cdphone devices
+  cdphone open <url|file> [--wait-for <expr>] [--wait]
+  cdphone eval <expr> | --file <script.js>  [--no-await]
+  cdphone shot [--out <file.png>] [--source page|screen] [--no-preview]
+  cdphone console [--since <seq>] [--follow]
+  cdphone info
+  cdphone touch tap <x> <y>
+  cdphone touch hold <x> <y> --ms <n>
+  cdphone touch swipe <x1> <y1> <x2> <y2> --ms <n>
+  cdphone touch pinch <cx> <cy> <d0> <d1> --ms <n>
+  All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.
+  From "devices" to "touch", they start the service when it is not running.
+  From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.
+`;
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.\n';
+
+const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this PC';
+const NOT_CHECKED = '"ok":false,"skipped":true,"detail":"Not checked, because of the problem with \\"service\\""}';
+
+const failed = (code: string, message: string, hint: string, details = '') => (
+  `{"ok":false,"durationMs":0,"error":{"code":"${code}","message":"${message}","hint":"${hint}","retryable":false${
+    details}}}\n`
+);
+const misused = (message: string, hint: string) => failed('bad_usage', message, hint);
+
+/** The names of the paths depend on the computer, and the times on the moment. */
+const withoutPlaces = (output: string, dir: string) => {
+  const inJson = (path: string) => JSON.stringify(path).slice(1, -1);
+  return output.replace(/"durationMs":\d+/, '"durationMs":0')
+    .replaceAll(inJson(process.execPath), '<node>').replaceAll(inJson(join(dir, 'x')).slice(0, -1), '<dir>/');
+};
+
+/** A project whose service looks at simulated phones, and at a browser of this computer that cannot be found. */
+async function projectWithPhones(t: TestContext, phones: Record<string, Partial<FakePhone>>, port = 0) {
+  const project = await newProject(t);
+  const site = join(project.dir, 'site');
+  mkdirSync(site);
+  const config = await testConfig(undefined, {
+    serve: { dir: site, port }, local: { enabled: true, chromePath: 'no-browser-here' }, android: { enabled: true },
+  });
+  await runService(t, config, { adbExec: new FakeAdb(phones).exec, home: project.home });
+  return project;
+}
+
+const browserPort = async (t: TestContext) => (
+  Number(new URL(await serve(t, { '/json/version': '{"Browser":"Chrome/151.0.7350.12"}' })).port)
+);
+
+const checkAnswers = async (
+  { dir, run }: { dir: string; run(...args: string[]): Promise<Result> },
+  answers: readonly (readonly [args: string[], stdout: string, code: number, stderr?: string])[],
+) => {
+  for (const [args, expected, code, errors = ''] of answers) {
+    const result = await run(...args);
+    assert.equal(withoutPlaces(result.stdout, dir), expected, args.join(' '));
+    assert.deepEqual([result.code, result.stderr], [code, errors], args.join(' '));
+  }
+};
+
+test('without a service, a program gets these answers to the letter', async (t) => {
+  // Node only has to be there: no browser is started.
+  const project = await newProject(t, { local: { chromePath: process.execPath } });
+  const tap = 'cdphone touch tap <x> <y>';
+  await checkAnswers(project, [
+    [['--help'], HELP, 0],
+    [['doctor', '--help'], `Usage: cdphone doctor [--target <id|alias|serial>]\n${TARGET_HELP}`, 0],
+    [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}`, 0],
+    [['touch', 'tap', '1'], misused('\\"touch tap\\" takes <x> <y>', `Usage: ${tap}`), 2],
+    [['doctor', 'x'], misused('Unexpected argument \\"x\\"', 'Usage: cdphone doctor [--target <id|alias|serial>]'), 2],
+    [['info', '-t'], misused("Option '-t, --target <value>' argument missing", 'Usage: cdphone info'), 2],
+    [['launch'], misused('There is no command \\"launch\\"', JSON.stringify(
+      HELP.slice(HELP.indexOf('Usage:')).trimEnd(),
+    ).slice(1, -1)), 2],
+    [['open', 'example.com'], misused('File not found: <dir>/example.com',
+      'Check the path of this file. An address must start with http://, https://, data: or about:.'), 2],
+    [['doctor', '-t', 'local'], `{"ok":true,"durationMs":0,"data":{"checks":[${[
+      `{"id":"node","ok":true,"skipped":false,"detail":"Node.js ${process.versions.node}"}`,
+      ...['adb', 'devices', 'authorization', 'screen'].map((id) => `{"id":"${id}",${NOT_NEEDED}"}`),
+      `{"id":"browsers",${NOT_NEEDED}. On this PC, cdphone uses <node>"}`,
+      '{"id":"service","ok":false,"skipped":false,"detail":"The service is not running",'
+        + '"code":"service_not_running","hint":"Start the service with \\"cdphone up\\"."}',
+      ...['ports', 'serve_reachable', 'page_eval'].map((id) => `{"id":"${id}",${NOT_CHECKED}`),
+    ].join(',')}]}}\n`, 3],
+  ]);
+});
+
+test('about the phones and this computer, a program gets these answers to the letter', async (t) => {
+  const waiting = await projectWithPhones(t, { R58N30XX: { state: 'unauthorized' } });
+  await checkAnswers(waiting, [
+    [['eval', '1'], failed('device_unauthorized', 'The phone R58N30XX has not authorized this PC',
+      'Unlock the phone and accept the USB debugging request.'), 4],
+    [['up', '--no-local'], misused('The service is already running, and uses the browser of this PC',
+      'Run \\"cdphone down\\", then this command again.'), 2],
+  ]);
+  const none = await projectWithPhones(t, {});
+  await checkAnswers(none, [
+    [['eval', '1'], failed('no_device', 'No phone is connected', 'Connect a phone with a data cable and enable USB '
+      + 'debugging. Or pass \\"--target local\\" to use the browser of this PC.'), 4],
+  ]);
+  const [first, second] = [await browserPort(t), await browserPort(t)];
+  const several = await projectWithPhones(t, {
+    A: { sockets: { chrome_devtools_remote: first } }, B: { sockets: { chrome_devtools_remote: second } },
+  });
+  await checkAnswers(several, [
+    [['eval', '1'], failed('target_ambiguous', 'Several targets are ready: A:chrome, B:chrome',
+      'Choose one target with --target. \\"cdphone devices\\" lists them.',
+      ',"details":{"candidates":["A:chrome","B:chrome"]}'), 4],
+  ]);
+});
+
+test('a screen always says "this computer" and "-t", even where a program gets other words', async (t) => {
+  /** On a single line, wherever the terminal cuts them. */
+  const wordsOf = async ({ runInTerminal }: Awaited<ReturnType<typeof newProject>>, args: readonly string[]) => (
+    (await runInTerminal({}, ...args)).stdout.replace(/\s+/g, ' ')
+  );
+  const port = await freePort();
+  const project = await projectWithPhones(t, {
+    A: { sockets: { chrome_devtools_remote: await browserPort(t) }, takenPorts: [port] },
+    R58N30XX: { state: 'unauthorized' },
+  }, port);
+  for (const [args, expected] of [
+    [['devices'], /→ The phone cannot reach port \d+ of this computer: adb .* ○ This computer /],
+    [['status'], /cannot reach port \d+ of this computer/],
+    [['eval', '1', '-t', 'R58N30XX'], /^✗ The phone R58N30XX has not authorized this computer device_unauthorized /],
+    [['up', '--no-local'], /uses the browser of this computer/],
+    [['doctor'], /To check the browser of this computer only: "cdphone doctor -t local"\. /],
+    [['doctor', '-t', 'local'], /– adb Not needed for the browser of this computer – /],
+  ] as const) {
+    const words = await wordsOf(project, args);
+    assert.match(words, expected);
+    assert.doesNotMatch(words, /this PC|--target/i);
+    assert.doesNotMatch((await project.run(...args)).stdout, /this computer/i, args.join(' '));
+  }
+  const words = await wordsOf(await projectWithPhones(t, {}), ['eval', '1']);
+  assert.match(words, /Or pass "-t local" to use the browser of this computer\. $/);
+});

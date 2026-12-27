@@ -113,7 +113,7 @@ test('up returns ok and status lists local:default ; a second up is idempotent',
     assert.match(error.hint, /cdphone down/);
   };
   await refuses(['--serve', 'other'], /site/);
-  await refuses(['--no-local'], /the browser of this computer/);
+  await refuses(['--no-local'], /the browser of this PC/);
   assert.deepEqual((await call('status')).data, status);
 
   // Windows refuses this for a directory where a program runs.
@@ -122,7 +122,7 @@ test('up returns ok and status lists local:default ; a second up is idempotent',
 });
 
 test('a later up warns about what the running service leaves out, and refuses what it cannot leave out', async (t) => {
-  const { dir, answer, call, failure } = await newProject(t);
+  const { dir, answer, call, failure, runInTerminal } = await newProject(t);
   const upAgain = async (...args: string[]) => {
     const { code, envelope, stderr } = await answer('up', ...args);
     assert.deepEqual([code, envelope.ok && envelope.data.alreadyRunning], [0, true]);
@@ -132,7 +132,8 @@ test('a later up warns about what the running service leaves out, and refuses wh
   await call('up', '--no-local');
   assert.match((await failure('up', '--no-local', '--no-android')).message, /the phones/);
   assert.equal(await upAgain('--no-local'), '');
-  assert.match(await upAgain(), /^warning: .*without the browser of this computer\..*cdphone down.*cdphone up.*\n$/);
+  assert.match(await upAgain(), /^warning: .*without the browser of this PC\..*cdphone down.*cdphone up.*\n$/);
+  assert.match((await runInTerminal({}, 'up')).stderr, /warning: .* without the browser of this computer\. Run/);
   await call('down');
 
   await call('up', '--no-local', '--no-android');
@@ -1236,11 +1237,7 @@ test('open refuses what is neither a file nor an address', async (t) => {
     ['missing.html', `File not found: ${join(dir, 'missing.html')}`, /http:\/\//],
     ['site', `${join(dir, 'site')} is a directory`, /index\.html/],
     ['ftp://example.com/a', 'File not found', /http:\/\//],
-    ['example.com', '"example.com" is not', /^For a site, write "https:\/\/example\.com"\. For a file, .*example/],
-    ['www.example.co.uk/a?b=1#c', 'is not', /"https:\/\/www\.example\.co\.uk\/a\?b=1#c"/],
-    ['pages.v2/a', 'File not found', /^Check/],
-    ['old.html/a.js', 'File not found', /^Check/],
-    ['.\\example.com', 'File not found', /^Check/],
+    ['example.com', `File not found: ${join(dir, 'example.com')}`, /^Check .* must start with http:\/\//],
     ['example.com:8080', '"example.com:8080" is not', /"http:\/\/example\.com:8080"/],
     ['127.0.0.10:80', '"127.0.0.10:80" is not', /"http:\/\/127\.0\.0\.10:80"/],
     ['192.168.1.5:3000/a?b=1', '"192.168.1.5:3000/a?b=1" is not', /"http:\/\/192\.168\.1\.5:3000\/a\?b=1"/],

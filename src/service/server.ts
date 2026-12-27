@@ -108,8 +108,7 @@ function createDrivers({ local, android, timeouts }: Config, reversePorts: numbe
 /** Says that adb is missing in place of the phones. The browser of this PC does not need it. */
 function withoutAdb(adbPath: string | null): Driver {
   const failure = async (): Promise<never> => {
-    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
-    throw new ToolError('adb_not_found', message, {
+    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
       hint: `${hintFor('adb_not_found')} Then run "cdphone down" and "cdphone up".`,
     });
   };

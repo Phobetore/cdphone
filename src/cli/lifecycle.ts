@@ -193,7 +193,7 @@ function checkRequest(status: ServiceStatus, flags: Flags, config: Config): stri
     refuse(serve ? `serves ${serve.dir}` : 'serves no directory');
   }
   if (flags.serve !== undefined && serve?.isImplicit) refuse(`serves ${serve.dir} without what is hidden in it`);
-  if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this computer');
+  if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this PC');
   if (flags.noAndroid && drivers.includes('android')) refuse('uses the phones');
   return leftOut(status, config).map((name) => {
     const { message, hint } = startedWithout(name);

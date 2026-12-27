@@ -1,7 +1,7 @@
 import { BROWSER_HERE, type CheckResult } from '../../doctor/checks.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
-import { onOneLine, widthOf } from '../ui/text.js';
+import { onOneLine, screenWords, widthOf } from '../ui/text.js';
 
 /** What a check has made sure of when it succeeds, what it is about otherwise, and what it does meanwhile. */
 type Names = readonly [success: string, subject: string, activity: string];
@@ -41,13 +41,18 @@ export function checkLines(result: CheckResult, style: Style): string[] {
 
   // What is as expected matters less.
   const paint = ok || skipped ? dim : (line: string) => line;
-  const [first = '', ...others] = paragraph(detailOf(result), columns, start);
+  const [first = '', ...others] = paragraph(screenWords(detailOf(result)), columns, start);
   const title = `${sign} ${name}`;
   return [
     ...(isBeside ? [title + ' '.repeat(start - widthOf(title)) + paint(first.trimStart())] : [title, paint(first)]),
     ...others.map(paint),
-    ...(hint ? advice(onOneLine(hint), style, start) : []),
+    ...(hint ? advice(screenWords(withCommand(onOneLine(hint))), style, start) : []),
   ];
+}
+
+/** A whole command is easier to copy than an option to add to the last one. */
+function withCommand(hint: string): string {
+  return hint.replace(/, use --target (\S+)\.$/, ': "cdphone doctor -t $1".');
 }
 
 function detailOf({ id, ok, detail }: CheckResult): string {

@@ -178,7 +178,7 @@ export class Registry {
     if (!pc) return '';
     const [first, ...others] = this.#targets().filter((target) => !isOnPhone(target));
     const isEnough = !first || (others.length === 0 && !pc.error);
-    return ` Or pass "-t ${isEnough ? pc.serial : first.id}" to use the browser of this computer.`;
+    return ` Or pass "--target ${isEnough ? pc.serial : first.id}" to use the browser of this PC.`;
   }
 
   #has(name: Driver['name']): boolean {
@@ -221,7 +221,7 @@ export class Registry {
     if (target && device?.error) {
       // Another browser of this PC may start later, and the same command would then have to choose.
       const { code, message, hint } = device.error;
-      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "-t ${target.id}".` });
+      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "--target ${target.id}".` });
     }
     return target;
   }
@@ -248,7 +248,7 @@ function ambiguous(targets: TargetDescriptor[]): ToolError {
 function onlyInApplications(targets: TargetDescriptor[]): ToolError {
   const candidates = targets.map(({ id }) => id);
   const serials = [...new Set(targets.map(({ serial }) => serial))];
-  const choices = candidates.map((id) => `"-t ${id}"`).join(' or ');
+  const choices = candidates.map((id) => `"--target ${id}"`).join(' or ');
   const where = `the phone${serials.length > 1 ? 's' : ''} ${serials.join(', ')}`;
   return new ToolError('browser_not_running', `No browser can be used on ${where}`, {
     hint: 'Open a browser there, or bring it to the front, then run the command again. To use the page of an '
@@ -262,7 +262,7 @@ function isOnPhone({ driver }: { driver: Driver['name'] }): boolean {
 }
 
 function notScanned({ name }: Driver): ToolError {
-  const what = name === 'local' ? 'The browser of this computer has' : 'The phones have';
+  const what = name === 'local' ? 'The browser of this PC has' : 'The phones have';
   return new ToolError('timeout', `${what} not answered yet`, {
     hint: 'Wait a few seconds, then run the command again.',
     retryable: true,
@@ -272,7 +272,7 @@ function notScanned({ name }: Driver): ToolError {
 /** What to say when the service does not look at these devices at all. */
 export function startedWithout(name: Driver['name']): { message: string; hint: string } {
   return {
-    message: `The service was started without ${name === 'local' ? 'the browser of this computer' : 'the phones'}`,
+    message: `The service was started without ${name === 'local' ? 'the browser of this PC' : 'the phones'}`,
     hint: `Run "cdphone down", then "cdphone up" without --no-${name}. If this goes on, set ${name}.enabled to true in `
       + 'cdphone.config.json.',
   };
@@ -286,7 +286,7 @@ function problemOf({ serial, state, hint, error }: DeviceStatus): ToolError {
   if (error) return new ToolError(error.code, error.message, error);
   switch (state) {
     case 'unauthorized':
-      return new ToolError('device_unauthorized', `The phone ${serial} has not authorized this computer`, { hint });
+      return new ToolError('device_unauthorized', `The phone ${serial} has not authorized this PC`, { hint });
     case 'locked':
       return new ToolError('device_locked', `The phone ${serial} is locked`, { hint });
     case 'offline':
