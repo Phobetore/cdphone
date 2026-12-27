@@ -241,9 +241,12 @@ test('up waits for another program that has its lock open', windowsOnly, async (
     const { home, call, program, servicePid } = await projectWithLockOpen(t, share);
     const holdDuringStart = async () => {
       await program.opened;
-      // Until then, this is still the previous service.
-      for (const end = Date.now() + timeoutMs; servicePid() === process.pid; await sleep(20)) {
-        assert.ok(Date.now() < end, 'the service did not start');
+      // When the lock cannot be written either, "up" only tries for a few seconds, and a start can take longer.
+      if (share === 'ReadWrite') {
+        // Until then, this is still the previous service.
+        for (const end = Date.now() + timeoutMs; servicePid() === process.pid; await sleep(20)) {
+          assert.ok(Date.now() < end, 'the service did not start');
+        }
       }
       await sleep(500);
       await program.close();
