@@ -315,10 +315,13 @@ test('launching a binary that is not a browser fails within timeoutMs', async (t
 test('a program that ends well without any browser is only given up at the end of the time', async (t) => {
   watchBrowsers(t, '');
   const profileRoot = tempDir(t);
+  const started = Date.now();
   await assert.rejects(
-    launchChrome({ chromePath: 'program', headless: true, backend: 'default', timeoutMs: 1000, profileRoot }),
-    failsWith('chrome_not_found', /exit code 0/),
+    launchChrome({ chromePath: 'program', headless: true, backend: 'default', timeoutMs: 3000, profileRoot }),
+    (e) => failsWith('chrome_not_found', /exit code 0, and no browser answered .* 3000 ms$/)(e)
+      && /the browser itself.*this PC was only busy/.test((e as ToolError).hint),
   );
+  assert.ok(Date.now() - started >= 3000, `${Date.now() - started} ms`);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
@@ -420,7 +423,7 @@ test('a program that only starts the browser gives this browser, and kill ends b
   })) {
     await t.test(name, async (t) => {
       const profileRoot = join(tempDir(t), 'profiles');
-      const started = useLauncher(t, launcher);
+      const { started } = useLauncher(t, launcher);
       const chrome = await launchChrome({
         chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot,
       });
@@ -437,6 +440,61 @@ test('a program that only starts the browser gives this browser, and kill ends b
       await profilesAreGone(profileRoot);
     });
   }
+});
+
+test('a launch that runs out of time also closes the browser that the program has started', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  for (const [name, launcher, code] of [
+    ['the program has ended', {}, 'chrome_not_found'],
+    ['the program goes on', { staysMs: 1_000_000 }, 'timeout'],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const profileRoot = join(tempDir(t), 'profiles');
+      const { started, launchers } = useLauncher(t, launcher);
+      // The time is up when the browser has just been started, before its port is open.
+      const { now } = Date;
+      let isLate = false;
+      replacePorts(t, (port) => {
+        if (!isLate) throw new Error('not yet');
+        return port;
+      });
+      const clock = t.mock.method(Date, 'now', () => {
+        isLate ||= started().length > 0 && (code === 'timeout' || launchers()[0]?.exitCode === 0);
+        return now() + (isLate ? 60_000 : 0);
+      });
+      await assert.rejects(
+        launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot }),
+        failsWith(code),
+      );
+      clock.mock.restore();
+      assert.equal(started().length, 1);
+      assert.ok(await stopsWithin(started()[0]!, 5000));
+      await profilesAreGone(profileRoot);
+    });
+  }
+});
+
+test('a browser left by the program that has started it is asked again which process it is', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const { started } = useLauncher(t);
+  let connections = 0;
+  const port = await fakeBrowser(t, (socket) => {
+    if (++connections === 1) socket.terminate();
+    socket.on('message', (data) => {
+      const { id } = JSON.parse(String(data)) as { id: number };
+      socket.send(JSON.stringify({ id, result: { processInfo: [{ type: 'browser', id: started()[0] }] } }));
+    });
+  });
+  const restore = replacePorts(t, () => port);
+  const chrome = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot: tempDir(t),
+  });
+  cleanUp(t, () => chrome.kill());
+  restore();
+  assert.equal(connections, 2);
+  assert.deepEqual(started(), [chrome.pid]);
 });
 
 test('a browser that ends just after its port is open is said to have stopped', async (t) => {
@@ -494,13 +552,14 @@ test('a browser that says nothing of its network service is given all the same',
     [refusing, 60_000, 8000], [await fakeBrowser(t, () => {}), 3000, 3000],
   ] as const) {
     await t.test(`within ${limitMs} ms`, async (t) => {
-      replacePorts(t, () => port);
+      const restore = replacePorts(t, () => port);
       const started = Date.now();
       const chrome = await launchChrome({
         chromePath, headless: true, backend: 'default', timeoutMs, profileRoot: tempDir(t),
       });
       cleanUp(t, () => chrome.kill());
       assert.ok(Date.now() - started < limitMs, `${Date.now() - started} ms`);
+      restore();
     });
   }
 });

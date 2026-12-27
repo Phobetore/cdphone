@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { DEFAULTS, type Config } from '../src/core/config.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
 import { createLocalDriver } from '../src/drivers/local.js';
 import type { Driver } from '../src/drivers/types.js';
-import { chromeOrSkip, replacePorts, useLauncher } from './helpers/chrome.js';
+import { chromeOrSkip, replacePorts, useLauncher, watchBrowsers } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeOrphan } from './helpers/fake-browser.js';
@@ -188,7 +188,7 @@ test('a browser that has ended is started again, even if its port still takes co
 test('a browser started by a program that has ended is kept, and stopped with the others', async (t) => {
   const setup = localDriver(t);
   if (!setup) return;
-  const started = useLauncher(t);
+  const { started } = useLauncher(t);
   const { driver, profileRoot } = setup;
   await driver.start();
   const base = await baseOf(driver);
@@ -204,6 +204,20 @@ test('a browser started by a program that has ended is kept, and stopped with th
   await driver.stop();
   assert.deepEqual(started().map(isRunning), [false, false]);
   await profilesAreGone(profileRoot);
+});
+
+test('stop also closes a browser that has opened its port long after its launch was given up', async (t) => {
+  const setup = localDriver(t);
+  if (!setup) return;
+  const { driver, cfg, profileRoot } = setup;
+  cfg.chromePath = join(tempDir(t), 'missing.exe');
+  await driver.start();
+  const late = await fakeOrphan(t, (_method, pid) => ({ result: { processInfo: [{ type: 'browser', id: pid }] } }));
+  mkdirSync(profileRoot, { recursive: true });
+  renameSync(join(late.profileRoot, 'cdphone-chrome-fake'), join(profileRoot, 'cdphone-chrome-late'));
+  await driver.stop();
+  assert.ok(await stopsWithin(late.pid, 5000), 'the browser still runs');
+  assert.deepEqual(readdirSync(profileRoot), []);
 });
 
 test('a browser that cannot start is reported, then tried again after 30 seconds', async (t) => {
@@ -236,17 +250,20 @@ test('the time allowed for a launch covers both the port and the first answer', 
   if (!setup) return;
   const { driver, profileRoot } = setup;
   const silent = createServer(() => {});
-  cleanUp(t, () => {
+  const close = () => {
     silent.close();
     silent.closeAllConnections();
-  });
+  };
+  cleanUp(t, close);
   await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
   const { port } = silent.address() as AddressInfo;
 
-  // The browser seems to take 2 seconds to open its port, where it then never answers.
+  // The browser seems to take 2 seconds to open its port, where it then never answers, and which ends with it.
+  const browsers = watchBrowsers(t);
   const opensAt = performance.now() + 2000;
   replacePorts(t, () => {
     if (performance.now() < opensAt) throw new Error('not yet');
+    if (browsers()[0]?.signalCode) close();
     return port;
   });
 

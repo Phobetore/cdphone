@@ -38,9 +38,10 @@ export function createLocalDriver(cfg: Config['local'], opts: LocalOptions): Dri
 class LocalDriver implements Driver {
   readonly name = 'local';
   readonly #slots: Slot[];
-  #sweep: Promise<unknown> | undefined;
+  #sweep: Promise<void> | undefined;
   #removals: Promise<unknown> = Promise.resolve();
   #scan: Promise<ScanResult> | undefined;
+  #hasFailed = false;
   #stopped = false;
 
   constructor(private readonly cfg: Config['local'], private readonly opts: LocalOptions) {
@@ -54,9 +55,8 @@ class LocalDriver implements Driver {
 
   async scan(): Promise<ScanResult> {
     if (this.#stopped) return { devices: [], targets: [] };
-    // Only once, before any launch: the sweep closes every browser that it finds. It can take a minute if one of them
-    // is frozen. If it fails, the leftovers wait for the next start.
-    this.#sweep ??= sweepOrphanBrowsers(this.opts.profileRoot, this.opts.sweepTimeoutMs).catch(() => {});
+    // Only once, before any launch. It can take a minute if one of the browsers left is frozen.
+    this.#sweep ??= this.#sweepAll();
     // Two scans at once would both launch the missing browsers.
     this.#scan ??= this.#scanAll().finally(() => { this.#scan = undefined; });
     return this.#scan;
@@ -84,6 +84,13 @@ class LocalDriver implements Driver {
     await this.#scan?.catch(() => {});
     for (const slot of this.#slots) this.#discard(slot);
     await Promise.all([this.#removals, this.#sweep]);
+    // A browser can open its port long after its launch was given up, when another program has started it.
+    if (this.#hasFailed) await this.#sweepAll();
+  }
+
+  /** Closes every browser that it finds. If it fails, the leftovers wait for the next start. */
+  async #sweepAll(): Promise<void> {
+    await sweepOrphanBrowsers(this.opts.profileRoot, this.opts.sweepTimeoutMs).catch(() => {});
   }
 
   async #scanAll(): Promise<ScanResult> {
@@ -107,6 +114,7 @@ class LocalDriver implements Driver {
       slot.browser = await this.#launch(slot.backend);
       slot.failure = undefined;
     } catch (e) {
+      this.#hasFailed = true;
       slot.failure = { error: toToolError(e), retryAt: Date.now() + RELAUNCH_DELAY_MS };
     }
   }

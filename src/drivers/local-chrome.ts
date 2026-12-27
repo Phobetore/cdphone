@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync, type Dirent } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -34,10 +34,16 @@ export interface LaunchOptions {
 /** The service keeps the configuration and the environment that it was started with. */
 const RESTART = 'Then run "cdphone down" and "cdphone up".';
 const PROFILE_PREFIX = 'cdphone-chrome-';
+/** Where a browser writes its address once its port is open. */
+const PORT_FILE = 'DevToolsActivePort';
+/** On Windows, Chrome holds this file for as long as it runs, and nothing can remove it meanwhile. */
+const LOCK_FILE = 'lockfile';
 const POLL_MS = 25;
 const NETWORK_LIMIT_MS = 10_000;
 const ASK_AGAIN_MS = 250;
 const EXIT_LIMIT_MS = 3000;
+/** How much longer to wait for the port of a browser that may still be starting, once its launch is given up. */
+const LATE_LIMIT_MS = 5000;
 /** How long the end of a process can take to be known here, once its connections are closed. */
 const NEWS_LIMIT_MS = 1000;
 // Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy PC can
@@ -49,6 +55,7 @@ const LOG_LENGTH = 4000;
 const CORE_FILTER = '/proc/self/coredump_filter';
 /** What Chromium writes on Linux before it aborts. */
 const NO_SANDBOX = 'No usable sandbox!';
+const BUSY_HINT = 'if this PC was only busy, run the command again in a minute.';
 const SANDBOX_HINT = 'Some versions of Linux, such as the recent ones of Ubuntu, only allow this to browsers that they '
   + 'know. Install Chrome from the package at https://www.google.com/chrome/, and remove CDPHONE_CHROME and '
   + 'local.chromePath if they name another browser. Or allow this one, as explained at '
@@ -125,9 +132,11 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   let failure: string | undefined;
   child.on('error', (e) => { failure = e.message; });
   let end: string | undefined;
+  let hasEndedWell = false;
   const exited = new Promise<void>((done) => {
     child.on('exit', (code, signal) => {
       end = `it stopped with ${signal ?? `exit code ${code}`}`;
+      hasEndedWell = code === 0;
       done();
     });
     child.on('error', () => { if (child.pid === undefined) done(); });
@@ -144,7 +153,8 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   };
   let stopping: Promise<void> | undefined;
   const kill = () => stopping ??= stop(child, exited, profile, {
-    isApart: browserPid === undefined ? end !== undefined : browserPid !== child.pid,
+    isApart: browserPid !== child.pid,
+    lateMs: failure === undefined ? LATE_LIMIT_MS : 0,
   });
 
   const deadline = Date.now() + opts.timeoutMs;
@@ -158,13 +168,14 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
       if (browserPid === undefined || !isRunning()) await settlesWithin(exited, atMost(NEWS_LIMIT_MS));
       const pid = browserPid ?? child.pid;
       if (pid !== undefined && isRunning()) return { port, base: `http://127.0.0.1:${port}`, pid, isRunning, kill };
-      failure ??= end ?? 'it stopped';
+      // The browser that a program has left may only be slow to say which process it is.
+      if (browserPid !== undefined || !hasEndedWell) failure ??= end ?? 'it stopped';
     }
-    await sleep(POLL_MS);
+    await sleep(active ? ASK_AGAIN_MS : POLL_MS);
   }
 
   // Read before kill, which itself makes the process stop.
-  const cause = failure ?? end;
+  const [cause, endBefore] = [failure, end];
   await kill();
   if (lacksSandbox) {
     // Without the log, where Chromium advises to go without the sandbox.
@@ -172,8 +183,16 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   }
   const details = { stderr: log.trim() };
   if (cause !== undefined) throw didNotStart(opts.chromePath, cause, { details });
+  if (endBefore !== undefined) {
+    const problem = `${endBefore}, and no browser answered on a debugging port within ${opts.timeoutMs} ms`;
+    throw didNotStart(opts.chromePath, problem, {
+      hint: 'If this program only starts a browser, give the path of the browser itself in CDPHONE_CHROME or '
+        + `local.chromePath. ${RESTART} Or, ${BUSY_HINT}`,
+      details,
+    });
+  }
   throw new ToolError('timeout', `${opts.chromePath} did not open its debugging port within ${opts.timeoutMs} ms`, {
-    hint: 'Check that this program is a Chromium-based browser, or allow more time.',
+    hint: `Check that this program is a Chromium-based browser. Or, ${BUSY_HINT}`,
     details,
   });
 }
@@ -267,8 +286,8 @@ async function stop(
   child: ChildProcess,
   exited: Promise<void>,
   profile: string,
-  /** Whether the browser can be another process, that this one has started. */
-  { isApart }: { isApart: boolean },
+  /** Whether the browser can be another process, that this one has started, and how long it can take to be known. */
+  { isApart, lateMs }: { isApart: boolean; lateMs: number },
 ): Promise<void> {
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
     child.kill(signal);
@@ -277,7 +296,7 @@ async function stop(
   endGroup(child.pid);
   // On macOS, Chrome starts its updater, which outlives it and holds this pipe too. Node would wait for its end.
   child.stderr?.destroy();
-  await (isApart ? sweepProfile(profile, SWEEP_LIMIT_MS) : removeProfile(profile));
+  await (isApart ? sweepProfile(profile, SWEEP_LIMIT_MS, lateMs) : removeProfile(profile));
 }
 
 /** The processes of a browser can outlive it for a while, or for good, and write in its profile again. */
@@ -308,12 +327,26 @@ export async function sweepOrphanBrowsers(profileRoot: string, timeoutMs = SWEEP
 
 type Outcome = 'absent' | 'closed' | 'stuck';
 
-async function sweepProfile(profile: string, timeoutMs: number): Promise<Outcome> {
-  const active = await readActivePort(profile);
-  // The path holds an identifier unique to each launch: another browser on the same port refuses it.
-  const outcome = active ? await closeBrowser(`ws://127.0.0.1:${active.port}${active.path}`, timeoutMs) : 'absent';
-  if (outcome !== 'stuck') await removeProfile(profile);
-  return outcome;
+/**
+ * Closes the browser that uses a profile, if any, and removes the profile. A browser that is still starting cannot be
+ * reached before its port is open: this waits for it, first for the time given, then as long as Windows protects the
+ * profile.
+ */
+async function sweepProfile(profile: string, timeoutMs: number, lateMs = 0): Promise<Outcome> {
+  const removeFrom = Date.now() + lateMs;
+  const removeBy = removeFrom + REMOVE_LIMIT_MS;
+  for (;;) {
+    const active = await readActivePort(profile);
+    if (active) {
+      // The path holds an identifier unique to each launch: another browser on the same port refuses it.
+      const outcome = await closeBrowser(`ws://127.0.0.1:${active.port}${active.path}`, timeoutMs);
+      if (outcome !== 'stuck') await removeProfile(profile);
+      return outcome;
+    }
+    const now = Date.now();
+    if (now >= removeFrom && (await isRemoved(profile) || now >= removeBy)) return 'absent';
+    await sleep(POLL_MS);
+  }
 }
 
 function listDirectory(path: string): Dirent[] {
@@ -362,7 +395,7 @@ async function askPid(client: CdpClient, limits?: { timeoutMs: number }): Promis
 }
 
 async function readActivePort(profile: string): Promise<{ port: number; path: string } | null> {
-  const content = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+  const content = await readFile(join(profile, PORT_FILE), 'utf8').catch(() => '');
   const [, port, path] = /^(\d{1,5})\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(content) ?? [];
   return port && path ? { port: Number(port), path } : null;
 }
@@ -371,13 +404,24 @@ async function readActivePort(profile: string): Promise<{ port: number; path: st
 // be removed is only a leftover temporary directory, not worth failing for.
 async function removeProfile(profile: string): Promise<void> {
   const deadline = Date.now() + REMOVE_LIMIT_MS;
-  for (;;) {
-    try {
-      return await rm(profile, { recursive: true, force: true });
-    } catch {
-      if (Date.now() >= deadline) return;
-      await sleep(REMOVE_RETRY_MS);
+  while (!await isRemoved(profile) && Date.now() < deadline) await sleep(REMOVE_RETRY_MS);
+}
+
+/**
+ * Tries to remove a profile. When a browser still runs there, Windows refuses from the first file, and the profile stays
+ * whole. The address of the browser goes last, for the next sweep to find it.
+ */
+async function isRemoved(profile: string): Promise<boolean> {
+  try {
+    const others = (await readdir(profile)).filter((name) => name !== PORT_FILE);
+    for (const name of [LOCK_FILE, ...others, PORT_FILE]) {
+      await rm(join(profile, name), { recursive: true, force: true });
     }
+    // It refuses when a browser has written there meanwhile.
+    await rmdir(profile);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 

@@ -72,14 +72,17 @@ export async function webglChrome(t: Cleanable & Skippable): Promise<LaunchedChr
 
 /**
  * Makes each browser launched seem to have opened another port. "portFor" receives the real one, or NaN when there is
- * none yet, and throws when the browser has to seem not ready. Gives the means to stop this before the end of the test.
+ * none yet, and throws when the browser has to seem not ready. With the real one, the browser can be reached. Gives the
+ * means to stop this before the end of the test.
  */
 export function replacePorts(t: TestContext, portFor: (realPort: number) => number): () => void {
   const { readFile } = fs;
   const mock = t.mock.method(fs, 'readFile', async (...args: Parameters<typeof readFile>) => {
     if (!String(args[0]).endsWith('DevToolsActivePort')) return readFile(...args);
     const content = String(await readFile(...args).catch(() => ''));
-    return `${portFor(Number.parseInt(content, 10))}\n/devtools/browser/00000000-0000-0000-0000-000000000000`;
+    const realPort = Number.parseInt(content, 10);
+    const port = portFor(realPort);
+    return port === realPort ? content : `${port}\n/devtools/browser/00000000-0000-0000-0000-000000000000`;
   });
   const restore = () => {
     mock.mock.restore();
@@ -110,12 +113,16 @@ export function watchBrowsers(t: TestContext, script?: string): () => ChildProce
 
 /**
  * Has each browser started by a program that is not a browser, like those of some package managers. It ends after this
- * time, and gives its error output to the browser or not. Gives the process ids of the browsers.
+ * time, and gives its error output to the browser or not. Gives the process ids of the browsers, and the processes of
+ * these programs.
  */
-export function useLauncher(t: TestContext, { staysMs = 0, givesOutput = true } = {}): () => number[] {
+export function useLauncher(
+  t: TestContext,
+  { staysMs = 0, givesOutput = true } = {},
+): { started: () => number[]; launchers: () => ChildProcess[] } {
   const file = join(tempDir(t), 'started');
   writeFileSync(file, '');
-  watchBrowsers(t, `
+  const launchers = watchBrowsers(t, `
     const [, path, ...args] = process.argv;
     const stdio = ['ignore', 'ignore', '${givesOutput ? 'inherit' : 'ignore'}'];
     const browser = require('node:child_process').spawn(path, args, { detached: true, stdio });
@@ -124,7 +131,7 @@ export function useLauncher(t: TestContext, { staysMs = 0, givesOutput = true } 
     setTimeout(() => {}, ${staysMs});`);
   const started = () => readFileSync(file, 'utf8').split(' ').filter(Boolean).map(Number);
   cleanUp(t, () => { for (const pid of started().filter(isRunning)) process.kill(pid, 'SIGKILL'); });
-  return started;
+  return { started, launchers };
 }
 
 cleanUp({ after }, async () => {
