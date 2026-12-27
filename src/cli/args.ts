@@ -56,13 +56,14 @@ export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'ope
 
 export const COMMON: Option[] = ['timeout', 'json'];
 
+/** The usages leave out -t, which several commands take: "withTarget" adds it. */
 export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] }> = {
   up: {
     usage: ['up [--serve <dir>] [--foreground] [--no-local] [--no-android]'],
     options: ['serve', 'foreground', 'no-local', 'no-android'],
   },
   down: { usage: ['down'], options: [] },
-  doctor: { usage: ['doctor [--target <id|alias|serial>]'], options: ['target'] },
+  doctor: { usage: ['doctor'], options: ['target'] },
   status: { usage: ['status'], options: [] },
   devices: { usage: ['devices'], options: [] },
   open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
@@ -86,17 +87,17 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
 
 /** What similar tools call these commands. */
 const OTHER_NAMES: Record<string, string> = {
-  start: 'up', stop: 'down', check: 'doctor', list: 'devices', ls: 'devices', goto: 'open', navigate: 'open',
-  exec: 'eval', js: 'eval', screenshot: 'shot', capture: 'shot', log: 'console', logs: 'console',
-  tap: 'touch tap', click: 'touch tap', swipe: 'touch swipe', pinch: 'touch pinch',
+  start: 'up', stop: 'down', check: 'doctor', list: 'devices', ls: 'devices', phones: 'devices',
+  goto: 'open', navigate: 'open', exec: 'eval', js: 'eval', screenshot: 'shot', capture: 'shot', log: 'console',
+  logs: 'console', tap: 'touch tap', click: 'touch tap', swipe: 'touch swipe', pinch: 'touch pinch',
 };
 
 const EXAMPLES = `Examples:
   cdphone open https://example.com            opens this page on the phone
   cdphone shot                                saves an image of it
-  cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
+  cdphone open https://example.com -t local   opens it in a browser of this computer instead`;
 
-const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.';
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
@@ -120,8 +121,10 @@ export class Misuse extends ToolError {
 export type Question = { about: 'version' | 'everything' | 'start' } | { about: 'command'; name: CommandName };
 
 export function questionIn(argv: string[]): Question | undefined {
+  // After a command, the same letter would rather ask for more details, which no command gives.
+  if (argv.length === 1 && /^-v$/i.test(argv[0]!)) return { about: 'version' };
   const { values, positionals: [command, subject] } = split(argv);
-  if (values.version) return { about: 'version' };
+  if (values.version || command === 'version') return { about: 'version' };
   if (argv.length === 0) return { about: 'start' };
   const isHelp = command === 'help';
   if (!isHelp && !values.help) return undefined;
@@ -183,14 +186,20 @@ function split(argv: string[]) {
     const message = toToolError(e).message.replace(/\s*\n\s*/g, ' ');
     // Node goes on with how to give a value that starts with a dash. Only a number or an expression can be one.
     const isValue = /^Unknown option '-[^-]/.test(message) && (command === 'eval' || command === 'touch');
-    const [, unknown] = /^Unknown option '(--[\w-]+)/.exec(message) ?? [];
-    const known = [...lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS), 'help', 'version'];
+    const [, unknown = ''] = /^Unknown option '(--?[\w-]+)/.exec(message) ?? [];
     throw misused(
       isValue ? message : message.replace(/\. To specify a positional .*/, ''),
       lines?.usage,
-      unknown && nearest(unknown, known.map((name) => `--${name}`)),
+      nearestOption(unknown, lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS)),
     );
   }
+}
+
+/** A letter alone stands for the only option that starts with it, as in many other tools. */
+function nearestOption(typed: string, options: string[]): string | undefined {
+  if (typed.startsWith('--')) return nearest(typed, [...options, 'help', 'version'].map((name) => `--${name}`));
+  const alike = options.filter((name) => typed === `-${name[0]}`);
+  return alike.length === 1 ? `--${alike[0]}` : undefined;
 }
 
 function camelCase(name: string): string {
@@ -239,12 +248,20 @@ function didYouMean(suggestion: string | undefined): string[] {
   return suggestion === undefined ? [] : [`Did you mean "${suggestion}"?`];
 }
 
+/** A usage that is read alone. */
+export function withTarget(usage: string): string {
+  const { options } = COMMANDS[usage.split(' ')[0] as CommandName];
+  return options.includes('target') ? `${usage} [-t <browser>]` : usage;
+}
+
 function usageText(usage?: string[]): string {
-  const lines = (usage ?? Object.values(COMMANDS).flatMap((command) => command.usage)).map((line) => `cdphone ${line}`);
+  const all = usage?.map(withTarget) ?? Object.values(COMMANDS).flatMap((command) => command.usage);
+  const lines = all.map((line) => `cdphone ${line}`);
   if (!usage) {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
     lines.push('From "devices" to "touch", they start the service when it is not running.');
-    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
+    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this '
+      + 'computer. So does "doctor".');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

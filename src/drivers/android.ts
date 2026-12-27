@@ -495,7 +495,7 @@ class AndroidDriver implements Driver {
       if (!known) throw notAnswering(serial);
       const { state, hint, error } = known;
       if (state === 'unauthorized') {
-        throw new ToolError('device_unauthorized', `The phone ${serial} has not authorized this PC`, { hint });
+        throw new ToolError('device_unauthorized', `The phone ${serial} has not authorized this computer`, { hint });
       }
       if (state === 'locked') throw new ToolError('device_locked', `The phone ${serial} is locked`, { hint });
       for (const socket of phone.sockets.values()) {

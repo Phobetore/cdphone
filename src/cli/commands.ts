@@ -36,6 +36,12 @@ const ANSWER_MARGIN_MS = 2000;
 const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
 
+/** What ends the name of a file rather than that of a site, among what somebody can want to open. */
+const FILE_EXTENSIONS = [
+  'html', 'htm', 'xhtml', 'shtml', 'mhtml', 'php', 'asp', 'aspx', 'jsp', 'js', 'mjs', 'ts', 'jsx', 'tsx', 'vue', 'css',
+  'json', 'xml', 'svg', 'txt', 'md', 'csv', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'mp4', 'webm', 'zip',
+];
+
 /** What each command does, for whoever waits for it. */
 const ACTIVITIES: Record<string, string> = {
   eval: 'Running the script', shot: 'Taking the image', console: 'Reading the console', touch: 'Touching the page',
@@ -204,6 +210,13 @@ function checkAddress(text: string): string {
   if (isDirectory(text)) {
     throw new ToolError('bad_usage', `${resolve(text)} is a directory`, {
       hint: `Open a file in it, such as ${join(text, 'index.html')}.`,
+    });
+  }
+  // The address bar of a browser takes "example.com/page" for a site.
+  const [, ending] = /^(?:[\p{L}\d-]+\.)+(\p{L}{2,})(?:[/?#]|$)/u.exec(text) ?? [];
+  if (ending && !FILE_EXTENSIONS.includes(ending.toLowerCase())) {
+    throw new ToolError('bad_usage', `"${text}" is not a complete address, and there is no such file`, {
+      hint: `For a site, write "https://${text}". For a file, check its path: ${resolve(text)}`,
     });
   }
   throw new ToolError('bad_usage', `File not found: ${resolve(text)}`, {

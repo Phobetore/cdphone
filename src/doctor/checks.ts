@@ -53,6 +53,9 @@ type CheckId = 'node' | 'adb' | 'devices' | 'authorization' | 'screen' | 'browse
 
 const PHONE_CHECKS: CheckId[] = ['adb', 'devices', 'authorization', 'screen', 'browsers'];
 
+/** Goes before the path of the browser that cdphone uses here, at the end of what is said of those of the phones. */
+export const BROWSER_HERE = '. On this computer, cdphone uses ';
+
 /** The checks as they are given, each with those that it cannot do without. */
 const NEEDS: Record<CheckId, CheckId[]> = {
   node: [],
@@ -153,7 +156,7 @@ class Examination {
 
   async #resultOf(id: CheckId, work: () => Promise<Outcome>): Promise<Omit<CheckResult, 'id'>> {
     const skip = (detail: string) => ({ ok: false, skipped: true, detail });
-    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this PC');
+    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this computer');
     const cause = NEEDS[id].find((need) => isRed(this.#results.get(need)!));
     if (cause) return skip(`Not checked, because of the problem with "${cause}"`);
     try {
@@ -169,15 +172,15 @@ class Examination {
   get #adb(): Adb {
     const { adb, config: { android: { adbPath } } } = this.ctx;
     if (adb) return adb;
-    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
-      hint: hintFor('adb_not_found') + this.#adviceForPc,
-    });
+    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
+    throw new ToolError('adb_not_found', message, { hint: hintFor('adb_not_found') + this.#adviceForPc });
   }
 
   /** How to leave the phones out, if the browser of this PC can be checked. */
   get #adviceForPc(): string {
     const { enabled, backends } = this.ctx.config.local;
-    return enabled && backends.length > 0 ? ' To check the browser of this PC only, use --target local.' : '';
+    if (!enabled || backends.length === 0) return '';
+    return ' To check only the browser of this computer: "cdphone doctor -t local".';
   }
 
   /** The id of the only target to check. Undefined when it is a whole device, or all of them. */
@@ -223,7 +226,7 @@ class Examination {
       const state = states.get(serial)!;
       if (state !== 'device') throw new ToolError('device_unauthorized', state, { hint: notReady(state).hint });
     });
-    return 'This PC is authorized';
+    return 'This computer is authorized';
   }
 
   async #checkScreens(): Promise<Outcome> {
@@ -251,7 +254,7 @@ class Examination {
     const { enabled, chromePath } = this.ctx.config.local;
     if (!enabled) return;
     try {
-      result.detail += `. On this PC, cdphone uses ${resolve(findChrome(chromePath))}`;
+      result.detail += BROWSER_HERE + resolve(findChrome(chromePath));
     } catch (e) {
       result.detail += `. ${toToolError(e).message}`;
     }
@@ -398,7 +401,7 @@ class Examination {
     });
     const able = ids.filter((_, i) => !problems[i]);
     const others = this.#targets.map(({ id }) => id).filter((id) => isWebView(id) && !ids.includes(id));
-    const note = others.length > 0 ? [`Use --target to check a WebView too: ${others.join(', ')}`] : [];
+    const note = others.length > 0 ? [`Use -t to check a WebView too: ${others.join(', ')}`] : [];
     const result = able.length > 0 ? `"1+1" gave 2 in ${able.join(', ')}` : 'No page could compute "1+1"';
     const warnings = [...problems.filter((problem) => problem !== undefined), ...this.#warnings, ...advice];
     const outcome = [result, ...note, ...(warnings.length > 0 ? [warnings.join(' ')] : [])].join('. ');

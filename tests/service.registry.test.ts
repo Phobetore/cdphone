@@ -86,28 +86,28 @@ test('no selector and no phone → no_device, naming the browser of this PC only
     assert.match(hint, /data cable.*USB debugging/);
     return hint;
   };
-  assert.match(hintOf(reg), /"--target local"/);
+  assert.match(hintOf(reg), /"-t local"/);
   assert.equal(reg.resolve('local').driver, 'local');
 
   // The serial number alone does not choose between two browsers.
   const both = [target('local:default', 'local'), target('local:swiftshader', 'local')];
   const { reg: several } = await setUp([fakeDriver('local', both), phones()]);
-  assert.match(hintOf(several), /"--target local:default"/);
+  assert.match(hintOf(several), /"-t local:default"/);
   // The command then says what this browser lacks.
   const missing = new ToolError('chrome_not_found', 'There is no browser').toBody();
   const without = fakeDriver('local', [], [device('local', 'unavailable', { driver: 'local', error: missing })]);
   const { reg: unavailable } = await setUp([without, phones()]);
-  assert.match(hintOf(unavailable), /"--target local"/);
+  assert.match(hintOf(unavailable), /"-t local"/);
   assert.throws(() => unavailable.resolve('local'), failsWith('chrome_not_found'));
   const { reg: alone } = await setUp([phones()]);
-  assert.doesNotMatch(hintOf(alone), /--target/);
+  assert.doesNotMatch(hintOf(alone), /-t /);
 });
 
 test('no selector and no adb → adb_not_found, naming the browser of this PC only when there is one', async () => {
   const hint = 'Install adb.';
   const failing = { ...phones(), scan: async () => { throw new ToolError('adb_not_found', 'No adb', { hint }); } };
   for (const [drivers, expected] of [
-    [[failing, pc()], `${hint} Or pass "--target local" to use the browser of this PC.`],
+    [[failing, pc()], `${hint} Or pass "-t local" to use the browser of this computer.`],
     [[failing], hint],
   ] as const) {
     const { reg } = await setUp([...drivers]);
@@ -120,7 +120,7 @@ test('no selector and no adb → adb_not_found, naming the browser of this PC on
 test('a service started without some of the devices says so, and not that something is missing', async () => {
   const { reg: withoutPhones } = await setUp([pc()]);
   assert.throws(() => withoutPhones.resolve(), (e: ToolError) => {
-    assert.match(e.hint, /cdphone down.*cdphone up.*--no-android.*android\.enabled.*"--target local"/);
+    assert.match(e.hint, /cdphone down.*cdphone up.*--no-android.*android\.enabled.*"-t local"/);
     assert.doesNotMatch(e.hint, /cable/);
     return failsWith('no_device', /^The service was started without the phones$/)(e);
   });
@@ -131,7 +131,7 @@ test('a service started without some of the devices says so, and not that someth
     for (const selector of ['local:default', 'local']) {
       assert.throws(() => reg.resolve(selector), (e: ToolError) => {
         assert.match(e.hint, /cdphone down.*cdphone up.*--no-local.*local\.enabled/);
-        return failsWith('target_not_found', /^The service was started without the browser of this PC$/)(e);
+        return failsWith('target_not_found', /^The service was started without the browser of this computer$/)(e);
       });
     }
   }
@@ -185,7 +185,7 @@ test('the serial number of a phone never stands for a WebView, even once its bro
   assert.equal(reg.resolve('A').id, 'A:chrome');
   const refuses = (registry: Registry, selector: string, ids: string[]) => {
     assert.throws(() => registry.resolve(selector), (e: ToolError) => {
-      for (const id of ids) assert.ok(e.hint.includes(`"--target ${id}"`), e.hint);
+      for (const id of ids) assert.ok(e.hint.includes(`"-t ${id}"`), e.hint);
       assert.deepEqual(e.details, { candidates: ids });
       return failsWith('browser_not_running', /^No browser can be used on the phone A$/)(e);
     });
@@ -244,7 +244,7 @@ test('the serial number of the PC is not enough when some of its browsers could 
   const { reg } = await setUp([{ ...pc(), scan: async () => ({ devices: [state], targets }) }]);
   // Otherwise, the same command would stop working once the other browser has started.
   assert.throws(() => reg.resolve('local'), (e: ToolError) => {
-    assert.match(e.hint, /^Leave it out\. .*"--target local:default"/);
+    assert.match(e.hint, /^Leave it out\. .*"-t local:default"/);
     return failsWith('timeout', /^vulkan did not open its port$/)(e);
   });
   assert.equal(reg.resolve('local:default').id, 'local:default');

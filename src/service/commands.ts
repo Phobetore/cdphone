@@ -246,7 +246,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     if (target.driver === 'local') {
       if (code !== 'browser_not_running' || hint !== hintFor(code)) return error;
       return new ToolError(code, message, {
-        hint: 'cdphone starts the browser of this PC again within a few seconds. Run the command again.',
+        hint: 'cdphone starts the browser of this computer again within a few seconds. Run the command again.',
         retryable: true,
       });
     }

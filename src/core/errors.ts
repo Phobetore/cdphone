@@ -86,7 +86,7 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
   target_ambiguous: {
     exitCode: 4,
-    hint: 'Choose one target with --target. "cdphone devices" lists them.',
+    hint: 'Choose one target with -t. "cdphone devices" lists them.',
   },
 
   timeout: {

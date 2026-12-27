@@ -65,18 +65,18 @@ export function findChrome(explicit?: string | null): string {
   if (explicit) {
     if (isFile(explicit)) return explicit;
     throw new ToolError('chrome_not_found', `There is no browser at ${explicit}`, {
-      hint: `Correct this path, or leave it out to use a browser installed on this PC. ${RESTART}`,
+      hint: `Correct this path, or leave it out to use a browser installed on this computer. ${RESTART}`,
     });
   }
   const fromEnv = process.env.CDPHONE_CHROME;
   if (fromEnv) {
     if (isFile(fromEnv)) return fromEnv;
     throw new ToolError('chrome_not_found', `CDPHONE_CHROME is set, but there is no browser at ${fromEnv}`, {
-      hint: `Correct CDPHONE_CHROME, or unset it to use a browser installed on this PC. ${RESTART}`,
+      hint: `Correct CDPHONE_CHROME, or unset it to use a browser installed on this computer. ${RESTART}`,
     });
   }
   const found = usualLocations().find(isFile);
-  if (!found) throw new ToolError('chrome_not_found', 'No Chrome, Edge, Brave or Chromium was found on this PC');
+  if (!found) throw new ToolError('chrome_not_found', 'No Chrome, Edge, Brave or Chromium was found on this computer');
   return found;
 }
 

@@ -13,7 +13,7 @@ const EMPTY = /^[\p{Mn}\p{Me}\p{Cf}]*$/u;
 const LONGEST_CHARACTER = 32;
 
 /** What a hint gives between quotes for the user to type. */
-export const TO_TYPE = /(?<=")(?:(?:cdphone|winget|brew|sudo|adb) |https?:|--\w)[^"]*(?=")|(?<=Did you mean ")[^"]+/g;
+export const TO_TYPE = /(?<=")(?:(?:cdphone|winget|brew|sudo|adb|-t) |https?:|--\w)[^"]*(?=")|(?<=you mean ")[^"]+/g;
 
 let segmenter: Intl.Segmenter | undefined;
 /** What looks like one character can be made of several. */

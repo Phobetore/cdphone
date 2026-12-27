@@ -84,7 +84,7 @@ test('no argument, --help, -h and help give three examples and the usage, and --
   }
   for (const argv of [['shot', '--help'], ['--help', 'shot'], ['shot', '-h', '--out', 'a.png'], ['help', 'shot']]) {
     const text = textAskedFor(argv) ?? '';
-    assert.match(text, /^Usage: cdphone shot \[--out.*\n.*-t or --target <id\|alias\|serial>/, argv.join(' '));
+    assert.match(text, /^Usage: cdphone shot \[--out.* \[-t <browser>\]\n.*-t or --target <id\|/, argv.join(' '));
     assert.doesNotMatch(text, /cdphone up/);
   }
   for (const [command, takesTarget] of [
@@ -94,9 +94,11 @@ test('no argument, --help, -h and help give three examples and the usage, and --
     const text = textAskedFor([command, '--help']) ?? '';
     assert.ok(text.includes(`cdphone ${command}`), text);
     assert.equal(text.includes('-t local'), takesTarget, command);
+    const usages = [...text.matchAll(/cdphone \w+.*/g)].map(([line]) => line);
+    for (const line of usages) assert.equal(line.endsWith(' [-t <browser>]'), takesTarget, line);
   }
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
-  assert.equal(textAskedFor(['--version']), version);
+  for (const argv of [['--version'], ['version'], ['-v'], ['-V']]) assert.equal(textAskedFor(argv), version, argv[0]);
 
   // An expression, or a file, can have these names.
   for (const argv of [['eval', 'help'], ['open', 'help'], ['eval', '--', '--help'], ['status'], ['--json']]) {
@@ -132,9 +134,13 @@ test('a mistyped command, option or gesture gets the nearest one, before the usa
     [['Open', 'x'], 'open'], [['pu'], 'up'], [['cons'], 'console'], [['evaluate'], 'eval'],
     // What other tools call them.
     [['screenshot'], 'shot'], [['logs'], 'console'], [['stop'], 'down'], [['tap', '1', '2'], 'touch tap'],
+    [['phones'], 'devices'],
     [['launch'], undefined], [['do'], undefined], [['update'], undefined], [['constructor'], undefined],
     [['shot', '--no-previw'], '--no-preview'], [['open', 'x', '--tiemout', '5s'], '--timeout'],
     [['eval', '1', '--traget', 'x'], '--target'], [['shot', '--output', 'a.png'], '--out'], [['--hlep'], '--help'],
+    // A letter stands for the only option of the command that starts with it.
+    [['shot', '-o', 'a.png'], '--out'], [['eval', '-f', 'a.js'], '--file'], [['console', '-f'], '--follow'],
+    [['open', 'x', '-w'], undefined], [['eval', '-1'], undefined],
     // Only what this command takes.
     [['status', '--folow'], undefined], [['status', '--verbose'], undefined], [['status', '-v'], undefined],
     [['touch', 'tapp', '1', '2'], 'tap'], [['touch', 'press', '1', '2'], undefined], [['touch'], undefined],
@@ -156,6 +162,7 @@ test('in a terminal, the hint of a mistake names the help rather than every usag
   assert.equal(hintOf(['sht']), 'Did you mean "shot"?\n"cdphone --help" lists the commands.');
   assert.equal(hintOf(['launch']), '"cdphone --help" lists the commands.');
   assert.equal(hintOf(['down', 'now']), 'Usage: cdphone down\n"cdphone down --help" tells more.');
+  assert.equal(hintOf(['info', '-t']), 'Usage: cdphone info [-t <browser>]\n"cdphone info --help" tells more.');
 });
 
 test('unknown command, missing argument, non-numeric coordinate → bad_usage with usage in hint', () => {
@@ -174,7 +181,7 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['status', 'now'], /"now"/, /cdphone status/],
     [['touch'], /gesture/, /cdphone touch tap [^]*cdphone touch pinch/],
     [['touch', 'press', '1', '2'], /"press"/, /cdphone touch tap/],
-    [['touch', 'tap', '1'], /<x> <y>/, /cdphone touch tap <x> <y>$/m],
+    [['touch', 'tap', '1'], /takes <x> <y>$/, /^Usage: cdphone touch tap <x> <y> \[-t <browser>\]$/],
     [['touch', 'tap', '1', '2', '3'], /<x> <y>/, /cdphone touch tap/],
     [['touch', 'tap', '1', 'left'], /"left"/, /cdphone touch tap/],
     [['touch', 'tap', '1', '0x10'], /"0x10"/, /cdphone touch tap/],

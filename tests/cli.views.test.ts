@@ -97,12 +97,12 @@ test('devices says that no phone is connected, unless the phones are left out', 
 });
 
 test('devices tells what is wrong when no phone can be looked at, or when adb does not know a phone', () => {
-  const error = new ToolError('adb_not_found', 'adb was not found on this PC').toBody();
+  const error = new ToolError('adb_not_found', 'adb was not found on this computer').toBody();
   const missing: DeviceStatus = {
     serial: 'android', label: 'Android phones', driver: 'android', state: 'unavailable', hint: 'Install adb.', error,
   };
   assert.match(show('devices', { devices: [missing], targets: [] }), new RegExp([
-    '○ Android phones   unavailable', '    → adb was not found on this PC\\. Install adb\\.',
+    '○ Android phones   unavailable', '    → adb was not found on this computer\\. Install adb\\.',
   ].join('\\n')));
   // Without a model, adb gives its serial number twice.
   const unknown = phone('R58N30XX', 'R58N30XX', 'unauthorized');
@@ -241,7 +241,7 @@ test('an error shows its message, its code, then what to do, where the commands 
     '  \u001b[2m→\u001b[22m Unlock it. Or run "\u001b[36mcdphone up\u001b[39m".',
   ].join('\n'));
   const quotes = (hint: string) => showError(new ToolError('internal', 'x', { hint }), { hasColors: true });
-  for (const typed of ['--target local', 'http://localhost', 'winget install x']) {
+  for (const typed of ['-t local', '--target local', 'http://localhost', 'winget install x']) {
     assert.ok(quotes(`Use "${typed}".`).includes(`"\u001b[36m${typed}\u001b[39m"`), typed);
   }
   for (const other of ['adb-R5CT1234', 'page or screen']) {
@@ -354,25 +354,37 @@ test('the colours add nothing to the text, and what a page says cannot control t
 });
 
 test('the help lists every command with its usage and what it does', () => {
-  const everything = helpText({ about: 'everything' }, styleOf());
   const start = helpText({ about: 'start' }, styleOf());
+  const [wide, narrow] = [119, 79].map((columns) => helpText({ about: 'everything' }, styleOf({ columns })));
   for (const [name, { usage }] of Object.entries(COMMANDS)) {
-    for (const line of usage) assert.ok(everything.includes(`\n    ${line}`), line);
-    assert.ok(everything.includes(GUIDES[name as CommandName].summary), name);
+    const { summary } = GUIDES[name as CommandName];
+    for (const line of usage) assert.ok(wide!.includes(`\n    ${line}`), line);
+    assert.ok(wide!.includes(summary), name);
+    // The usage of each command would leave too little room.
+    assert.match(narrow!, new RegExp(`^    ${name} +${summary}$`, 'm'));
     assert.match(start, new RegExp(`^  (Page|Phones|Service) .*\\b${name}\\b`, 'm'));
+    // Each one is also read alone.
+    assert.doesNotMatch(summary, /\bit\b(?! has)/);
   }
-  for (const text of ['--target', '--timeout', '--json', '--version', 'NO_COLOR']) {
-    assert.ok(everything.includes(text), text);
+  assert.ok(narrow!.split('\n').length <= 49, narrow);
+  const everything = wide!;
+  for (const known of [everything, narrow!]) {
+    for (const text of ['--target', '--timeout', '--json', '--version', 'NO_COLOR']) {
+      assert.ok(known.includes(text), text);
+    }
   }
   for (const text of [start, everything]) assert.match(text, /│ >_ {2}│ {3}cdphone \d+\.\d+\.\d+\n/);
   assert.match(helpText({ about: 'start' }, styleOf({ columns: 30 })), /^\n  cdphone \d/, 'no room for the drawing');
+  // The first thing that somebody without a phone tries has something to show.
+  assert.match(start, /^    cdphone open https:\/\/example\.com -t local   on this computer, without a phone$/m);
 });
 
 test('the help of a command gives its options with their meaning, and two examples that can be typed', () => {
   for (const [name, { usage, options }] of Object.entries(COMMANDS)) {
     const question: Question = { about: 'command', name: name as CommandName };
     const text = helpText(question, styleOf({ columns: 200 }));
-    for (const line of usage) assert.ok(text.includes(`\n    cdphone ${line}`), line);
+    const end = options.includes('target') ? ' [-t <browser>]' : '';
+    for (const line of usage) assert.ok(text.includes(`\n    cdphone ${line}${end}\n`), line);
     for (const option of [...options, 'timeout', 'json']) {
       assert.match(text, new RegExp(`^    (-t, )?--${option}\\b.* {3}\\S+ `, 'm'), `${name} --${option}`);
     }
@@ -384,5 +396,11 @@ test('the help of a command gives its options with their meaning, and two exampl
       assert.equal(parseCli(args).command, name, example);
     }
   }
-  assert.match(helpText({ about: 'command', name: 'shot' }, styleOf()), /--no-preview/);
+  const helpOf = (name: CommandName) => (
+    helpText({ about: 'command', name }, styleOf({ columns: 200 })).replace(/\s+/g, ' ')
+  );
+  assert.match(helpOf('shot'), /--no-preview/);
+  // It is about browsers and not about phones, which can have several of them.
+  assert.match(helpOf('shot'), /-t, --target <browser> .*Not needed when a single browser is ready on the phones\./);
+  assert.match(helpOf('doctor'), /-t, --target <browser> Only check this browser, .*By default, all those of the/);
 });

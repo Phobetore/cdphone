@@ -47,11 +47,14 @@ type Definition = readonly [term: string, meaning: string];
 
 const widest = (terms: readonly Definition[]) => Math.max(...terms.map(([term]) => widthOf(term)));
 
+/** Whether there is room for a meaning beside terms of this width. */
+export const hasRoomBeside = (width: number, { columns }: Style) => columns - (4 + width + 3) >= MEANING_WIDTH;
+
 /** Gives each term with its meaning beside it, or below when there is no room. */
 export function definitions(terms: readonly Definition[], style: Style, width = widest(terms)): string[] {
   const { columns, bold, cyan } = style;
   const start = 4 + width + 3;
-  const isNarrow = columns - start < MEANING_WIDTH;
+  const isNarrow = !hasRoomBeside(width, style);
   return terms.flatMap(([term, meaning]) => {
     const names = wrapUsage(term, columns - 4).map((line, i) => (
       `    ${i === 0 ? line.replace(/^(?:cdphone |-\w, )?\S+/, bold) : line}`

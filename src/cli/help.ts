@@ -1,6 +1,6 @@
 import { version } from '../core/version.js';
-import { COMMANDS, COMMON, type CommandName, type Option, type Question } from './args.js';
-import { definitions, paragraph, TEXT_WIDTH } from './ui/layout.js';
+import { COMMANDS, COMMON, withTarget, type CommandName, type Option, type Question } from './args.js';
+import { definitions, hasRoomBeside, paragraph, TEXT_WIDTH } from './ui/layout.js';
 import type { Style } from './ui/style.js';
 import { widthOf, wrap } from './ui/text.js';
 
@@ -61,26 +61,28 @@ export const GUIDES: Record<CommandName, Guide> = {
   },
   up: {
     summary: 'Start the service in the background',
-    more: 'The commands about the page and the phones start it too, except doctor. Use this one to choose its options.',
+    more: 'It keeps the connection to the browsers between two commands. The commands about the page and the phones '
+      + 'start it too, except doctor. Use this one to choose its options.',
     examples: ['up', 'up --serve site --no-android'],
   },
   down: {
-    summary: 'Stop it, and give the phones back as they were',
+    summary: 'Stop the service, and give the phones back as they were',
     examples: ['down', 'down --timeout 90s'],
   },
   status: {
-    summary: 'Show whether it runs, and what it has found',
+    summary: 'Show whether the service runs, and what it has found',
     examples: ['status', 'status --json'],
   },
 };
 
 type KnownOption = Exclude<Option, 'help' | 'version'>;
+type Meaning = [form: string, meaning: string];
 
-const OPTIONS: Record<KnownOption, [form: string, meaning: string]> = {
+const OPTIONS: Record<KnownOption, Meaning> = {
   target: [
-    '-t, --target <id|alias|serial>',
-    'The browser to use, as "cdphone devices" names it: local is this computer. Not needed when only one phone is '
-      + 'ready.',
+    '-t, --target <browser>',
+    'The browser to use, as "cdphone devices" names it: local is this computer. Not needed when a single browser is '
+      + 'ready on the phones.',
   ],
   serve: ['--serve <dir>', 'A directory whose files the browsers can load, from http://localhost:4780/ by default.'],
   foreground: ['--foreground', 'Keep the service in this terminal, until Ctrl+C.'],
@@ -100,11 +102,19 @@ const OPTIONS: Record<KnownOption, [form: string, meaning: string]> = {
   json: ['--json', 'Print one line of JSON, as when the output is not a terminal.'],
 };
 
+/** The only command that can do without it whatever is open on the phones. */
+const DOCTOR_TARGET: Meaning = [
+  OPTIONS.target[0],
+  'Only check this browser, as "cdphone devices" names it: local is this computer. By default, all those of the '
+    + 'phones.',
+];
+
 /** The answer to a request for help, in a terminal. */
 export function helpText(question: Question, style: Style): string {
   switch (question.about) {
     case 'version': return version;
-    case 'start': return ['', ...introduction(style), '', ...shortList(style), '', ...closing(style), ''].join('\n');
+    case 'start':
+      return ['', ...introduction(style), '', ...shortList(style), '', ...closing(style), ''].join('\n');
     case 'everything':
       return ['', ...introduction(style), ...longList(style), '', ...closing(style), ''].join('\n');
     case 'command': return ['', ...aboutCommand(question.name, style), ''].join('\n');
@@ -112,24 +122,23 @@ export function helpText(question: Question, style: Style): string {
 }
 
 function introduction(style: Style): string[] {
-  const { columns, bold, dim, cyan } = style;
-  const examples = [
-    ['cdphone open https://example.com', ''],
-    ['cdphone shot', ''],
-    ['cdphone eval "document.title" -t local', 'on this computer, without a phone'],
-  ] as const;
-  const width = Math.max(...examples.map(([command]) => command.length));
   return [
     ...title(style),
     '',
-    `  ${bold('Try')}`,
-    ...examples.map(([command, note]) => {
-      const line = `    ${cyan(command)}`;
-      if (!note) return line;
-      const isWide = 4 + width + 3 + note.length < columns;
-      return isWide ? `${line}   ${dim(note)}` : `${line}\n      ${dim(note)}`;
-    }),
+    `  ${style.bold('Try')}`,
+    `    ${style.cyan('cdphone open https://example.com')}`,
+    `    ${style.cyan('cdphone shot')}`,
+    // The browser of this computer starts on an empty page: only "open" has something to show there.
+    ...withNote('    ', 'cdphone open https://example.com -t local', '   ', 'on this computer, without a phone', style),
   ];
+}
+
+/** A command, then what to know about it, below when there is no room. */
+function withNote(margin: string, command: string, gap: string, note: string, style: Style): string[] {
+  const { columns, dim, cyan } = style;
+  const line = margin + cyan(command);
+  const whole = line + gap + dim(note);
+  return widthOf(whole) <= columns ? [whole] : [line, ...paragraph(note, columns, margin.length + 2).map(dim)];
 }
 
 /** A phone with a prompt on its screen, next to the name. */
@@ -158,22 +167,30 @@ function shortList({ columns, bold }: Style): string[] {
 
 function longList(style: Style): string[] {
   const { bold } = style;
-  const usages = GROUPS.flatMap(({ names }) => names.flatMap((name) => COMMANDS[name].usage));
+  const names = GROUPS.flatMap((group) => group.names);
+  const usages = names.flatMap((name) => COMMANDS[name].usage);
   // The few that are longer have their explanation below.
-  const width = Math.max(...usages.map(widthOf).filter((usage) => usage <= 48));
+  const usageWidth = Math.max(...usages.map(widthOf).filter((usage) => usage <= 48));
+  // Otherwise, the list would be too long to be read at once, and each command gives its usage in its own help.
+  const hasUsages = hasRoomBeside(usageWidth, style);
+  const nameWidth = Math.max(...names.map(widthOf));
   const list = GROUPS.flatMap((group) => [
     '',
     `  ${bold(group.title)}`,
     ...group.names.flatMap((name) => {
-      const { usage } = COMMANDS[name];
-      return definitions(usage.map((line, i) => [line, i === 0 ? GUIDES[name].summary : '']), style, width);
+      const { summary } = GUIDES[name];
+      if (!hasUsages) return definitions([[name, summary]], style, nameWidth);
+      return definitions(COMMANDS[name].usage.map((line, i) => [line, i === 0 ? summary : '']), style, usageWidth);
     }),
   ]);
-  const options: [string, string][] = [
-    ...(['target', ...COMMON] as KnownOption[]).map((option) => OPTIONS[option]),
+  const [target, meaning] = OPTIONS.target;
+  const options: Meaning[] = [
+    [target, `${meaning} It goes with doctor and the commands about the page.`],
+    ...(COMMON as KnownOption[]).map((option) => OPTIONS[option]),
     ['-h, --help', 'Explain a command, or all of them.'],
     ['--version', 'Print the version of cdphone.'],
   ];
+  const width = hasUsages ? usageWidth : Math.max(...options.map(([form]) => widthOf(form)));
   return [
     ...list,
     '',
@@ -188,8 +205,8 @@ function longList(style: Style): string[] {
   ];
 }
 
-function closing({ dim, cyan }: Style): string[] {
-  return [`  ${cyan('cdphone <command> --help')} ${dim('tells more about one of them.')}`];
+function closing(style: Style): string[] {
+  return withNote('  ', 'cdphone <command> --help', ' ', 'tells more about one of them.', style);
 }
 
 function aboutCommand(name: CommandName, style: Style): string[] {
@@ -203,10 +220,12 @@ function aboutCommand(name: CommandName, style: Style): string[] {
     ...paragraph(more ? `${summary}. ${more}` : `${summary}.`, columns, 2),
     '',
     `  ${bold('Usage')}`,
-    ...definitions(usage.map((line) => [`cdphone ${line}`, '']), style),
+    ...definitions(usage.map((line) => [`cdphone ${withTarget(line)}`, '']), style),
     '',
     `  ${bold('Options')}`,
-    ...definitions(known.map((option) => OPTIONS[option]), style),
+    ...definitions(known.map((option) => (
+      name === 'doctor' && option === 'target' ? DOCTOR_TARGET : OPTIONS[option]
+    )), style),
     '',
     `  ${bold('Examples')}`,
     ...examples.map((example) => `    ${cyan(`cdphone ${example}`)}`),

@@ -216,7 +216,7 @@ test('adb missing → adb red with the install command, later device checks skip
   const { red, skipped, exitCode, of } = await examine({}, { adb: null, call });
   assert.deepEqual([red, exitCode], [['adb'], 3]);
   assert.deepEqual(skipped, [...PHONE_IDS.slice(1), ...PAGE_IDS]);
-  assert.match(of('adb').hint ?? '', /(winget install|brew install|apt install).*--target local\./);
+  assert.match(of('adb').hint ?? '', /(winget install|brew install|apt install).*"cdphone doctor -t local"\.$/);
   assert.match(of('devices').detail, /adb/);
 
   const adbPath = join('tools', 'adb.exe');
@@ -230,10 +230,10 @@ test('no phone → devices red', async () => {
   assert.deepEqual(skipped, [...PHONE_IDS.slice(2), 'ports', ...PAGE_IDS]);
   assert.match(of('devices').hint ?? '', /data cable.*USB debugging/);
   assert.equal(/USB driver/.test(of('devices').hint ?? ''), process.platform === 'win32');
-  assert.match(of('devices').hint ?? '', /--target local\./);
+  assert.match(of('devices').hint ?? '', /"cdphone doctor -t local"\.$/);
   for (const [local, target] of [
-    [{ backends: ['swiftshader'] }, /--target local\./], [{ backends: [] }, /^(?!.*--target)/],
-    [{ enabled: false }, /^(?!.*--target)/],
+    [{ backends: ['swiftshader'] }, /"cdphone doctor -t local"\.$/], [{ backends: [] }, /^(?!.*-t local)/],
+    [{ enabled: false }, /^(?!.*-t local)/],
   ] as const) {
     const other = await examine({}, { ...fakeService({ devices: [[PC]] }), config: { local: { ...local } as {} } });
     assert.match(other.of('devices').hint ?? '', target);
@@ -445,7 +445,7 @@ test('a WebView open next to the browser of a phone is only checked when it is n
       };
       const { ok: passed, exitCode, of } = await examine({}, setting);
       assert.deepEqual([passed, exitCode], [IDS, 0]);
-      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PHONE}\\. .*--target.*${WEBVIEW}`));
+      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PHONE}\\. .*-t.*${WEBVIEW}`));
       assert.ok(!of('serve_reachable').detail.includes(WEBVIEW), of('serve_reachable').detail);
 
       const named = await examine({}, { ...setting, target: WEBVIEW });
