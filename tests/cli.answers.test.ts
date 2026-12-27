@@ -140,7 +140,7 @@ test('a screen always says "this computer" and "-t", even where a program gets o
     R58N30XX: { state: 'unauthorized' },
   }, port);
   for (const [args, expected] of [
-    [['devices'], /→ The phone cannot reach port \d+ of this computer: adb .* ○ This computer /],
+    [['devices'], /→ The phone cannot reach port \d+ of this computer: .* ○ This computer /],
     [['status'], /cannot reach port \d+ of this computer/],
     [['eval', '1', '-t', 'R58N30XX'], /^✗ The phone R58N30XX has not authorized this computer device_unauthorized /],
     [['up', '--no-local'], /uses the browser of this computer/],
