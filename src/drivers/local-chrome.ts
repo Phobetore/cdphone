@@ -166,10 +166,11 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   // Read before kill, which itself makes the process stop.
   const cause = failure ?? end;
   await kill();
-  const details = { stderr: log.trim() };
   if (lacksSandbox) {
-    throw didNotStart(opts.chromePath, 'this system does not let it use its sandbox', { details, hint: SANDBOX_HINT });
+    // Without the log, where Chromium advises to go without the sandbox.
+    throw didNotStart(opts.chromePath, 'this system does not let it use its sandbox', { hint: SANDBOX_HINT });
   }
+  const details = { stderr: log.trim() };
   if (cause !== undefined) throw didNotStart(opts.chromePath, cause, { details });
   throw new ToolError('timeout', `${opts.chromePath} did not open its debugging port within ${opts.timeoutMs} ms`, {
     hint: 'Check that this program is a Chromium-based browser, or allow more time.',
@@ -258,7 +259,7 @@ function withoutCores<T>(start: () => T): T {
   }
 }
 
-function didNotStart(chromePath: string, cause: string, more?: { details: { stderr: string }; hint?: string }) {
+function didNotStart(chromePath: string, cause: string, more?: { details?: { stderr: string }; hint?: string }) {
   return new ToolError('chrome_not_found', `${chromePath} did not start as a browser: ${cause}`, more);
 }
 

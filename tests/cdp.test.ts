@@ -362,7 +362,7 @@ test('a browser that has no usable sandbox says how to get one, and not how to d
       await assert.rejects(launch, (e: ToolError) => {
         assert.match(e.hint, /Install Chrome .*https:\/\/www\.google\.com\/chrome\/.* https:\/\/chromium\.google/);
         assert.match(e.hint, /cdphone down.*cdphone up/);
-        assert.doesNotMatch(e.message + e.hint, /no-sandbox/);
+        assert.doesNotMatch(JSON.stringify(e.toBody()), /no-sandbox/);
         return failsWith('chrome_not_found', /^\/opt\/chromium\/chrome did not start as a browser: .*sandbox$/)(e);
       });
     });
