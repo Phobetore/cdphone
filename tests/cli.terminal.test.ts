@@ -16,8 +16,8 @@ import { png } from './helpers/png.js';
 const HIDE_CURSOR = '\u001b[?25l';
 const SHOW_CURSOR = '\u001b[?25h';
 const ERASED = `\r\u001b[K${SHOW_CURSOR}`;
-/** What stays visible: on a busy PC, any command can last long enough to say what it does. */
-const visible = (stderr: string) => stderr.split(ERASED).at(-1)!;
+/** What stays visible: on a busy PC, any command can last long enough to say what it does, even several times. */
+const visible = (stderr: string) => stderr.replace(/\u001b\[\?25l[^]*?\r\u001b\[K\u001b\[\?25h/g, '');
 
 const id = 'R5CT1234:chrome';
 const target = {
@@ -85,6 +85,12 @@ test('a program gets the same output with --json in a terminal, and with FORCE_C
     }
     assert.equal(forced.stderr, stderr);
   }
+});
+
+test('only the waits are left out of what stays visible', () => {
+  const waiting = (what: string) => `${HIDE_CURSOR}\r⠋ ${what}\u001b[K\r⠙ ${what}\u001b[K${ERASED}`;
+  assert.equal(visible(`${waiting('Starting')}Started.\n${waiting('Looking')}`), 'Started.\n');
+  assert.equal(visible('Started.\n'), 'Started.\n');
 });
 
 test('in a terminal, a result says where the command took place', async (t) => {
