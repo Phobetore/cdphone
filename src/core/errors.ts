@@ -4,7 +4,7 @@ export type ErrorCode =
   | 'bad_usage' | 'config_invalid'
   | 'adb_not_found' | 'chrome_not_found' | 'service_not_running' | 'port_in_use'
   | 'no_device' | 'device_unauthorized' | 'device_offline' | 'device_locked'
-  | 'browser_not_running' | 'target_not_found' | 'target_ambiguous'
+  | 'device_port_unavailable' | 'browser_not_running' | 'target_not_found' | 'target_ambiguous'
   | 'timeout'
   | 'page_exception' | 'page_crashed' | 'navigation_failed' | 'webgl_context_lost'
   | 'unsupported_on_target' | 'trial_failed' | 'internal';
@@ -71,6 +71,10 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   device_locked: {
     exitCode: 4,
     hint: 'Unlock the phone, then run the command again.',
+  },
+  device_port_unavailable: {
+    exitCode: 4,
+    hint: 'Free this port on the phone, or use another one.',
   },
   browser_not_running: {
     exitCode: 4,

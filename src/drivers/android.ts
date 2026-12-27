@@ -232,7 +232,11 @@ class AndroidDriver implements Driver {
 
   #phoneOf(serial: string): Phone {
     const phone = this.#phones.get(serial) ?? newPhone(serial, new ReversePorts({
-      adb: this.#adb, serial, now: this.#now, save: () => this.#saveReverses(),
+      adb: this.#adb,
+      serial,
+      isForAll: (port) => this.#routes.has(port),
+      now: this.#now,
+      save: () => this.#saveReverses(),
     }));
     this.#phones.set(serial, phone);
     return phone;

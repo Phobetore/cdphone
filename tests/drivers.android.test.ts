@@ -396,6 +396,25 @@ test('a phone that refuses a port added later says so at the next look', async (
   assert.equal(fake.reverses.size, 0);
 });
 
+test('a port that comes from the configuration is refused with the key to change there', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, driver } = setUp({ [SERIAL]: { sockets, takenPorts: [3000, 4780] } }, { reversePorts: [4780] });
+  for (const port of [80, 3000, 3001]) await driver.reverse?.(port, port + 40_000);
+  fake.reverses.add(`${SERIAL} tcp:3001 tcp:9000`);
+  const { devices: [device] } = await driver.scan();
+  const [served, ...configured] = device!.hint!.split(/(?<=\.) (?=The phone cannot reach)/);
+  assert.match(served!, /port 4780 .* set serve\.port to another port in cdphone\.config\.json/);
+  assert.deepEqual(configured.map((hint) => /port (\d+) of/.exec(hint)?.[1]), ['80', '3000', '3001']);
+  for (const hint of configured) {
+    assert.match(hint, /another port, change it in android\.reversePorts .* "cdphone down" and "cdphone up"\.$/);
+  }
+
+  // The page of another port has nothing to do with the configuration.
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  await assert.rejects(handle.reverse!(443, 51_000), { hint: /start the server on another port\.$/ });
+  await assert.rejects(handle.reverse!(80, 51_000), { hint: /android\.reversePorts/ });
+});
+
 test('the setting is saved before it is changed', async () => {
   const fake = new FakeAdb({ [SERIAL]: { stayOn: '1' } });
   const valuesWhenSaved: (string | undefined)[] = [];
@@ -713,7 +732,8 @@ test('a port that the phone refuses is named with what to do, and only prevents 
     (await driver.acquire(`${SERIAL}:chrome`)).reverse!(port, hostPort)
   );
   const refusal = (port: number, message: RegExp, hint: RegExp) => (e: ToolError) => {
-    failsWith('port_in_use', new RegExp(`^The phone cannot reach port ${port} of this PC: ${message.source}`))(e);
+    const pattern = new RegExp(`^The phone cannot reach port ${port} of this PC: ${message.source}`);
+    failsWith('device_port_unavailable', pattern)(e);
     assert.match(e.hint, hint);
     return true;
   };
@@ -758,7 +778,7 @@ test('a port that another tool makes lead elsewhere is an error, and stays as it
   assert.match(status?.hint ?? '', /port 4780 of this PC: another tool .* lead to tcp:9000/);
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   await assert.rejects(handle.reverse!(5173, 51_000), (e: ToolError) => {
-    failsWith('port_in_use', /port 5173 of this PC: another tool .* lead to tcp:8080/)(e);
+    failsWith('device_port_unavailable', /port 5173 of this PC: another tool .* lead to tcp:8080/)(e);
     assert.ok(e.hint.includes(`"adb -s ${SERIAL} reverse --remove tcp:5173"`), e.hint);
     return true;
   });

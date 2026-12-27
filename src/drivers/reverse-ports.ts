@@ -6,6 +6,8 @@ const RETRY_DELAY_MS = 10_000;
 interface Options {
   adb: Adb;
   serial: string;
+  /** Whether every phone needs this port, and not only this one. */
+  isForAll: (port: number) => boolean;
   now: () => number;
   /** Called when "opened" has changed. Never rejects. */
   save: () => Promise<void>;
@@ -54,7 +56,7 @@ export class ReversePorts {
         if (isOutOfReach(error)) throw error;
         // The phone can still open the pages that are not on this PC.
         for (const [port, hostPort] of wanted) {
-          outcomes.set(port, refused(port, hostPort, error));
+          outcomes.set(port, refused(port, this.#useAnother(port, hostPort), error));
         }
         return outcomes;
       }
@@ -129,16 +131,16 @@ export class ReversePorts {
         if (isOutOfReach(error)) throw error;
         this.#opened.delete(port);
         await save();
-        if (!error.message.includes('cannot rebind')) return refused(port, hostPort, error);
+        if (!error.message.includes('cannot rebind')) return refused(port, this.#useAnother(port, hostPort), error);
         // Opened just now by another tool, or by cdphone when the same phone is connected by USB and over Wi-Fi.
         to = (await this.#list()).get(port);
-        if (to === undefined) return refused(port, hostPort, error);
+        if (to === undefined) return refused(port, this.#useAnother(port, hostPort), error);
       }
     }
     const expected = this.#opened.get(port) ?? hostPort;
     if (to === `tcp:${expected}`) return expected;
     if (this.#opened.delete(port)) await save();
-    return to === `tcp:${port}` ? port : leadsElsewhere(port, hostPort, to, serial);
+    return to === `tcp:${port}` ? port : leadsElsewhere(port, this.#useAnother(port, hostPort), to, serial);
   }
 
   /** Closes these ports, except those that lead elsewhere by now. */
@@ -154,6 +156,18 @@ export class ReversePorts {
     }
     await save();
   }
+
+  /**
+   * A port that leads to itself is that of the files that cdphone serves. The others are those of the user's servers,
+   * and come from android.reversePorts when they are for every phone.
+   */
+  #useAnother(port: number, hostPort: number): string {
+    const restart = 'then run "cdphone down" and "cdphone up".';
+    if (port === hostPort) return `set serve.port to another port in cdphone.config.json, ${restart}`;
+    const change = 'start the server on another port';
+    if (!this.opts.isForAll(port)) return `${change}.`;
+    return `${change}, change it in android.reversePorts of cdphone.config.json too, ${restart}`;
+  }
 }
 
 /** The command that closes a port of the phone, for the user to type. */
@@ -168,25 +182,21 @@ function isOutOfReach({ code }: ToolError): boolean {
 
 const problemWith = (port: number) => `The phone cannot reach port ${port} of this PC`;
 
-/** A port that leads to itself is that of the files that cdphone serves. The others are those of the user's servers. */
-const useAnother = (port: number, hostPort: number) => (port === hostPort
-  ? 'set serve.port to another port in cdphone.config.json, then run "cdphone down" and "cdphone up".'
-  : 'start the server on another port.');
-
-function refused(port: number, hostPort: number, error: ToolError): ToolError {
+/** "useAnother" is the end of the advice, for a port that cannot be freed. */
+function refused(port: number, useAnother: string, error: ToolError): ToolError {
   const { code, message, retryable, details } = error;
   if (code !== 'port_in_use') return new ToolError(code, `${problemWith(port)}: ${message}`, error);
   const [reason, hint] = /permission denied/i.test(message)
     ? [`Android does not let adb open port ${port}`, 'Only the ports from 1024 up can be used there: ']
     : ['this port is already in use on the phone', 'Close the application of the phone that uses it, or '];
-  return new ToolError(code, `${problemWith(port)}: ${reason}`, {
-    hint: hint + useAnother(port, hostPort), retryable, details,
+  return new ToolError('device_port_unavailable', `${problemWith(port)}: ${reason}`, {
+    hint: hint + useAnother, retryable, details,
   });
 }
 
-function leadsElsewhere(port: number, hostPort: number, to: string, serial: string): ToolError {
+function leadsElsewhere(port: number, useAnother: string, to: string, serial: string): ToolError {
   const reason = `another tool makes port ${port} of the phone lead to ${to}`;
-  return new ToolError('port_in_use', `${problemWith(port)}: ${reason}`, {
-    hint: `If nothing needs it any more, run "${removalOf(serial, port)}". Or ${useAnother(port, hostPort)}`,
+  return new ToolError('device_port_unavailable', `${problemWith(port)}: ${reason}`, {
+    hint: `If nothing needs it any more, run "${removalOf(serial, port)}". Or ${useAnother}`,
   });
 }

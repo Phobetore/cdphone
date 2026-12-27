@@ -335,7 +335,7 @@ test('a port that the phone refuses is told before its page is asked for', async
     [`http://localhost:${port}/`, port], ['http://localhost/', 80], ['https://localhost/', 443],
   ]) {
     const { code, message, hint } = await failure('open', { url, timeoutMs });
-    assert.equal(code, 'port_in_use');
+    assert.equal(code, 'device_port_unavailable');
     assert.match(message, new RegExp(`port ${asked} of this PC`));
     assert.match(hint, /another port/);
   }
