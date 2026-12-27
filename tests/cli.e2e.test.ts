@@ -1059,6 +1059,49 @@ test('open does not serve the home directory unless it is named, and says how to
   assert.equal((await call('eval', 'fetch("/.ssh/id").then((r) => r.text())', '-t', 'local')).data.value, 'SECRET');
 });
 
+test('open a file of the home directory waits for a service that starts or is slow, not for a dead one', async (t) => {
+  const { home, dir, answer, failure, pretend } = await newProject(t);
+  setEnv(t, { HOME: dir, USERPROFILE: dir });
+  const page = writePage(dir, '.', 'at home');
+  let delayMs = 0;
+  // A service that was told to serve this directory.
+  const site = await serve(t, {
+    '/v1/status': (_req, res) => {
+      setTimeout(() => res.end(JSON.stringify({ ok: true, data: { serve: { dir, port: 1 }, drivers: [] } })), delayMs);
+    },
+    '/v1/open': (_req, res) => { res.end(JSON.stringify({ ok: true, data: { url: 'x', status: 200 } })); },
+  });
+  const opens = async (...args: string[]) => {
+    const { envelope } = await answer('open', page, ...args);
+    assert.ok(envelope.ok, JSON.stringify(envelope));
+  };
+
+  // As long as this process has the lock, a service is starting.
+  const starter = idleProcess(t);
+  mkdirSync(home);
+  const lock = join(home, 'starting.lock');
+  writeFileSync(lock, String(starter.pid));
+  await Promise.all([opens(), sleep(1500).then(() => {
+    pretend(site);
+    rmSync(lock);
+  })]);
+
+  // Longer than the service usually takes to say what it serves.
+  delayMs = 3000;
+  await opens();
+  const late = await failure('open', page, '--timeout', '1s');
+  assert.deepEqual([late.code, late.exitCode], ['timeout', 5]);
+  assert.match(late.hint, /--timeout.*cdphone down/);
+
+  rmSync(join(home, 'state.json'));
+  writeFileSync(lock, String(starter.pid));
+  starter.end();
+  assert.ok(await stopsWithin(starter.pid, timeoutMs));
+  const started = Date.now();
+  assert.match((await failure('open', page)).message, /^No directory is served/);
+  assert.ok(Date.now() - started < 10_000);
+});
+
 test('a page opened without naming its directory cannot read what is hidden beside it', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { dir, call, failure } = await newProject(t);

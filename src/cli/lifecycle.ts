@@ -103,6 +103,21 @@ export async function findOrStart(
   }
 }
 
+/** What the running service says of itself, or undefined if there is none. Waits for one that is starting. */
+export async function findRunning(timeoutMs: number): Promise<ServiceStatus | undefined> {
+  const budget = new Budget('Waiting for the answer of the service', timeoutMs, {
+    hint: 'Allow more time with --timeout. If this goes on, run "cdphone down", then this command again.',
+  });
+  const lock = join(stateDir(), LOCK_FILE);
+  for (;;) {
+    // Looked at before the service: a start that ends in between has written its state by then.
+    const isStarting = await stateOf(lock) === 'held';
+    const running = await findService(budget);
+    if (running || !isStarting) return running;
+    await sleep(Math.min(POLL_MS, budget.left));
+  }
+}
+
 interface Stopped { wasRunning: boolean; warnings?: string[] }
 
 /**

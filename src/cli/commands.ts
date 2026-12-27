@@ -9,7 +9,7 @@ import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
 import type { ServiceStatus } from '../service/server.js';
 import type { Flags, Parsed } from './args.js';
-import { findOrStart, leftOut, startBudget } from './lifecycle.js';
+import { findOrStart, findRunning, leftOut, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
 
 export interface Output {
@@ -42,7 +42,7 @@ export async function runOnService(
   switch (command) {
     case 'open':
       return isFile(first)
-        ? openFile(resolve(first), config, argv, (place) => open(place, flags, ask, out))
+        ? openFile(resolve(first), config, flags, argv, (place) => open(place, flags, ask, out))
         : open({ url: checkAddress(first) }, flags, ask, out);
     case 'eval':
       return ask({
@@ -116,13 +116,14 @@ async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Outpu
 async function openFile(
   file: string,
   config: Config,
+  { timeoutMs = config.timeouts.upMs }: Flags,
   argv: string[],
   send: (place: Place) => Promise<Envelope<unknown>>,
 ): Promise<Envelope<unknown>> {
   const { serve } = config;
   const folder = folderOf(file);
   if (serve.dir === null && !isTooWide(folder)) Object.assign(serve, { dir: folder, isImplicit: true });
-  if (serve.dir === null && !await findStatus()) {
+  if (serve.dir === null && !await findRunning(timeoutMs)) {
     // A service would have nothing to serve.
     throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
       hint: adviseToServe(file, config, argv),
@@ -130,7 +131,8 @@ async function openFile(
   }
   const answer = await send(serve.dir === null ? { file } : { file, serve });
   if (answer.ok || !isNotServed(answer.error.details)) return answer;
-  return { ...answer, error: { ...answer.error, hint: adviseToServe(file, config, argv, await findStatus()) } };
+  const running = await findRunning(timeoutMs).catch(() => undefined);
+  return { ...answer, error: { ...answer.error, hint: adviseToServe(file, config, argv, running) } };
 }
 
 /** The commands to type for this file to be served, with the options of the service that runs, if any. */
@@ -148,12 +150,6 @@ function adviseToServe(file: string, config: Config, argv: string[], running?: S
       + 'Or, to serve it all anyway, run these commands:'
     : 'Run these commands:';
   return [title, ...commands.map((args) => commandLine(args))].join('\n  ');
-}
-
-/** What the running service says of itself, or undefined when none answers. */
-async function findStatus(): Promise<ServiceStatus | undefined> {
-  const answer = await callService<ServiceStatus>('status', {}, { timeoutMs: ANSWER_MARGIN_MS }).catch(() => undefined);
-  return answer?.ok ? answer.data : undefined;
 }
 
 function isNotServed(details: unknown): boolean {
