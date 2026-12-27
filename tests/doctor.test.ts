@@ -10,7 +10,7 @@ import { DEFAULTS, type Config, type DeepPartial } from '../src/core/config.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError, type ErrorBody } from '../src/core/errors.js';
 import { writePorts } from '../src/core/state.js';
-import { doctorExitCode, runDoctor, type CheckResult } from '../src/doctor/checks.js';
+import { doctorExitCode, runDoctor, type CheckResult, type DoctorContext } from '../src/doctor/checks.js';
 import type { DeviceStatus } from '../src/drivers/types.js';
 import { PageSession } from '../src/pages/page-session.js';
 import { callService } from '../src/service/client.js';
@@ -49,7 +49,7 @@ const idsOf = (results: CheckResult[]) => ({
   skipped: results.filter((check) => check.skipped).map(({ id }) => id),
 });
 
-interface Setting { adb?: Adb | null; call?: typeof callService; config?: DeepPartial<Config>; target?: string }
+interface Setting extends Partial<Omit<DoctorContext, 'config'>> { config?: DeepPartial<Config> }
 
 /** Runs the checks. Node stands for the browser of this PC, which only has to be a file here. */
 async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}, ...setting }: Setting = {}) {
@@ -138,6 +138,23 @@ async function openTabs(t: TestContext, base: string) {
     checkSame: () => until('the tabs have changed', (tabs) => tabs[0]?.id === front && tabs.length === length),
   };
 }
+
+test('each check is told when it starts, then with the result that is given at the end', async (t) => {
+  withoutService(t);
+  const started: string[] = [];
+  const told: CheckResult[] = [];
+  const { results } = await examine({ [SERIAL]: FINE }, {
+    onStart: (id) => {
+      assert.equal(told.length, started.length, 'one at a time');
+      started.push(id);
+    },
+    // A copy: nothing may be added to it afterwards.
+    onResult: (result) => { told.push(structuredClone(result)); },
+  });
+  assert.deepEqual(told.map(({ id }) => id), started);
+  assert.deepEqual([...started].sort(), [...IDS].sort());
+  for (const result of told) assert.deepEqual(result, resultOf(results, result.id));
+});
 
 test('everything fine → all ok, exit 0', async (t) => {
   const dir = tempDir(t);

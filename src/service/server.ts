@@ -14,7 +14,7 @@ import {
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
 import { createLocalDriver } from '../drivers/local.js';
-import type { Driver } from '../drivers/types.js';
+import type { DeviceStatus, Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
 import { startRelay, type Relay } from '../serve/relay.js';
 import { startStaticServer, type StaticServer } from '../serve/static.js';
@@ -43,6 +43,8 @@ export interface ServiceStatus {
   /** What it looks at, even when it finds nothing there. */
   drivers: Driver['name'][];
   targets: ListedTarget[];
+  /** As the last scan has found them. Only given to a client that asks for them. */
+  devices?: DeviceStatus[];
 }
 
 interface ServiceOptions {
@@ -168,7 +170,7 @@ class Service implements RunningService {
         isStopping: () => this.#isStopping,
         log,
       }),
-      status: async (): Promise<ServiceStatus> => ({
+      status: async ({ devices }): Promise<ServiceStatus> => ({
         version,
         pid: process.pid,
         startedAt: this.#startedAt,
@@ -176,6 +178,7 @@ class Service implements RunningService {
         serve: this.#served,
         drivers: [...new Set(drivers.map(({ name }) => name))],
         targets: listTargets(),
+        ...(devices === true && { devices: this.#registry.list().devices }),
       }),
       devices: async () => {
         await this.#refresh(REFRESH_LIMIT_MS);

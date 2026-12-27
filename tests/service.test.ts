@@ -151,6 +151,8 @@ test('status lists local:default with a gatewayPort', async (t) => {
   assert.deepEqual(devices.map(({ serial, state }: { serial: string; state: string }) => [serial, state]),
     [['local', 'ready']]);
   assert.deepEqual(again, targets);
+  // Only on demand: the programs that read the status do not expect them.
+  assert.deepEqual((await call('status', { devices: true })).devices, devices);
 });
 
 test('open file → eval reads the page → shot is a PNG → console has the page log', async (t) => {

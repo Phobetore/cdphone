@@ -31,7 +31,7 @@ export interface CheckResult {
   hint?: string;
 }
 
-interface DoctorContext {
+export interface DoctorContext {
   config: Config;
   adb: Adb | null;
   call: typeof callService;
@@ -40,6 +40,9 @@ interface DoctorContext {
    * of the phones, or else of this PC. A WebView only counts when it is named, as for the other commands.
    */
   target?: string;
+  /** To follow the checks: called when each one starts, then with its result. */
+  onStart?(id: string): void;
+  onResult?(result: CheckResult): void;
 }
 
 /** What to say when all is well, or why there is nothing to check. A problem is thrown. */
@@ -131,7 +134,6 @@ class Examination {
     await this.#check('authorization', () => this.#checkAuthorization());
     await this.#check('screen', () => this.#checkScreens());
     await this.#check('browsers', () => this.#findBrowsers());
-    this.#noteBrowserOfPc();
     await this.#check('service', () => this.#askService());
     await this.#check('ports', () => this.#checkPorts());
     await this.#noteReversePorts();
@@ -142,7 +144,11 @@ class Examination {
   }
 
   async #check(id: CheckId, work: () => Promise<Outcome>): Promise<void> {
-    this.#results.set(id, { id, ...await this.#resultOf(id, work) });
+    this.ctx.onStart?.(id);
+    const result = { id, ...await this.#resultOf(id, work) };
+    this.#results.set(id, result);
+    if (id === 'browsers') this.#noteBrowserOfPc(result);
+    this.ctx.onResult?.(result);
   }
 
   async #resultOf(id: CheckId, work: () => Promise<Outcome>): Promise<Omit<CheckResult, 'id'>> {
@@ -241,10 +247,9 @@ class Examination {
   }
 
   /** Whatever the state of the phones: several browsers can be installed on this PC, and cdphone takes one of them. */
-  #noteBrowserOfPc(): void {
+  #noteBrowserOfPc(result: CheckResult): void {
     const { enabled, chromePath } = this.ctx.config.local;
     if (!enabled) return;
-    const result = this.#results.get('browsers')!;
     try {
       result.detail += `. On this PC, cdphone uses ${resolve(findChrome(chromePath))}`;
     } catch (e) {
