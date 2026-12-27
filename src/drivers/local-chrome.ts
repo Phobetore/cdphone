@@ -44,6 +44,12 @@ const REMOVE_RETRY_MS = 50;
 const SWEEP_LIMIT_MS = 10_000;
 const LOG_LENGTH = 4000;
 const CORE_FILTER = '/proc/self/coredump_filter';
+/** What Chromium writes on Linux before it aborts. */
+const NO_SANDBOX = 'No usable sandbox!';
+const SANDBOX_HINT = 'Some versions of Linux, such as the recent ones of Ubuntu, only allow this to browsers that they '
+  + 'know. Install Chrome from the package at https://www.google.com/chrome/, and remove CDPHONE_CHROME and '
+  + 'local.chromePath if they name another browser. Or allow this one, as explained at '
+  + `https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md. ${RESTART}`;
 
 export function findChrome(explicit?: string | null): string {
   if (explicit) {
@@ -106,7 +112,13 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   }
 
   let log = '';
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { log = (log + chunk).slice(-LOG_LENGTH); });
+  let lacksSandbox = false;
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    log += chunk;
+    // A long trace follows, which would push this line out of what is kept.
+    lacksSandbox ||= log.includes(NO_SANDBOX);
+    log = log.slice(-LOG_LENGTH);
+  });
   let failure: string | undefined;
   child.on('error', (e) => { failure = e.message; });
   // "close" comes after "exit", once the whole log has been read.
@@ -142,7 +154,10 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   const cause = failure;
   await kill();
   const details = { stderr: log.trim() };
-  if (cause !== undefined) throw didNotStart(opts.chromePath, cause, details);
+  if (lacksSandbox) {
+    throw didNotStart(opts.chromePath, 'this system does not let it use its sandbox', { details, hint: SANDBOX_HINT });
+  }
+  if (cause !== undefined) throw didNotStart(opts.chromePath, cause, { details });
   throw new ToolError('timeout', `${opts.chromePath} did not open its debugging port within ${opts.timeoutMs} ms`, {
     hint: 'Check that this program is a Chromium-based browser, or allow more time.',
     details,
@@ -223,8 +238,8 @@ function withoutCores<T>(start: () => T): T {
   }
 }
 
-function didNotStart(chromePath: string, cause: string, details?: { stderr: string }): ToolError {
-  return new ToolError('chrome_not_found', `${chromePath} did not start as a browser: ${cause}`, { details });
+function didNotStart(chromePath: string, cause: string, more?: { details: { stderr: string }; hint?: string }) {
+  return new ToolError('chrome_not_found', `${chromePath} did not start as a browser: ${cause}`, more);
 }
 
 async function stop(child: ChildProcess, exited: Promise<void>, profile: string): Promise<void> {

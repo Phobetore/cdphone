@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import childProcess, { type SpawnOptions } from 'node:child_process';
 import { pbkdf2 } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -333,6 +335,34 @@ test('launching a missing file rejects and leaves no profile', async (t) => {
     failsWith('chrome_not_found', /ENOENT/),
   );
   assert.deepEqual(readdirSync(profileRoot), []);
+});
+
+test('a browser that has no usable sandbox says how to get one, and not how to do without', async (t) => {
+  // What Chromium writes before it aborts. The trace that follows is longer than what is kept of the log.
+  const script = `
+    console.error('[1:1:1227/101112.131415:FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:128] '
+      + 'No usable sandbox! If you are running on Ubuntu 23.10+ or another Linux distro that has disabled unprivileged '
+      + 'user namespaces with AppArmor, see <address>. If you want to live dangerously, try using --no-sandbox.');
+    for (let i = 0; i < 100; i++) console.error('#' + i + ' 0x55d0c0ffee00 /opt/chromium/chrome+0x00123456');
+    process.exitCode = 1;`;
+  const { spawn } = childProcess;
+  const mock = t.mock.method(childProcess, 'spawn', (_path: string, _args: string[], options: SpawnOptions) => (
+    spawn(process.execPath, ['-e', script], options)
+  ));
+  syncBuiltinESMExports();
+  cleanUp(t, () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const launch = launchChrome({
+    chromePath: '/opt/chromium/chrome', headless: true, backend: 'default', timeoutMs, profileRoot: tempDir(t),
+  });
+  await assert.rejects(launch, (e: ToolError) => {
+    assert.match(e.hint, /Install Chrome .*https:\/\/www\.google\.com\/chrome\/.* https:\/\/chromium\.google/);
+    assert.match(e.hint, /cdphone down.*cdphone up/);
+    assert.doesNotMatch(e.message + e.hint, /no-sandbox/);
+    return failsWith('chrome_not_found', /^\/opt\/chromium\/chrome did not start as a browser: .*sandbox$/)(e);
+  });
 });
 
 test('a launch that runs out of time leaves no process and no profile', async (t) => {
