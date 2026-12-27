@@ -3,13 +3,17 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { parseCli, textAskedFor } from '../src/cli/args.js';
-import { commandLine, exitCodeOf, render, toJson } from '../src/cli/output.js';
+import { Misuse, parseCli, plainAnswer, questionIn } from '../src/cli/args.js';
+import { commandLine, exitCodeOf, toJson } from '../src/cli/output.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
 
 const meta = { startedAt: Date.now() };
-const terminal = { json: false, isTTY: true };
+
+const textAskedFor = (argv: string[]) => {
+  const question = questionIn(argv);
+  return question && plainAnswer(question);
+};
 
 const refuses = (argv: string[], message: RegExp, hint: RegExp) => assert.throws(() => parseCli(argv), (e: unknown) => {
   assert.ok(e instanceof ToolError, String(e));
@@ -57,6 +61,7 @@ test('the options of each command', () => {
     [['open', 'a.html', '--wait-for', 'window.done'], { waitFor: 'window.done' }],
     [['eval', '--file', 'a.js', '--no-await'], { file: 'a.js', noAwait: true }],
     [['shot', '--out', 'a.png', '--source', 'screen'], { out: 'a.png', source: 'screen' }],
+    [['shot', '--no-preview'], { noPreview: true }],
     [['console', '--since', '12', '--follow'], { since: 12, follow: true }],
     [['status'], {}],
     [['doctor'], {}],
@@ -101,6 +106,56 @@ test('no argument, --help, -h and help give three examples and the usage, and --
   for (const argv of [['help', 'launch'], ['launch', '--help']]) {
     assert.throws(() => textAskedFor(argv), (e: ToolError) => e.code === 'bad_usage' && /"launch"/.test(e.message));
   }
+});
+
+test('an empty command line asks for an introduction, and the others for all the help or that of a command', () => {
+  for (const [argv, question] of [
+    [[], { about: 'start' }], [['--help'], { about: 'everything' }], [['help'], { about: 'everything' }],
+    [['shot', '-h'], { about: 'command', name: 'shot' }], [['help', 'shot'], { about: 'command', name: 'shot' }],
+    [['--version'], { about: 'version' }], [['shot'], undefined],
+  ] as const) assert.deepEqual(questionIn([...argv]), question, argv.join(' '));
+});
+
+test('a mistyped command, option or gesture gets the nearest one, before the usage', () => {
+  const suggestion = (argv: string[]) => {
+    try {
+      parseCli(argv);
+    } catch (e) {
+      assert.ok(e instanceof ToolError);
+      assert.match(e.hint, /Usage:/, argv.join(' '));
+      return /^Did you mean "(.*)"\?\n/.exec(e.hint)?.[1];
+    }
+    assert.fail(argv.join(' '));
+  };
+  for (const [argv, expected] of [
+    [['sht'], 'shot'], [['conosle'], 'console'], [['devcies'], 'devices'], [['stat'], 'status'],
+    [['Open', 'x'], 'open'], [['pu'], 'up'], [['cons'], 'console'], [['evaluate'], 'eval'],
+    // What other tools call them.
+    [['screenshot'], 'shot'], [['logs'], 'console'], [['stop'], 'down'], [['tap', '1', '2'], 'touch tap'],
+    [['launch'], undefined], [['do'], undefined], [['update'], undefined], [['constructor'], undefined],
+    [['shot', '--no-previw'], '--no-preview'], [['open', 'x', '--tiemout', '5s'], '--timeout'],
+    [['eval', '1', '--traget', 'x'], '--target'], [['shot', '--output', 'a.png'], '--out'], [['--hlep'], '--help'],
+    // Only what this command takes.
+    [['status', '--folow'], undefined], [['status', '--verbose'], undefined], [['status', '-v'], undefined],
+    [['touch', 'tapp', '1', '2'], 'tap'], [['touch', 'press', '1', '2'], undefined], [['touch'], undefined],
+  ] as const) assert.equal(suggestion([...argv]), expected, argv.join(' '));
+});
+
+test('in a terminal, the hint of a mistake names the help rather than every usage', () => {
+  const hintOf = (argv: string[]) => {
+    try {
+      parseCli(argv);
+    } catch (e) {
+      assert.ok(e instanceof Misuse);
+      const { code, message, hint } = e.toShort();
+      assert.deepEqual([code, message], ['bad_usage', e.message]);
+      return hint;
+    }
+    assert.fail(argv.join(' '));
+  };
+  assert.equal(hintOf(['sht']), 'Did you mean "shot"?\n"cdphone --help" lists the commands.');
+  assert.equal(hintOf(['launch']), '"cdphone --help" lists the commands.');
+  assert.equal(hintOf(['down', 'now']), 'Usage: cdphone down\n"cdphone down --help" tells more.');
 });
 
 test('unknown command, missing argument, non-numeric coordinate → bad_usage with usage in hint', () => {
@@ -163,103 +218,13 @@ test('an option that is unknown, out of place or without a value is refused', ()
   assert.throws(() => parseCli(['up', '--serve', '--json']), (e: ToolError) => !e.message.includes('\n'));
 });
 
-test('render: non-TTY prints one JSON line ; --json forces JSON on a TTY', () => {
-  const answer = ok({ type: 'string', value: 'two\nlines' }, { target: 'local:default', startedAt: Date.now() });
-  const failure = fail(new ToolError('bad_usage', 'a\nb', { hint: 'c\nd' }), meta);
-  for (const envelope of [answer, failure]) {
-    for (const opts of [{ json: false, isTTY: false }, { json: true, isTTY: true }, { json: true, isTTY: false }]) {
-      const text = render('eval', envelope, opts);
-      assert.ok(!text.includes('\n'));
-      assert.deepEqual(JSON.parse(text), envelope);
-    }
-  }
-});
-
-test('render: TTY error shows code, message and hint', () => {
-  const error = new ToolError('device_locked', 'The phone R5CT1234 is locked', { hint: 'Unlock it.' });
-  assert.equal(render('eval', fail(error, meta), terminal), 'device_locked: The phone R5CT1234 is locked\nUnlock it.');
-});
-
-test('render: a TTY gets a value for eval, a path for shot, tables for status and devices', () => {
-  const show = (command: string, data: unknown) => render(command, ok(data, meta), terminal);
-  assert.equal(show('eval', { type: 'string', value: 'two\nlines' }), 'two\nlines');
-  assert.equal(show('eval', { type: 'number', value: 'NaN' }), 'NaN');
-  assert.equal(show('eval', { type: 'undefined', value: null }), 'undefined');
-  assert.equal(show('eval', { type: 'promise', value: null }), 'promise');
-  assert.equal(show('eval', { type: 'object', value: { a: [1] } }), JSON.stringify({ a: [1] }, null, 2));
-  assert.equal(show('shot', { path: '/tmp/a.png', width: 1, height: 2, bytes: 3 }), '/tmp/a.png');
-
-  const target = { driver: 'local', serial: 'local', browser: { slug: 'x', name: 'Chrome', version: '140.0' } };
-  const targets = [
-    { ...target, id: 'local:default', gatewayPort: 9222 },
-    { ...target, id: 'local:swiftshader', alias: 'cpu', gatewayPort: null },
-  ];
-  const status = {
-    version: '0.1.0', pid: 42, startedAt: '2026-01-02T03:04:05.000Z', controlPort: 5000,
-    serve: { dir: '/www', port: 4780 }, targets,
-  };
-  const table = [
-    'TARGET             ALIAS  BROWSER       PORT',
-    'local:default      -      Chrome 140.0  9222',
-    'local:swiftshader  cpu    Chrome 140.0  -',
-  ].join('\n');
-  for (const [command, data] of [['status', status], ['up', { ...status, alreadyRunning: true }]] as const) {
-    const text = show(command, data);
-    assert.ok(text.includes(table), text);
-    for (const part of ['0.1.0', '42', '/www', 'http://localhost:4780/']) assert.ok(text.includes(part), part);
-  }
-  assert.match(show('up', { ...status, alreadyRunning: true }), /already/);
-  assert.match(show('status', { ...status, targets: [] }), /cdphone devices/);
-
-  const text = show('devices', {
-    devices: [
-      { serial: 'local', label: 'This PC', driver: 'local', state: 'ready' },
-      { serial: 'R5CT1234', label: 'Pixel 7', driver: 'android', state: 'unauthorized', hint: 'Accept the request.' },
-    ],
-    targets,
-  });
-  assert.ok(text.includes(table), text);
-  assert.match(text, /^R5CT1234 +Pixel 7 +unauthorized$/m);
-  assert.match(text, /R5CT1234: Accept the request\./);
-});
-
-test('render: a TTY gets a line per check for doctor, with the hint below and a colour for the mark only', () => {
-  const checks = [
-    { id: 'node', ok: true, skipped: false, detail: 'Node.js 22.16.0' },
-    { id: 'authorization', ok: false, skipped: false, detail: 'ok\nR5CT:\u001b[32m x', hint: 'Unlock it.\nAccept.' },
-    { id: 'screen', ok: false, skipped: true, detail: 'Not checked' },
-  ];
-  const plain = [
-    'ok    node           Node.js 22.16.0',
-    'fail  authorization  ok R5CT:[32m x',
-    '      Unlock it. Accept.',
-    'skip  screen         Not checked',
-  ].join('\n');
-  const answer = ok({ checks }, meta);
-  assert.equal(render('doctor', answer, terminal), plain);
-  const coloured = plain.replace(/^ok/, '\u001b[32mok\u001b[39m').replace(/^fail/m, '\u001b[31mfail\u001b[39m');
-  assert.equal(render('doctor', answer, { ...terminal, hasColors: true }), coloured);
-  // Only the marks of this command: a page can say "ok" too.
-  const page = ok({ type: 'string', value: 'ok\nfail' }, meta);
-  assert.equal(render('eval', page, { ...terminal, hasColors: true }), 'ok\nfail');
-});
-
-test('render: what a page says cannot control the terminal', () => {
-  const text = '\u001b]0;title\u0007red\u001b[31m\r\u009b2J\ttab';
-  const entry = { seq: 1, ts: 0, kind: 'warning', text, url: 'http://localhost/a.js', line: 3 };
-  assert.equal(render('eval', ok({ type: 'string', value: text }, meta), terminal), ']0;titlered[31m2J\ttab');
-  const shown = render('console', ok({ entries: [entry], cursor: 1 }, meta), terminal);
-  assert.equal(shown, 'warning ]0;titlered[31m2J\ttab (http://localhost/a.js:3)');
-});
-
 test('toJson: no control character reaches the terminal, and the data stays the same', () => {
   const all = Array.from({ length: 0xa2 }, (_, code) => String.fromCharCode(code)).join('');
   const answer = ok({ type: 'string', value: `${all}é` }, meta);
-  for (const line of [render('eval', answer, { json: true, isTTY: true }), toJson(answer)]) {
-    assert.doesNotMatch(line, /\p{Cc}/u);
-    for (const escaped of ['~\\u007f\\u0080', '\\u009b']) assert.ok(line.includes(escaped), line);
-    assert.deepEqual(JSON.parse(line), answer);
-  }
+  const line = toJson(answer);
+  assert.doesNotMatch(line, /\p{Cc}/u);
+  for (const escaped of ['~\\u007f\\u0080', '\\u009b']) assert.ok(line.includes(escaped), line);
+  assert.deepEqual(JSON.parse(line), answer);
 });
 
 test('toJson: only ASCII comes out, and what it stands for stays the same', () => {

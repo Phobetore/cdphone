@@ -13,12 +13,16 @@ import { isRunning, stopsWithin, tempDir } from './system.js';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const MAIN = join(ROOT, 'dist', 'cli', 'main.js');
+const TERMINAL = new URL('terminal.js', import.meta.url).href;
 const RUN_LIMIT_MS = 90_000;
 
 // "npm test" does it once for the whole suite: a test must not replace these files while another one runs them.
 if (!existsSync(MAIN)) throw new Error('These tests run what users run. Run "npm run build" first.');
 
 export interface Result { code: number | null; stdout: string; stderr: string }
+
+/** What a command finds in place of its output and of its error output. */
+export interface FakeTerminal { columns?: number; colours?: number; streams?: ('stdout' | 'stderr')[] }
 
 /**
  * A directory where the commands run like those of a user, with a configuration that uses no fixed port and no adb, and
@@ -45,13 +49,25 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
   const startInto = (file: number, ...args: string[]) => (
     spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', file, 'pipe'] })
   );
-  const run = async (...args: string[]): Promise<Result> => {
-    const child = start(...args);
+  /** The same, with pipes that the command takes for a recent terminal. */
+  const startInTerminal = (terminal: FakeTerminal, ...args: string[]) => {
+    const { cwd, env } = options();
+    return spawn(process.execPath, ['--import', TERMINAL, MAIN, ...args], {
+      cwd,
+      env: { ...env, FAKE_TERMINAL: JSON.stringify(terminal), TERM: 'xterm-256color', LC_ALL: 'C.UTF-8' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  };
+  const resultOf = async (child: ReturnType<typeof start>, args: string[]): Promise<Result> => {
     // Also waits for the end of the output, which a service that inherited it would keep open.
     const ended = Promise.all([text(child.stdout), text(child.stderr), once(child, 'close')]);
     const [stdout, stderr, [code]] = await withTimeout(ended, RUN_LIMIT_MS, `cdphone ${args.join(' ')}`);
     return { stdout, stderr, code };
   };
+  const run = (...args: string[]) => resultOf(start(...args), args);
+  const runInTerminal = (terminal: FakeTerminal, ...args: string[]) => (
+    resultOf(startInTerminal(terminal, ...args), args)
+  );
   const answer = async (...args: string[]) => {
     const result = await run(...args);
     return { ...result, envelope: JSON.parse(result.stdout) as Envelope<any> };
@@ -97,5 +113,7 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
     }
     await sweepOrphanBrowsers(join(home, 'profiles'));
   });
-  return { home, dir, start, startInto, run, answer, call, failure, servicePid, pretend };
+  return {
+    home, dir, start, startInto, startInTerminal, run, runInTerminal, answer, call, failure, servicePid, pretend,
+  };
 }

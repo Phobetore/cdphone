@@ -2,6 +2,7 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { parseDuration } from '../core/config.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { version } from '../core/version.js';
+import { nearest } from './nearest.js';
 
 export interface Flags {
   target?: string;
@@ -17,6 +18,7 @@ export interface Flags {
   noAwait?: boolean;
   out?: string;
   source?: string;
+  noPreview?: boolean;
   since?: number;
   follow?: boolean;
   ms?: number;
@@ -39,6 +41,7 @@ const OPTIONS = {
   'no-await': { type: 'boolean' },
   out: { type: 'string' },
   source: { type: 'string' },
+  'no-preview': { type: 'boolean' },
   since: { type: 'string' },
   follow: { type: 'boolean' },
   ms: { type: 'string' },
@@ -46,11 +49,14 @@ const OPTIONS = {
   version: { type: 'boolean' },
 } as const satisfies ParseArgsConfig['options'];
 
-type Option = keyof typeof OPTIONS;
+export type Option = keyof typeof OPTIONS;
 
-const COMMON: Option[] = ['timeout', 'json'];
+export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'open' | 'eval' | 'shot' | 'console'
+  | 'info' | 'touch';
 
-const COMMANDS: Record<string, { usage: string[]; options: Option[] }> = {
+export const COMMON: Option[] = ['timeout', 'json'];
+
+export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] }> = {
   up: {
     usage: ['up [--serve <dir>] [--foreground] [--no-local] [--no-android]'],
     options: ['serve', 'foreground', 'no-local', 'no-android'],
@@ -61,7 +67,10 @@ const COMMANDS: Record<string, { usage: string[]; options: Option[] }> = {
   devices: { usage: ['devices'], options: [] },
   open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
   eval: { usage: ['eval <expr> | --file <script.js>  [--no-await]'], options: ['target', 'file', 'no-await'] },
-  shot: { usage: ['shot [--out <file.png>] [--source page|screen]'], options: ['target', 'out', 'source'] },
+  shot: {
+    usage: ['shot [--out <file.png>] [--source page|screen] [--no-preview]'],
+    options: ['target', 'out', 'source', 'no-preview'],
+  },
   console: { usage: ['console [--since <seq>] [--follow]'], options: ['target', 'since', 'follow'] },
   info: { usage: ['info'], options: ['target'] },
   touch: {
@@ -75,6 +84,13 @@ const COMMANDS: Record<string, { usage: string[]; options: Option[] }> = {
   },
 };
 
+/** What similar tools call these commands. */
+const OTHER_NAMES: Record<string, string> = {
+  start: 'up', stop: 'down', check: 'doctor', list: 'devices', ls: 'devices', goto: 'open', navigate: 'open',
+  exec: 'eval', js: 'eval', screenshot: 'shot', capture: 'shot', log: 'console', logs: 'console',
+  tap: 'touch tap', click: 'touch tap', swipe: 'touch swipe', pinch: 'touch pinch',
+};
+
 const EXAMPLES = `Examples:
   cdphone open https://example.com            opens this page on the phone
   cdphone shot                                saves an image of it
@@ -85,22 +101,46 @@ const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser,
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
 
-/** What to print instead of running a command: the usage, which also answers an empty command line, or the version. */
-export function textAskedFor(argv: string[]): string | undefined {
+/** A command line that makes no sense. Its hint gives the usage of the command, or of all of them. */
+export class Misuse extends ToolError {
+  constructor(message: string, private readonly usage?: string[], private readonly suggestion?: string) {
+    super('bad_usage', message, { hint: [...didYouMean(suggestion), usageText(usage)].join('\n') });
+  }
+
+  /** The same with a shorter hint, for a terminal that the usage of every command would fill. */
+  toShort(): ToolError {
+    const [command] = this.usage?.[0]?.split(' ') ?? [];
+    const more = command ? `"cdphone ${command} --help" tells more.` : '"cdphone --help" lists the commands.';
+    const hint = [...didYouMean(this.suggestion), ...(this.usage ? [usageText(this.usage)] : []), more].join('\n');
+    return new ToolError('bad_usage', this.message, { hint });
+  }
+}
+
+/** What to print instead of running a command. An empty command line asks for an introduction. */
+export type Question = { about: 'version' | 'everything' | 'start' } | { about: 'command'; name: CommandName };
+
+export function questionIn(argv: string[]): Question | undefined {
   const { values, positionals: [command, subject] } = split(argv);
-  if (values.version) return version;
+  if (values.version) return { about: 'version' };
+  if (argv.length === 0) return { about: 'start' };
   const isHelp = command === 'help';
-  if (!isHelp && !values.help && argv.length > 0) return undefined;
+  if (!isHelp && !values.help) return undefined;
   const name = isHelp ? subject : command;
-  if (name === undefined) return `${EXAMPLES}\n\n${usageText()}`;
-  const { usage, options } = commandNamed(name);
+  return name === undefined ? { about: 'everything' } : { about: 'command', name: commandNamed(name) };
+}
+
+/** The answer for whoever reads it without a terminal. */
+export function plainAnswer(question: Question): string {
+  if (question.about === 'version') return version;
+  if (question.about !== 'command') return `${EXAMPLES}\n\n${usageText()}`;
+  const { usage, options } = COMMANDS[question.name];
   return options.includes('target') ? `${usageText(usage)}\n${TARGET_HELP}` : usageText(usage);
 }
 
 export function parseCli(argv: string[]): Parsed {
   const { values, positionals: [command, ...positionals] } = split(argv);
   if (command === undefined) throw misused('No command was given');
-  const { usage, options } = commandNamed(command);
+  const { usage, options } = COMMANDS[commandNamed(command)];
   // Node takes the sign of "-t=local" for a part of the value.
   if (values.target?.startsWith('=')) values.target = values.target.slice(1);
 
@@ -128,21 +168,28 @@ export function parseCli(argv: string[]): Parsed {
   return { command, positionals, flags };
 }
 
-function commandNamed(name: string) {
-  if (!Object.hasOwn(COMMANDS, name)) throw misused(`There is no command "${name}"`);
-  return COMMANDS[name]!;
+function commandNamed(name: string): CommandName {
+  if (Object.hasOwn(COMMANDS, name)) return name as CommandName;
+  throw misused(`There is no command "${name}"`, undefined, nearest(name, Object.keys(COMMANDS), OTHER_NAMES));
 }
 
 function split(argv: string[]) {
   try {
     return parseArgs({ args: argv, options: OPTIONS, allowPositionals: true });
   } catch (e) {
-    const command = argv.find((arg) => Object.hasOwn(COMMANDS, arg)) ?? '';
+    const command = argv.find((arg): arg is CommandName => Object.hasOwn(COMMANDS, arg));
+    const lines = command && COMMANDS[command];
     // Some of these messages are on several lines.
     const message = toToolError(e).message.replace(/\s*\n\s*/g, ' ');
     // Node goes on with how to give a value that starts with a dash. Only a number or an expression can be one.
-    const isValue = /^Unknown option '-[^-]/.test(message) && ['eval', 'touch'].includes(command);
-    throw misused(isValue ? message : message.replace(/\. To specify a positional .*/, ''), COMMANDS[command]?.usage);
+    const isValue = /^Unknown option '-[^-]/.test(message) && (command === 'eval' || command === 'touch');
+    const [, unknown] = /^Unknown option '(--[\w-]+)/.exec(message) ?? [];
+    const known = [...lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS), 'help', 'version'];
+    throw misused(
+      isValue ? message : message.replace(/\. To specify a positional .*/, ''),
+      lines?.usage,
+      unknown && nearest(unknown, known.map((name) => `--${name}`)),
+    );
   }
 }
 
@@ -167,7 +214,10 @@ function checkArguments(command: string, args: string[], { file, ms }: Flags, us
 
 function checkGesture([kind = '', ...args]: string[], ms: number | undefined, usage: string[]): void {
   const line = usage.find((known) => known.startsWith(`touch ${kind} `));
-  if (!line) throw misused(kind ? `There is no gesture "${kind}"` : 'Give a gesture', usage);
+  if (!line) {
+    const known = usage.map((gesture) => gesture.split(' ')[1]!);
+    throw misused(kind ? `There is no gesture "${kind}"` : 'Give a gesture', usage, nearest(kind, known));
+  }
   const [places = '', duration] = line.replace(`touch ${kind} `, '').split(' --ms ');
   const names = places.split(' ');
   if (args.length !== names.length) throw misused(`"touch ${kind}" takes ${places}`, [line]);
@@ -181,9 +231,12 @@ function toNumber(name: string, text: string, format: RegExp, usage: string[]): 
   return Number(text);
 }
 
-/** Without the usage of a command, the hint gives that of all of them. */
-function misused(message: string, usage?: string[]): ToolError {
-  return new ToolError('bad_usage', message, { hint: usageText(usage) });
+function misused(message: string, usage?: string[], suggestion?: string): Misuse {
+  return new Misuse(message, usage, suggestion);
+}
+
+function didYouMean(suggestion: string | undefined): string[] {
+  return suggestion === undefined ? [] : [`Did you mean "${suggestion}"?`];
 }
 
 function usageText(usage?: string[]): string {

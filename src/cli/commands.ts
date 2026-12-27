@@ -12,13 +12,20 @@ import type { ServiceStatus } from '../service/server.js';
 import type { Flags, Parsed } from './args.js';
 import { findOrStart, findRunning, leftOut, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
+import type { Style } from './ui/style.js';
 
 export interface Output {
+  /** Set when the result is for someone to read in a terminal, and not for a program. */
+  readonly style: Style | undefined;
+  /** Whether "wait" can show anything. */
+  readonly canWait: boolean;
   /** Writes a line of the result. Gives false once nobody reads it any more. */
   print(line: string): Promise<boolean>;
   /** Writes something else than the result. */
   note(message: string): void;
   warn(message: string): void;
+  /** Says what is going on, until something is written. */
+  wait(what: string): void;
 }
 
 /** Sends the command to the service, and gives its answer. The limit can only shorten that of the command. */
@@ -28,6 +35,12 @@ type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
 const ANSWER_MARGIN_MS = 2000;
 const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
+
+/** What each command does, for whoever waits for it. */
+const ACTIVITIES: Record<string, string> = {
+  eval: 'Running the script', shot: 'Taking the image', console: 'Reading the console', touch: 'Touching the page',
+  info: 'Asking the device and its browser', devices: 'Looking for phones', status: 'Asking the service',
+};
 
 /**
  * Gives the answer of the service, or undefined when everything is printed already. Except for "status", starts the
@@ -40,8 +53,10 @@ export async function runOnService(
 ): Promise<Envelope<unknown> | undefined> {
   const config = await loadConfig(process.cwd());
   const budget = startBudget(config, flags.timeoutMs);
-  const ask = connect(command, flags, config, budget, out);
   const [first = ''] = positionals;
+  const activity = ACTIVITIES[command] ?? `Opening ${first}`;
+  const ask = connect(command, flags, config, budget, out, activity);
+  out.wait(activity);
   switch (command) {
     case 'open':
       return isFile(first)
@@ -66,7 +81,7 @@ export async function runOnService(
 }
 
 /** Gives the means to send this command to the service, which the first request starts if needed. */
-function connect(command: string, flags: Flags, config: Config, budget: Budget, out: Output): Ask {
+function connect(command: string, flags: Flags, config: Config, budget: Budget, out: Output, activity: string): Ask {
   const { timeouts, serve } = config;
   const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
   const send = async <T>(body: object | undefined, timeoutMs: number) => {
@@ -82,9 +97,13 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
     }
     return answer;
   };
-  const onStart = () => {
+  const describeService = () => {
     const served = serve.dir === null ? '' : `serves ${serve.dir} and `;
-    out.note(`Starting the service, which ${served}stays in the background until "cdphone down".`);
+    return `the service, which ${served}stays in the background until "cdphone down".`;
+  };
+  const onStart = () => {
+    if (out.canWait) out.wait('Starting the service');
+    else out.note(`Starting ${describeService()}`);
   };
   // When the service goes away between two requests, somebody has stopped it.
   let canStart = command !== 'status';
@@ -99,7 +118,9 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
     } catch (e) {
       if (!(e instanceof NoService)) throw e;
     }
-    await findOrStart(config, budget, { onStart });
+    const { data: { alreadyRunning } } = await findOrStart(config, budget, { onStart });
+    if (out.canWait && !alreadyRunning) out.note(`Started ${describeService()}`);
+    out.wait(activity);
     return send<T>(body, Math.min(timeoutMs, timeLeft(budget, flags)));
   };
 }
@@ -116,7 +137,8 @@ type Place = { file: string; serve?: Config['serve'] } | { url: string };
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
   const { note, ...answer } = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
   if (note) out.note(note);
-  if (answer.ok && (answer.data.status ?? 0) >= 400) {
+  // In a terminal, the result tells it well enough.
+  if (answer.ok && (answer.data.status ?? 0) >= 400 && !out.style) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
   }
   return answer;
@@ -244,6 +266,8 @@ async function follow(
 ): Promise<Envelope<unknown> | undefined> {
   const end = Date.now() + timeoutMs;
   let state: 'new' | 'following' | 'interrupted' = 'new';
+  // Only loaded for a terminal, like the other views: a program gets its result sooner without them.
+  const { entryLines } = out.style ? await import('./views/console.js') : {};
   for (;;) {
     const startedAt = Date.now();
     const answer = await ask<{ entries: ConsoleEntry[]; cursor: number }>({ since }, Math.max(1, end - startedAt))
@@ -255,8 +279,11 @@ async function follow(
         since = 0;
         continue;
       }
+      if (state === 'new' && out.canWait) out.note('Following the console. Ctrl+C to stop.');
       for (const entry of entries) {
-        if (!await out.print(toJson(entry))) return undefined;
+        const { style } = out;
+        const text = style && entryLines ? entryLines(entry, style).join('\n') : toJson(entry);
+        if (!await out.print(text)) return undefined;
       }
       since = cursor;
       state = 'following';
@@ -273,7 +300,7 @@ async function follow(
   }
 }
 
-function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture {
+export function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture {
   const [a = 0, b = 0, c = 0, d = 0] = numbers.map(Number);
   switch (kind) {
     case 'hold':

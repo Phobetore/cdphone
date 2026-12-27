@@ -7,54 +7,90 @@ import { LESS_DATA, ToolError } from '../core/errors.js';
 import { isFile } from '../core/files.js';
 import type { CheckResult } from '../doctor/checks.js';
 import { callService } from '../service/client.js';
-import { parseCli, textAskedFor, type Flags } from './args.js';
+import { Misuse, parseCli, plainAnswer, questionIn, type Flags, type Parsed } from './args.js';
 import { runOnService, type Output } from './commands.js';
 import { down, up } from './lifecycle.js';
-import { exitCodeOf, render } from './output.js';
+import { exitCodeOf, toJson } from './output.js';
+import { paragraph } from './ui/layout.js';
+import { createStyle, lookOf } from './ui/style.js';
+import { printable } from './ui/text.js';
+import { createWait } from './ui/wait.js';
 
 const RESULT_LOST = 3;
 
 const { stdout, stderr } = process;
 /** What has ended the output, if anything. */
 let problem: NodeJS.ErrnoException | undefined;
+/** What happens besides the result is only laid out for a terminal that can erase a line. */
+const canWait = stderr.isTTY === true && process.env.TERM !== 'dumb';
+const wait = createWait((text) => { stderr.write(text); }, () => createStyle(lookOf(stderr)));
 const out: Output = {
+  // Read again each time: the window can change.
+  get style() { return stdout.isTTY && !json ? createStyle(lookOf(stdout)) : undefined; },
+  canWait,
   print: async (line) => {
+    wait.stop();
     if (!problem) await write(`${line}\n`).catch((e: NodeJS.ErrnoException) => { problem = e; });
     return !problem;
   },
-  note: (message) => { stderr.write(`${message}\n`); },
-  warn: (message) => { out.note(`warning: ${message}`); },
+  note: (message) => { tell(message); },
+  warn: (message) => { tell(message, 'warning'); },
+  wait: (what) => { if (canWait) wait.start(what); },
 };
 // The callback of write tells it too.
 stdout.on('error', () => {});
 
 const argv = process.argv.slice(2);
 const startedAt = Date.now();
-let command = '';
+let parsed: Parsed | undefined;
 // Known even when the arguments make no sense.
 let json = argv.includes('--json');
 let stopped: Promise<void> | undefined;
 /** The exit code of a command that did its work, and has a problem to tell. */
 let verdict = 0;
 
-let envelope = await run().catch((e: unknown) => fail(e, { startedAt }));
+let envelope = await run().catch((e: unknown) => (
+  fail(e instanceof Misuse && out.style ? e.toShort() : e, { startedAt })
+));
 if (envelope) {
   let text: string;
   try {
-    text = toText(envelope);
+    text = await toText(envelope);
   } catch (e) {
     envelope = fail(e instanceof RangeError ? tooLong(e) : e, { target: envelope.target, startedAt });
-    text = toText(envelope);
+    text = await toText(envelope);
   }
   await out.print(text);
 }
+wait.stop();
 const exitCode = isResultLost() ? RESULT_LOST : (envelope && exitCodeOf(envelope)) || verdict;
 await stopped;
 process.exit(exitCode);
 
-function toText(env: Envelope<unknown>): string {
-  const isTTY = stdout.isTTY === true;
-  return render(command, env, { json, isTTY, hasColors: isTTY && stdout.hasColors() });
+async function toText(env: Envelope<unknown>): Promise<string> {
+  const { style } = out;
+  if (!style) return toJson(env);
+  // Only loaded for a terminal: a program gets its result sooner without them.
+  const [{ detailsOf }, { resultText }] = await Promise.all([import('./details.js'), import('./views/result.js')]);
+  const details = parsed && env.ok ? await detailsOf(parsed, env, style).catch(() => ({})) : {};
+  return resultText(parsed?.command ?? '', env, details, style);
+}
+
+/** Writes on the error output, which can be a terminal even when the result goes elsewhere. */
+function tell(message: string, kind?: 'warning' | 'error'): void {
+  wait.stop();
+  if (!canWait) {
+    stderr.write(`${kind ? `${kind}: ` : ''}${message}\n`);
+    return;
+  }
+  const { columns, dim, yellow, red, cyan } = createStyle(lookOf(stderr));
+  const text = printable(message);
+  const lines = kind
+    ? paragraph(`${kind}: ${text}`, columns, 0, cyan).map((line, i) => (
+      i === 0 ? line.replace(`${kind}:`, kind === 'warning' ? yellow : red) : line
+    ))
+    : paragraph(text, columns, 0).map(dim);
+  stderr.write(`${lines.join('\n')}\n`);
 }
 
 /** In ASCII, a text can take six times as many characters, which can be more than the longest one of Node. */
@@ -78,50 +114,67 @@ function write(text: string): Promise<void> {
 function isResultLost(): boolean {
   // Windows says EOF.
   if (!problem || problem.code === 'EPIPE' || problem.code === 'EOF') return false;
-  stderr.write(`error: the result cannot be written: ${problem.message}\n`);
+  tell(`the result cannot be written: ${problem.message}`, 'error');
   return true;
 }
 
 /** Gives what remains to be printed, if anything. */
 async function run(): Promise<Envelope<unknown> | undefined> {
-  const text = textAskedFor(argv);
-  if (text !== undefined) {
-    await out.print(text);
+  const question = questionIn(argv);
+  if (question) {
+    const { style } = out;
+    await out.print(style ? (await import('./help.js')).helpText(question, style) : plainAnswer(question));
     return undefined;
   }
-  const parsed = parseCli(argv);
-  const { flags } = parsed;
-  ({ command } = parsed);
+  parsed = parseCli(argv);
+  const { command, flags } = parsed;
   ({ json } = flags);
   switch (command) {
     case 'up': {
+      // Otherwise, the service writes its log here.
+      if (!flags.foreground) out.wait('Starting the service');
       const { data, warnings, ...started } = await up(flags);
       ({ stopped } = started);
       for (const warning of warnings) out.warn(warning);
       return ok(data, { startedAt });
     }
     case 'down': {
+      out.wait('Stopping the service');
       const data = await down(flags);
       for (const warning of data.warnings ?? []) out.warn(warning);
       return ok(data, { startedAt });
     }
     case 'doctor': {
-      const { checks, exitCode } = await doctor(flags);
-      verdict = exitCode;
-      return ok({ checks }, { startedAt });
+      const checks = await doctor(flags);
+      return out.style ? undefined : ok({ checks }, { startedAt });
     }
     default:
       return runOnService(parsed, out, argv);
   }
 }
 
-async function doctor({ target, timeoutMs }: Flags): Promise<{ checks: CheckResult[]; exitCode: number }> {
+/** In a terminal, prints each result as it comes, then what to conclude. */
+async function doctor({ target, timeoutMs }: Flags): Promise<CheckResult[]> {
   const config = await loadConfig(process.cwd(), { timeouts: { commandMs: timeoutMs } });
   const { android, timeouts: { adbMs, commandMs } } = config;
   const adbPath = findAdb(android.adbPath);
   const adb = adbPath === null ? null : new Adb(realExec(adbPath), Math.min(adbMs, commandMs));
   // The other commands start faster without it.
-  const { doctorExitCode, runDoctor } = await import('../doctor/checks.js');
-  const checks = await runDoctor({ config, adb, call: callService, target });
-  return { checks, exitCode: doctorExitCode(checks) };
+  const [{ doctorExitCode, runDoctor }, { checkLines, checkName, verdictLines }] = await Promise.all([
+    import('../doctor/checks.js'), import('./views/doctor.js'),
+  ]);
+  const checks = await runDoctor({
+    config,
+    adb,
+    call: callService,
+    target,
+    onStart: (id) => out.wait(checkName(id)),
+    onResult: (result) => { if (out.style) void out.print(checkLines(result, out.style).join('\n')); },
+  });
+  verdict = doctorExitCode(checks);
+  const { style } = out;
+  // Without the phones, the other commands need -t.
+  const place = target ?? (android.enabled ? undefined : 'local');
+  if (style) await out.print(verdictLines(checks, place, style).join('\n'));
+  return checks;
 }
