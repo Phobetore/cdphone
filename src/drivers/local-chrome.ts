@@ -26,6 +26,8 @@ export interface LaunchOptions {
 const RESTART = 'Then run "cdphone down" and "cdphone up".';
 const PROFILE_PREFIX = 'cdphone-chrome-';
 const POLL_MS = 25;
+const NETWORK_LIMIT_MS = 10_000;
+const ASK_AGAIN_MS = 250;
 const EXIT_LIMIT_MS = 3000;
 // Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy PC can
 // take longer than this: the profile then waits for the next sweep.
@@ -80,6 +82,7 @@ function usualLocations(): string[] {
   }
 }
 
+/** Resolves once the browser can load pages. */
 export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome> {
   const root = resolve(opts.profileRoot ?? tmpdir());
   await mkdir(root, { recursive: true });
@@ -111,8 +114,12 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   const deadline = Date.now() + opts.timeoutMs;
   while (failure === undefined && Date.now() < deadline) {
     const active = await readActivePort(profile);
-    if (active && child.pid !== undefined) {
-      return { port: active.port, base: `http://127.0.0.1:${active.port}`, pid: child.pid, kill };
+    const { pid } = child;
+    if (active && pid !== undefined) {
+      const { port, path } = active;
+      // The caller has a first answer to get in the same time.
+      await waitForNetwork(`ws://127.0.0.1:${port}${path}`, Math.min(NETWORK_LIMIT_MS, (deadline - Date.now()) / 2));
+      if (failure === undefined) return { port, base: `http://127.0.0.1:${port}`, pid, kill };
     }
     await sleep(POLL_MS);
   }
@@ -126,6 +133,37 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
     hint: 'Check that this program is a Chromium-based browser, or allow more time.',
     details,
   });
+}
+
+/**
+ * A browser loads its pages through another process, its network service, which it starts again when it ends. The pages
+ * asked for in between fail with net::ERR_ABORTED. This can happen just after the port is open: Windows refuses to run
+ * this process in its sandbox when the browser is installed in the directory of the user, as those of Playwright are,
+ * and on a very busy PC, it can end before it has reached the browser.
+ *
+ * Never fails: a browser that does not answer in time may still load pages.
+ */
+async function waitForNetwork(wsUrl: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let client: CdpClient;
+  try {
+    client = await CdpClient.connect(wsUrl, { timeoutMs });
+  } catch {
+    return;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await new Promise<void>((resolve) => {
+    // Only the network service knows the cookies, of which a new profile has none.
+    const ask = () => {
+      const limits = { timeoutMs: Math.max(1, deadline - Date.now()) };
+      void client.send('Storage.getCookies', {}, limits).catch(() => {}).then(() => resolve());
+    };
+    // What the browser had asked of a process that has ended never gets an answer.
+    timer = setInterval(ask, ASK_AGAIN_MS);
+    ask();
+  });
+  clearInterval(timer);
+  await client.close();
 }
 
 function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOptions, profile: string) {

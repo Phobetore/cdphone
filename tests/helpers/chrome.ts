@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { after } from 'node:test';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { after, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
 import { ToolError } from '../../src/core/errors.js';
@@ -62,6 +64,26 @@ export async function webglChrome(t: Cleanable & Skippable): Promise<LaunchedChr
   cleanUp(t, () => chrome.kill());
   await firstTabs(chrome.base);
   return chrome;
+}
+
+/**
+ * Makes each browser launched seem to have opened another port. "portFor" receives the real one, or NaN when there is
+ * none yet, and throws when the browser has to seem not ready. Gives the means to stop this before the end of the test.
+ */
+export function replacePorts(t: TestContext, portFor: (realPort: number) => number): () => void {
+  const { readFile } = fs;
+  const mock = t.mock.method(fs, 'readFile', async (...args: Parameters<typeof readFile>) => {
+    if (!String(args[0]).endsWith('DevToolsActivePort')) return readFile(...args);
+    const content = String(await readFile(...args).catch(() => ''));
+    return `${portFor(Number.parseInt(content, 10))}\n/devtools/browser/00000000-0000-0000-0000-000000000000`;
+  });
+  const restore = () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  };
+  syncBuiltinESMExports();
+  cleanUp(t, restore);
+  return restore;
 }
 
 cleanUp({ after }, async () => {

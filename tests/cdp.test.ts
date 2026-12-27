@@ -11,7 +11,7 @@ import { CdpClient } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
 import { findChrome, launchChrome, sweepOrphanBrowsers } from '../src/drivers/local-chrome.js';
-import { chromeOrSkip, sharedChrome } from './helpers/chrome.js';
+import { chromeOrSkip, replacePorts, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser, fakeOrphan } from './helpers/fake-browser.js';
@@ -373,6 +373,51 @@ test('launchChrome applies the backend, and kill stops the process and removes t
   assert.ok(!isRunning(chrome.pid));
   await profilesAreGone(profileRoot);
   await client.closed;
+});
+
+test('a browser that has just started is given once its network service answers', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  // Like Chrome, it never answers what it has asked of a network service that ends.
+  let asked = 0;
+  let isAnswered = false;
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+    assert.equal(method, 'Storage.getCookies');
+    if (++asked < 3) return;
+    isAnswered = true;
+    socket.send(JSON.stringify({ id, result: { cookies: [] } }));
+  }));
+  replacePorts(t, () => port);
+  const chrome = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot: tempDir(t),
+  });
+  cleanUp(t, () => chrome.kill());
+  assert.equal(chrome.port, port);
+  assert.ok(isAnswered, `asked ${asked} times`);
+});
+
+test('a browser that says nothing of its network service is given all the same', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const refusing = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id } = JSON.parse(String(data)) as { id: number };
+    socket.send(JSON.stringify({ id, error: { code: -32601, message: "'Storage.getCookies' wasn't found" } }));
+  }));
+  for (const [port, timeoutMs, limitMs] of [
+    // At once, or before the end of the launch, for its first answer to have some time left.
+    [refusing, 60_000, 8000], [await fakeBrowser(t, () => {}), 3000, 3000],
+  ] as const) {
+    await t.test(`within ${limitMs} ms`, async (t) => {
+      replacePorts(t, () => port);
+      const started = Date.now();
+      const chrome = await launchChrome({
+        chromePath, headless: true, backend: 'default', timeoutMs, profileRoot: tempDir(t),
+      });
+      cleanUp(t, () => chrome.kill());
+      assert.ok(Date.now() - started < limitMs, `${Date.now() - started} ms`);
+    });
+  }
 });
 
 const withShell = { skip: process.platform === 'win32' && 'needs a browser made of a shell script' };
