@@ -33,6 +33,7 @@ interface StartOptions {
   onStart?(): void;
 }
 
+const STARTING = 'Starting the service';
 const SERVICE = fileURLToPath(new URL('../service/main.js', import.meta.url));
 const LOCK_FILE = 'starting.lock';
 const LOG_FILE = 'service.log';
@@ -55,9 +56,9 @@ export async function up(flags: Flags): Promise<Started & { warnings: string[] }
   return { ...started, warnings: data.alreadyRunning ? checkRequest(data, flags, config) : [] };
 }
 
-/** The time that a start can take. */
+/** The time that a start can take, or all the steps of a command when --timeout limits it. */
 export function startBudget({ timeouts }: Config, timeoutMs = timeouts.upMs): Budget {
-  return new Budget('Starting the service', timeoutMs);
+  return new Budget(STARTING, timeoutMs);
 }
 
 /** Gives the service that runs, whatever its options, or else starts it with this configuration. */
@@ -74,7 +75,7 @@ export async function findOrStart(
   closeSync(openLog(log));
   const seeLog = foreground ? '' : `Read ${log} to see what the service was doing. `;
   const start = {
-    step: budget.step,
+    step: STARTING,
     hint: `${seeLog}To allow more time, use --timeout, or set timeouts.upMs in cdphone.config.json.`,
   };
   const removal = {
@@ -104,8 +105,9 @@ export async function findOrStart(
 }
 
 /** What the running service says of itself, or undefined if there is none. Waits for one that is starting. */
-export async function findRunning(timeoutMs: number): Promise<ServiceStatus | undefined> {
-  const budget = new Budget('Waiting for the answer of the service', timeoutMs, {
+export async function findRunning(budget: Budget): Promise<ServiceStatus | undefined> {
+  Object.assign(budget, {
+    step: 'Waiting for the answer of the service',
     hint: 'Allow more time with --timeout. If this goes on, run "cdphone down", then this command again.',
   });
   const lock = join(stateDir(), LOCK_FILE);
@@ -200,7 +202,7 @@ function checkRequest(status: ServiceStatus, flags: Flags, config: Config): stri
 }
 
 /** What the running service does not look at, although the configuration asks for it. */
-export function leftOut({ drivers }: ServiceStatus, config: Config): Driver['name'][] {
+export function leftOut({ drivers }: Pick<ServiceStatus, 'drivers'>, config: Config): Driver['name'][] {
   return (['local', 'android'] as const).filter((name) => config[name].enabled && !drivers.includes(name));
 }
 

@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { Budget } from '../core/budget.js';
 import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { ToolError, toToolError } from '../core/errors.js';
@@ -25,6 +26,7 @@ type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
 
 /** The service answers within the time limit, even to say that it was too short. */
 const ANSWER_MARGIN_MS = 2000;
+const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
 
 /**
@@ -37,12 +39,15 @@ export async function runOnService(
   argv: string[],
 ): Promise<Envelope<unknown> | undefined> {
   const config = await loadConfig(process.cwd());
-  const ask = connect(command, flags, config, out);
+  const budget = startBudget(config, flags.timeoutMs);
+  const ask = connect(command, flags, config, budget, out);
   const [first = ''] = positionals;
   switch (command) {
     case 'open':
       return isFile(first)
-        ? openFile(resolve(first), config, flags, argv, (place) => open(place, flags, ask, out))
+        ? openFile(resolve(first), config, flags, budget, argv, (place, limitMs) => (
+          open(place, flags, <T>(body?: object) => ask<T>(body, limitMs), out)
+        ))
         : open({ url: checkAddress(first) }, flags, ask, out);
     case 'eval':
       return ask({
@@ -61,12 +66,18 @@ export async function runOnService(
 }
 
 /** Gives the means to send this command to the service, which the first request starts if needed. */
-function connect(command: string, flags: Flags, config: Config, out: Output): Ask {
+function connect(command: string, flags: Flags, config: Config, budget: Budget, out: Output): Ask {
   const { timeouts, serve } = config;
   const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
-  const send = <T>(body: object | undefined, timeoutMs: number) => (
-    callService<T>(command, { ...body, target: flags.target, timeoutMs }, { timeoutMs: timeoutMs + ANSWER_MARGIN_MS })
-  );
+  const send = async <T>(body: object | undefined, timeoutMs: number) => {
+    const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
+    const answer = await callService<T>(command, { ...body, target: flags.target, timeoutMs }, limits);
+    if (flags.timeoutMs !== undefined && !answer.ok && answer.error.code === 'timeout') {
+      // The service only knows what the previous steps have left of the time.
+      answer.error.message = answer.error.message.replace(/\d+ ms$/, `${flags.timeoutMs} ms`);
+    }
+    return answer;
+  };
   const onStart = () => {
     const served = serve.dir === null ? '' : `serves ${serve.dir} and `;
     out.note(`Starting the service, which ${served}stays in the background until "cdphone down".`);
@@ -78,7 +89,6 @@ function connect(command: string, flags: Flags, config: Config, out: Output): As
     const timeoutMs = Math.min(limitMs, usualMs);
     if (!canStart) return send<T>(body, timeoutMs);
     canStart = false;
-    const budget = startBudget(config, flags.timeoutMs);
     try {
       const answer = await send<T>(body, timeoutMs);
       if (answer.ok || answer.error.message !== STOPPING) return answer;
@@ -86,15 +96,14 @@ function connect(command: string, flags: Flags, config: Config, out: Output): As
       if (!(e instanceof NoService)) throw e;
     }
     await findOrStart(config, budget, { onStart });
-    if (flags.timeoutMs === undefined) return send<T>(body, timeoutMs);
-
-    const answer = await send<T>(body, Math.min(timeoutMs, budget.isSpent ? 1 : budget.left));
-    if (!answer.ok && answer.error.code === 'timeout') {
-      // The service only knows what the start has left of the time.
-      answer.error.message = answer.error.message.replace(/\d+ ms$/, `${timeoutMs} ms`);
-    }
-    return answer;
+    return send<T>(body, Math.min(timeoutMs, timeLeft(budget, flags)));
   };
+}
+
+/** What the steps already done have left of --timeout. */
+function timeLeft(budget: Budget, { timeoutMs }: Flags): number {
+  if (timeoutMs === undefined) return Infinity;
+  return budget.isSpent ? 1 : budget.left;
 }
 
 /** With a file, "serve" is what to serve when nothing is yet. */
@@ -116,27 +125,30 @@ async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Outpu
 async function openFile(
   file: string,
   config: Config,
-  { timeoutMs = config.timeouts.upMs }: Flags,
+  flags: Flags,
+  budget: Budget,
   argv: string[],
-  send: (place: Place) => Promise<Envelope<unknown>>,
+  send: (place: Place, limitMs: number) => Promise<Envelope<unknown>>,
 ): Promise<Envelope<unknown>> {
   const { serve } = config;
   const folder = folderOf(file);
   if (serve.dir === null && !isTooWide(folder)) Object.assign(serve, { dir: folder, isImplicit: true });
-  if (serve.dir === null && !await findRunning(timeoutMs)) {
+  if (serve.dir === null && !await findRunning(budget)) {
     // A service would have nothing to serve.
     throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
       hint: adviseToServe(file, config, argv),
     });
   }
-  const answer = await send(serve.dir === null ? { file } : { file, serve });
+  const answer = await send(serve.dir === null ? { file } : { file, serve }, timeLeft(budget, flags));
   if (answer.ok || !isNotServed(answer.error.details)) return answer;
-  const running = await findRunning(timeoutMs).catch(() => undefined);
+  const look = new Budget('Looking at the service', Math.min(HINT_LIMIT_MS, timeLeft(budget, flags)));
+  // It has just answered: when it does not say what it leaves out, only this is missing from the hint.
+  const running = await findRunning(look).catch(() => undefined) ?? { drivers: ['local', 'android'] };
   return { ...answer, error: { ...answer.error, hint: adviseToServe(file, config, argv, running) } };
 }
 
 /** The commands to type for this file to be served, with the options of the service that runs, if any. */
-function adviseToServe(file: string, config: Config, argv: string[], running?: ServiceStatus): string {
+function adviseToServe(file: string, config: Config, argv: string[], running?: Pick<ServiceStatus, 'drivers'>): string {
   const { serve: { dir } } = config;
   const folder = folderOf(file);
   const mustName = dir === null || !holds(dir, file);

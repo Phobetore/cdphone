@@ -1102,6 +1102,39 @@ test('open a file of the home directory waits for a service that starts or is sl
   assert.ok(Date.now() - started < 10_000);
 });
 
+test('open a file of the home directory shares --timeout between its steps, and waits little for a hint', async (t) => {
+  const { dir, failure, pretend } = await newProject(t);
+  setEnv(t, { HOME: dir, USERPROFILE: dir });
+  const page = writePage(dir, '.', 'at home');
+  let looks = 0;
+  let given = 0;
+  let problem = (_limitMs: number) => new ToolError('bad_usage', 'Not served', { details: { served: 'elsewhere' } });
+  pretend(await serve(t, {
+    // It takes a second to say what it serves, and does not say it again.
+    '/v1/status': (_req, res) => {
+      const answer = JSON.stringify({ ok: true, data: { serve: { dir: 'elsewhere', port: 1 }, drivers: [] } });
+      if (++looks === 1) setTimeout(() => res.end(answer), 1000);
+    },
+    '/v1/open': async (req, res) => {
+      given = ((await json(req)) as { timeoutMs: number }).timeoutMs;
+      res.end(JSON.stringify(fail(problem(given), { startedAt: Date.now() })));
+    },
+  }));
+
+  const started = Date.now();
+  const { hint } = await failure('open', page, '--timeout', '20s');
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+  assert.ok(given <= 19_000, `${given} ms`);
+  assert.deepEqual(hint.split('\n').slice(1), [['down'], ['up', '--serve', dir], ['open', page, '--timeout', '20s']]
+    .map((args) => `  ${commandLine(args)}`));
+
+  looks = 0;
+  problem = (limitMs) => new ToolError('timeout', `Loading the page did not finish within ${limitMs} ms`);
+  const { message } = await failure('open', page, '--timeout', '20s');
+  assert.ok(given <= 19_000, `${given} ms`);
+  assert.equal(message, 'Loading the page did not finish within 20000 ms');
+});
+
 test('a page opened without naming its directory cannot read what is hidden beside it', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { dir, call, failure } = await newProject(t);
