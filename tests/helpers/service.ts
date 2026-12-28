@@ -1,5 +1,7 @@
+import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import type { TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../../src/adb/adb.js';
 import { DEFAULTS, type Config, type DeepPartial } from '../../src/core/config.js';
 import { ToolError, type ErrorBody } from '../../src/core/errors.js';
@@ -66,6 +68,19 @@ export async function runService(
   return { service, config, home, lines, ask, call, failure, targets, begin };
 }
 
+/** Waits until an expression is true in the page, which may still be on its way from one address to another. */
+function untilTrue(valueOf: (expression: string) => Promise<unknown>) {
+  return async (expression: string): Promise<void> => {
+    for (const deadline = Date.now() + 30_000; ; await sleep(20)) {
+      const isTrue = await valueOf(expression).catch((e: ToolError) => {
+        if (e.code !== 'page_exception') throw e;
+      });
+      if (isTrue) return;
+      assert.ok(Date.now() < deadline, `never true: ${expression}`);
+    }
+  };
+}
+
 /** A service with the browser of this PC only. Its target is "local:default", unless the backend is changed. */
 export async function localService(t: TestContext, changes: DeepPartial<Config> = {}) {
   const chromePath = chromeOrSkip(t);
@@ -73,7 +88,7 @@ export async function localService(t: TestContext, changes: DeepPartial<Config> 
   const running = await runService(t, await testConfig(chromePath, changes));
   const target = `local:${running.config.local.backends[0]}`;
   const valueOf = async (expression: string) => (await running.call('eval', { target, expression })).value;
-  return { ...running, target, valueOf };
+  return { ...running, target, valueOf, until: untilTrue(valueOf) };
 }
 
 /** A service with one phone, whose browser is in truth the one that the test file shares. */
@@ -90,5 +105,5 @@ export async function phoneService(
   const drivers = [android, ...opts.drivers ?? []];
   const running = await runService(t, await testConfig(undefined, opts.config), { drivers, home: opts.home });
   const valueOf = async (expression: string) => (await running.call('eval', { expression })).value;
-  return { ...running, chrome, fake, phone: fake.phones[SERIAL]!, valueOf };
+  return { ...running, chrome, fake, phone: fake.phones[SERIAL]!, valueOf, until: untilTrue(valueOf) };
 }

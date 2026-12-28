@@ -431,7 +431,7 @@ test('touch tap is observed by the page', async (t) => {
 test('the other commands do not disturb a gesture in progress', async (t) => {
   const running = await localService(t);
   if (!running) return;
-  const { call, target, valueOf } = running;
+  const { call, target, until, valueOf } = running;
   await call('open', { target, url: html(`<body style="touch-action: none"><script>
     window.seen = [];
     for (const type of ['touchstart', 'touchend', 'touchcancel', 'visibilitychange']) {
@@ -439,7 +439,7 @@ test('the other commands do not disturb a gesture in progress', async (t) => {
     }
   </script>`) });
   const holding = call('touch', { target, gesture: { kind: 'hold', x: 40, y: 50, ms: 1000 }, timeoutMs });
-  while (await valueOf('seen.length') === 0) await sleep(20);
+  await until('seen.length > 0');
   for (let i = 0; i < 5; i++) await valueOf('seen.length');
   await call('shot', { target, timeoutMs });
   await holding;
@@ -792,12 +792,12 @@ test('two pages asked for at once are opened one after the other', async (t) => 
 test('a page still being opened makes the next one wait, until the client that asked for it has gone', async (t) => {
   const running = await localService(t);
   if (!running) return;
-  const { call, failure, begin, target, valueOf } = running;
+  const { call, failure, begin, target, until, valueOf } = running;
   // Once there is a page, the other commands can look at it without waiting.
   await call('open', { target, url: 'about:blank' });
   const url = html('<title>waiting</title>');
   const waiting = begin('open', { target, url, waitFor: 'window.never', timeoutMs: 60_000 });
-  while (await valueOf('document.title') !== 'waiting') await sleep(20);
+  await until('document.title === "waiting"');
   const { code, message, hint } = await failure('open', { target, url: 'about:blank', timeoutMs: 500 });
   assert.equal(code, 'timeout');
   assert.match(message, /^Waiting for the previous command did not finish within 500 ms$/);
@@ -813,7 +813,7 @@ test('a page still being opened makes the next one wait, until the client that a
 test('a page whose turn comes once its client has gone is not opened', async (t) => {
   const running = await localService(t);
   if (!running) return;
-  const { call, begin, target, valueOf } = running;
+  const { call, begin, target, until, valueOf } = running;
   const asked: string[] = [];
   const site = await serve(t, Object.fromEntries(['/first', '/second', '/third'].map((path) => [path, (_req, res) => {
     asked.push(path);
@@ -821,7 +821,7 @@ test('a page whose turn comes once its client has gone is not opened', async (t)
   }])));
   await call('open', { target, url: 'about:blank' });
   const first = call('open', { target, url: `${site}/first`, waitFor: 'window.go', timeoutMs });
-  while (await valueOf('document.title') !== '/first') await sleep(20);
+  await until('document.title === "/first"');
   const second = begin('open', { target, url: `${site}/second`, timeoutMs });
   const third = call('open', { target, url: `${site}/third`, timeoutMs });
   await sleep(200);
@@ -967,14 +967,14 @@ test('one failed command of adb cuts off neither the gateway nor the command in 
   let ahead = 0;
   const running = await phoneService(t, { now: () => performance.now() + ahead });
   if (!running) return;
-  const { call, fake, lines, phone, valueOf } = running;
+  const { call, fake, lines, phone, until, valueOf } = running;
   const { devices: healthy, targets: [{ gatewayPort }] } = await call('devices');
   const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
   const client = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
   cleanUp(t, () => client.close());
   await call('open', { url: 'about:blank', timeoutMs });
   const pending = valueOf('new Promise((resolve) => { window.finish = resolve; })');
-  while (!await valueOf('typeof finish === "function"')) await sleep(20);
+  await until('typeof finish === "function"');
 
   for (const [command, answer] of [
     ['dumpsys window', "*** SERVICE 'window' DUMP TIMEOUT (10000ms) EXPIRED ***\n"],
