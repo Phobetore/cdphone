@@ -15,7 +15,7 @@ import { chromeOrSkip, replacePorts, sharedChrome, useLauncher, watchBrowsers } 
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser, fakeOrphan } from './helpers/fake-browser.js';
-import { isRunning, profilesAreGone, setEnv, stopsWithin, tempDir } from './helpers/system.js';
+import { hasEnded, isRunning, profilesAreGone, setEnv, stopsWithin, tempDir } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
@@ -339,7 +339,7 @@ test('a program that never opens its port is given up in time, and stopped after
   );
   // Then, a browser that this program may have started has 5 seconds to open its own port.
   assert.ok(elapsedMs < 5000, `${elapsedMs} ms`);
-  assert.deepEqual(programs().map(({ pid }) => isRunning(pid!)), [false]);
+  assert.deepEqual(programs().map(hasEnded), [true]);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 

@@ -318,7 +318,7 @@ export function slowAdb(fake: FakeAdb) {
 
 /**
  * The server of a fake adb, on a port of its own. Gives what it was asked, as "<serial> <service>". With "answer", the
- * test chooses what comes after the request of a port, and nothing is opened.
+ * test chooses what comes after the request of a port, and nothing is opened. What it throws is a refusal of the phone.
  */
 export async function fakeAdbServer(
   t: Cleanable,
@@ -357,8 +357,15 @@ export async function fakeAdbServer(
           continue;
         }
         asked.push(`${serial} ${service}`);
-        if (answer) answer(socket);
-        else socket.end(open(serial, service));
+        if (!answer) {
+          socket.end(open(serial, service));
+          continue;
+        }
+        try {
+          answer(socket);
+        } catch (e) {
+          socket.end(`OKAYFAIL${withLength((e as Error).message)}`);
+        }
       }
     });
   });

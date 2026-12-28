@@ -4,7 +4,7 @@ import { MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } fro
 import { isFile } from '../core/files.js';
 import { PNG_SIGNATURE } from '../core/png.js';
 import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
-import { NoAnswer, reverseOnLocalhost, type ServerAddress } from './server.js';
+import { NoAnswer, Refusal, reverseOnLocalhost, type ServerAddress } from './server.js';
 
 export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<ExecResult>;
 
@@ -14,6 +14,8 @@ const WINDOWS = process.platform === 'win32';
 const OUTPUT_LENGTH = 2000;
 /** The server has just answered another command when it is asked for a port. */
 const SERVER_LIMIT_MS = 3000;
+/** It can still be busy for a moment, and what adb does without it opens the port to every network of the phone. */
+const SERVER_ATTEMPTS = 2;
 const COMMAND_LENGTH = 200;
 
 /** The path of adb, or null. A path given explicitly is never replaced by another adb. */
@@ -215,10 +217,16 @@ export class Adb {
    */
   async reverse(serial: string, devicePort: number, hostPort: number): Promise<void> {
     const { server, log = () => {} } = this.opts;
-    const { problem, mayBeOpen = false } = server
-      ? await this.#reverseOnLocalhost(server, serial, devicePort, hostPort)
-      : { problem: 'ADB_SERVER_SOCKET does not name a port' };
-    if (problem === undefined) return;
+    let problem = server ? undefined : 'ADB_SERVER_SOCKET does not name a port';
+    let mayBeOpen = false;
+    for (let count = 0; server && count < SERVER_ATTEMPTS; count++) {
+      const attempt = await this.#reverseOnLocalhost(server, serial, devicePort, hostPort);
+      if (attempt.problem === undefined) return;
+      // The first one: what comes next can be a consequence of it.
+      problem ??= attempt.problem;
+      mayBeOpen ||= attempt.mayBeOpen === true;
+      if (attempt.isRefused) break;
+    }
     try {
       await this.text(['-s', serial, 'reverse', '--no-rebind', `tcp:${devicePort}`, `tcp:${hostPort}`]);
     } catch (e) {
@@ -232,21 +240,21 @@ export class Adb {
       + `server: ${problem}`);
   }
 
-  /** Gives what went wrong, if anything, and whether the port may be open all the same. */
+  /** Gives what went wrong, if anything, whether to ask again is of no use, and whether the port may be open anyway. */
   async #reverseOnLocalhost(
     server: ServerAddress,
     serial: string,
     devicePort: number,
     hostPort: number,
-  ): Promise<{ problem?: string; mayBeOpen?: boolean }> {
+  ): Promise<{ problem?: string; isRefused?: boolean; mayBeOpen?: boolean }> {
     try {
-      const limitMs = Math.min(SERVER_LIMIT_MS, this.timeoutMs / 2);
+      const limitMs = Math.min(SERVER_LIMIT_MS, Math.floor(this.timeoutMs / (SERVER_ATTEMPTS + 1)));
       const port = await reverseOnLocalhost(server, serial, devicePort, hostPort, limitMs);
       if (port === devicePort) return {};
       if (await this.#leadsTo(serial, port, hostPort)) await this.removeReverse(serial, port);
-      return { problem: `the phone has opened port ${port} instead` };
+      return { problem: `the phone has opened port ${port} instead`, isRefused: true };
     } catch (e) {
-      return { problem: toToolError(e).message, mayBeOpen: e instanceof NoAnswer };
+      return { problem: toToolError(e).message, isRefused: e instanceof Refusal, mayBeOpen: e instanceof NoAnswer };
     }
   }
 

@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { withTimeout } from '../core/errors.js';
 import { CdpClient } from './client.js';
-import { closeTarget, getVersion, listTargets, type CdpTargetInfo } from './http.js';
+import { closeTarget, getVersion, listTargets, newTarget, type CdpTargetInfo } from './http.js';
 
 const POLL_MS = 50;
 /** How long a tab can still come, and be closed, after the time allowed to open it. */
@@ -16,6 +16,17 @@ export async function connectToBrowser(base: string, timeoutMs: number): Promise
   // Older versions of Chrome do not give it.
   const url = webSocketDebuggerUrl ?? `${base.replace('http', 'ws')}/devtools/browser`;
   return CdpClient.connect(url, { timeoutMs: budget.left });
+}
+
+/** Opens a tab by HTTP. One that only comes once this has failed is closed. */
+export async function requestTab(base: string, url: string, timeoutMs: number): Promise<CdpTargetInfo> {
+  const opening = newTarget(base, url, timeoutMs + LATE_LIMIT_MS);
+  try {
+    return await withTimeout(opening, timeoutMs, 'Opening a tab');
+  } catch (e) {
+    void opening.then(({ id }) => closeTarget(base, id, CLOSE_LIMIT_MS)).catch(() => {});
+    throw e;
+  }
 }
 
 /**

@@ -1283,6 +1283,25 @@ test('Page.crash → pending evaluate rejects with page_crashed', async (t) => {
     [['log', 'last words'], ['browser', 'The page has crashed']]);
 });
 
+test('a page that runs out of memory has crashed too', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const chrome = await launchChrome({
+    chromePath, headless: true, backend: 'default', timeoutMs: 30_000,
+    // Soon full, and without any effect on the rest of the computer.
+    switches: ['--js-flags=--max-old-space-size=20'],
+  });
+  cleanUp(t, () => chrome.kill());
+  const { page, wsUrl, valueOf } = (await openPage(t, chrome))!;
+  await valueOf('console.log("last words")');
+  const filling = 'const all = []; for (;;) all.push(new Array(10_000).fill(Math.random()));';
+  await assert.rejects(page.evaluate(filling, { timeoutMs: 60_000 }), failsWith('page_crashed'));
+  assert.equal(page.crashed, true);
+  await assert.rejects(page.screenshot({ timeoutMs }), failsWith('page_crashed'));
+  assert.deepEqual(page.console().entries.map(({ text }) => text), ['last words', 'The page has crashed']);
+  await assert.rejects(PageSession.attach(wsUrl, { timeoutMs }), failsWith('page_crashed'));
+});
+
 test('a tab that has crashed refuses a new session at once', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;

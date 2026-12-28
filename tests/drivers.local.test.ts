@@ -15,7 +15,7 @@ import { chromeOrSkip, replacePorts, useLauncher, watchBrowsers } from './helper
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeOrphan } from './helpers/fake-browser.js';
-import { isRunning, profilesAreGone, stopsWithin, tempDir } from './helpers/system.js';
+import { hasEnded, isRunning, profilesAreGone, stopsWithin, tempDir } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
@@ -148,15 +148,18 @@ test('scan starts again a browser that has died, once', async (t) => {
   await profilesAreGone(profileRoot);
 });
 
-test('a browser that has ended is started again, even if its port still takes connections', async (t) => {
+/**
+ * A driver whose browser can be made silent. On a busy PC, Windows can leave the port of a process that has ended open
+ * for a while, without any answer.
+ */
+async function silenceable(t: TestContext) {
   const setup = localDriver(t);
-  if (!setup) return;
+  if (!setup) return undefined;
   const { driver } = setup;
-  // On a busy PC, Windows can leave the port of a process that has ended open for a while, without any answer.
   let realPort = 0;
-  let hasEnded = false;
+  let isSilent = false;
   const front = createServer((req, res) => {
-    if (hasEnded) return;
+    if (isSilent) return;
     request(`http://127.0.0.1:${realPort}`, 'GET', req.url ?? '', timeoutMs)
       .then(({ status, body }) => res.writeHead(status).end(body), () => res.destroy());
   });
@@ -175,14 +178,33 @@ test('a browser that has ended is started again, even if its port still takes co
   restore();
   const base = await baseOf(driver);
   assert.equal(base, `http://127.0.0.1:${port}`);
-  const pid = await pidOf(`http://127.0.0.1:${realPort}`);
+  return { driver, base, pid: await pidOf(`http://127.0.0.1:${realPort}`), silence: () => { isSilent = true; } };
+}
+
+test('a browser that has ended is started again, even if its port still takes connections', async (t) => {
+  const setup = await silenceable(t);
+  if (!setup) return;
+  const { driver, base, pid, silence } = setup;
   process.kill(pid, 'SIGKILL');
   assert.ok(await stopsWithin(pid, 5000));
-  hasEnded = true;
+  silence();
 
   assert.equal((await driver.scan()).targets.length, 1);
   assert.notEqual(await baseOf(driver), base);
   assert.notEqual(await pidOf(await baseOf(driver)), pid);
+});
+
+test('a browser that ends while it is asked whether it runs is started again at once', async (t) => {
+  const setup = await silenceable(t);
+  if (!setup) return;
+  const { driver, base, pid, silence } = setup;
+  silence();
+  const scan = driver.scan();
+  await sleep(200);
+  process.kill(pid, 'SIGKILL');
+
+  assert.equal((await scan).targets.length, 1);
+  assert.notEqual(await baseOf(driver), base);
 });
 
 test('a browser started by a program that has ended is kept, and stopped with the others', async (t) => {
@@ -229,7 +251,7 @@ test('stop waits until nothing is left of a launch that has failed', async (t) =
   assert.equal((await driver.scan()).devices[0]?.error?.code, 'timeout');
   assert.equal(readdirSync(profileRoot).length, 1);
   await driver.stop();
-  assert.deepEqual(programs().map(({ pid }) => isRunning(pid!)), [false]);
+  assert.deepEqual(programs().map(hasEnded), [true]);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
@@ -270,7 +292,25 @@ test('a browser that cannot start is reported, then tried again after 30 seconds
   assert.equal(later.devices[0]?.error, undefined);
 });
 
-test('the time allowed for a launch covers both the port and the first answer', async (t) => {
+test('a browser that has used the time of its launch to open its port still has some to answer', async (t) => {
+  const setup = localDriver(t, { launchTimeoutMs: 1000 });
+  if (!setup) return;
+  const { driver } = setup;
+  watchBrowsers(t, 'setInterval(() => {}, 1000)');
+  const slow = createServer((_req, res) => {
+    setTimeout(() => res.end(JSON.stringify({ Browser: 'Chrome/120.0.6099.43' })), 1500);
+  });
+  cleanUp(t, () => {
+    slow.close();
+    slow.closeAllConnections();
+  });
+  await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
+  replacePorts(t, () => (slow.address() as AddressInfo).port);
+  await driver.start();
+  assert.equal((await driver.scan()).targets[0]?.browser.version, '120.0.6099.43');
+});
+
+test('a browser that opens its port and never answers is given up soon after the time of its launch', async (t) => {
   const setup = localDriver(t, { launchTimeoutMs: 5000 });
   if (!setup) return;
   const { driver, profileRoot } = setup;
@@ -295,8 +335,8 @@ test('the time allowed for a launch covers both the port and the first answer', 
   const elapsedMs = performance.now() - startedAt;
   const { devices: [status] } = await driver.scan();
   assert.equal(status?.error?.code, 'timeout');
-  const [, limit] = /\/json\/version did not finish within (\d+) ms/.exec(status?.error?.message ?? '') ?? [];
-  assert.ok(Number(limit) < 4000, status?.error?.message);
+  assert.match(status?.error?.message ?? '', /opened its debugging port, but did not answer in time$/);
+  assert.match(status?.hint ?? '', /This PC may be too busy/);
   // The browser is ended afterwards: with a port that does not answer, this takes 10 more seconds.
   assert.ok(elapsedMs < 10_000, `${elapsedMs} ms`);
   close();

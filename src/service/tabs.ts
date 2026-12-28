@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CdpClient } from '../cdp/client.js';
+import { CdpClient, whenCrashed } from '../cdp/client.js';
 import { isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
 import { isVisible } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
@@ -147,7 +147,7 @@ async function stateOf(
   );
   try {
     let hasCrashed = false;
-    client.on('Inspector.targetCrashed', () => { hasCrashed = true; });
+    whenCrashed(client, () => { hasCrashed = true; });
     try {
       // The browser answers this one itself, even while a script blocks the page. Chrome for Android accepts a session
       // on a tab that it has not loaded, and then never answers.

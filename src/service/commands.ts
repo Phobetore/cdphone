@@ -69,8 +69,8 @@ const BROWSER_START_LIMIT_MS = 20_000;
 const MAY_BE_CLOSED: ErrorCode[] = ['browser_not_running', 'target_not_found'];
 /** What is said of a browser that is still starting, which can keep its phone too busy to answer. */
 const MAY_BE_STARTING: ErrorCode[] = ['browser_not_running', 'timeout'];
-/** What a command can fail with when its phone has just been unplugged. */
-const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found'];
+/** What a command can fail with when its phone has just been unplugged. adb can even end without a word. */
+const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found', 'internal'];
 
 const isText = (v: unknown): v is string => typeof v === 'string';
 const isFlag = (v: unknown): v is boolean => typeof v === 'boolean';
@@ -190,7 +190,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async (work) => {
-        await onScreen(work, (page, limits) => page.touch(gesture, limits), 'ms' in gesture ? gesture.ms : 0);
+        const { page: { gestures }, budget } = work;
+        const ms = 'ms' in gesture ? gesture.ms : 0;
+        await gestures.take(budget, () => onScreen(work, (page, limits) => page.touch(gesture, limits), ms));
         return {};
       });
     },

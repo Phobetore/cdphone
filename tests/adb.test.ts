@@ -516,7 +516,7 @@ test('when the server of adb cannot do it, adb opens the port itself, and the lo
     ['it is something else', (socket) => { socket.end('HTTP/1.1 400 Bad Request'); }, /"HTTP"/],
     ['it leaves', (socket) => { socket.end('OKAY'); }, /it answered ""/],
     ['it breaks the connection', (socket) => { socket.resetAndDestroy(); }, /./],
-    ['it does not answer', () => {}, /did not finish within 500 ms/],
+    ['it does not answer', () => {}, /did not finish within 333 ms/],
     ['nothing listens', undefined, /ECONNREFUSED/],
   ];
   assert.equal(refusal.length, 0x4b);
@@ -531,6 +531,21 @@ test('when the server of adb cannot do it, adb opens the port itself, and the lo
     assert.match(lines[0]!, /^R5CT1234ABC: port 4780 can be open on every network of the phone/);
     assert.match(lines[0]!, reason, what);
   }));
+});
+
+test('a server of adb that was only busy is asked once more, so that the port stays on the localhost', async (t) => {
+  for (const [what, first] of [
+    ['it does not answer', () => {}], ['it breaks the connection', (socket: Socket) => { socket.resetAndDestroy(); }],
+  ] as const) {
+    let count = 0;
+    const { fake, asked, lines, adb } = await withServer(t, { answer: (socket) => {
+      if (count++ === 0) return first(socket);
+      fake.onLocalhost.add(fake.openReverse(SERIAL, 'tcp:4780', 'tcp:51000'));
+      socket.end('OKAYOKAY00044780');
+    } }, 1000);
+    await adb.reverse(SERIAL, 4780, 51_000);
+    assert.deepEqual([asked.length, fake.onLocalhost.size, fake.commands, lines], [2, 1, [], []], what);
+  }
 });
 
 test('a port that the phone has opened is told as open, even when the answer comes too late or is cut', async (t) => {

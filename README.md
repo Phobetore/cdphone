@@ -43,7 +43,8 @@ cdphone info                              # phone, browser, graphics chip, WebGL
 cdphone down                              # stop, and give the phone its settings back
 ```
 
-Each browser also gets a port of your computer, for any tool that speaks the Chrome DevTools Protocol:
+Each browser also gets a port of your computer, for any tool that speaks the Chrome DevTools Protocol. The ports are open
+while cdphone runs, so run `cdphone up` first. `cdphone devices` shows which one is that of your phone, usually 9222:
 
 ```js
 const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222', defaultViewport: null });

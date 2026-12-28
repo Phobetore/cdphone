@@ -608,6 +608,26 @@ test('a port below basePort is replaced', async () => {
   assert.deepEqual(saved, [{ 'A:chrome': basePort }]);
 });
 
+test('the first ports are kept for the phones, whatever comes first', async () => {
+  const basePort = await freePort();
+  const { reg, saved } = await setUp([pc(), phones('A:chrome')], { basePort });
+  // A script that is written for a phone must not reach the browser of the PC when it is the only one there.
+  const ofPc = await reg.portFor('local:default');
+  assert.ok(ofPc >= basePort + 100, `${ofPc} for ${basePort}`);
+  assert.equal(await reg.portFor('A:chrome'), basePort);
+
+  const { reg: next } = await setUp([pc()], { basePort, ports: saved.at(-1) });
+  assert.equal(await next.portFor('local:default'), ofPc);
+  // Given when the browser of the PC still took its turn among the phones.
+  const { reg: old } = await setUp([pc()], { basePort, ports: { 'local:default': basePort } });
+  assert.ok(await old.portFor('local:default') >= basePort + 100);
+});
+
+test('the browser of the PC still gets a port when there are none that far', async () => {
+  const { reg } = await setUp([pc()], { basePort: 65_500 });
+  assert.ok(await reg.portFor('local:default') >= 65_500);
+});
+
 test('a port that could not be saved is not given, and the next request tries again', async () => {
   const basePort = await freePort();
   let isFull = true;

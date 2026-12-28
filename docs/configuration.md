@@ -17,7 +17,7 @@ in the directory where you run it. Every key is optional. These are the default 
 | Key | Meaning |
 |---|---|
 | `serve.dir`, `serve.port` | The directory to serve, as with `--serve`, and its port. |
-| `gateway.basePort` | Each new target gets the first free port from this one up. |
+| `gateway.basePort` | Each new browser of a phone gets the first free port from this one up. Those of the PC start 100 higher. |
 | `gateway.metricsOverride` | What to do on a phone with a message that sets the size of the page: `ignore`, `pass` or `refuse`. |
 | `gateway.raw` | Passes every byte between a script and the browser as it is, without any of the corrections above. |
 | `local.backends` | Launches one browser of the PC for each of these values of Chrome's `--use-angle`, such as `["default", "swiftshader"]`. Their targets are `local:default` and `local:swiftshader`. |

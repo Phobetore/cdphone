@@ -6,7 +6,11 @@ import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchedChrome } fr
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
 const SERIAL = 'local';
-export const LAUNCH_LIMIT_MS = 15_000;
+const LAUNCH_LIMIT_MS = 15_000;
+/** The least time that a browser has to give its first answer, however long it took to open its port. */
+const FIRST_ANSWER_LIMIT_MS = 3000;
+/** The longest time before the result of a launch is known. */
+export const START_LIMIT_MS = LAUNCH_LIMIT_MS + FIRST_ANSWER_LIMIT_MS;
 const RELAUNCH_DELAY_MS = 30_000;
 const ANSWER_LIMIT_MS = 5000;
 
@@ -24,7 +28,7 @@ interface Slot {
 interface LocalOptions {
   /** Where the browsers keep their profiles. No other program may use this directory. */
   profileRoot: string;
-  /** The time allowed for a browser to open its port and give its first answer. */
+  /** The time allowed for a browser to open its port. It answers within what is left of it, or a little later. */
   launchTimeoutMs?: number;
   /** The time allowed for a browser left behind to give each of its answers. */
   sweepTimeoutMs?: number;
@@ -122,8 +126,9 @@ class LocalDriver implements Driver {
   async #launch(backend: string): Promise<Slot['browser']> {
     const { profileRoot, launchTimeoutMs: timeoutMs = LAUNCH_LIMIT_MS } = this.opts;
     const deadline = Date.now() + timeoutMs;
+    const chromePath = findChrome(this.cfg.chromePath);
     const chrome = await launchChrome({
-      chromePath: findChrome(this.cfg.chromePath),
+      chromePath,
       headless: this.cfg.headless,
       backend,
       timeoutMs,
@@ -131,10 +136,13 @@ class LocalDriver implements Driver {
       onCleanUp: (work) => this.#finishLater(work),
     });
     try {
-      return { chrome, version: await getVersion(chrome.base, Math.max(1, deadline - Date.now())) };
+      return { chrome, version: await getVersion(chrome.base, Math.max(FIRST_ANSWER_LIMIT_MS, deadline - Date.now())) };
     } catch (e) {
       this.#finishLater(chrome.kill());
-      throw e;
+      if (toToolError(e).code !== 'timeout') throw e;
+      throw new ToolError('timeout', `${chromePath} opened its debugging port, but did not answer in time`, {
+        hint: 'This PC may be too busy: run the command again in a minute.',
+      });
     }
   }
 
@@ -176,7 +184,7 @@ async function isRunning({ chrome, version: launched }: NonNullable<Slot['browse
     const { webSocketDebuggerUrl } = await getVersion(chrome.base, ANSWER_LIMIT_MS);
     return webSocketDebuggerUrl === launched.webSocketDebuggerUrl;
   } catch (e) {
-    // A browser too busy to answer keeps its pages.
-    return toToolError(e).code === 'timeout';
+    // A browser too busy to answer keeps its pages, unless it has ended meanwhile.
+    return toToolError(e).code === 'timeout' && chrome.isRunning();
   }
 }

@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer } from 'ws';
 import { MAX_PAYLOAD } from '../../src/cdp/client.js';
-import { getVersion, listTargets } from '../../src/cdp/http.js';
+import { getVersion, listTargets, newTarget } from '../../src/cdp/http.js';
 import { cleanUp } from './cleanup.js';
 import { tempDir } from './system.js';
 
@@ -57,13 +57,16 @@ export async function fakeOrphan(
  * their opening, a number for an id. It opens a tab only through a connection to the browser itself, always in front,
  * and after "opensAfterMs". With "refuses", it opens none, with "isMute", the new one never answers, and with
  * "listsOnce", the list of the tabs is only given once. With "hasSpare", this list starts with the empty page that it
- * keeps ready.
+ * keeps ready. With "createsAfterMs", it also opens a tab by HTTP, after this time.
  */
 export async function browserOfPhone(
   t: TestContext,
   base: string,
   tabs: string[],
-  { opensAfterMs = 0, refuses = false, isMute = false, listsOnce = false, hasSpare = false } = {},
+  { opensAfterMs = 0, refuses = false, isMute = false, listsOnce = false, hasSpare = false, createsAfterMs }: {
+    opensAfterMs?: number; refuses?: boolean; isMute?: boolean; listsOnce?: boolean; hasSpare?: boolean;
+    createsAfterMs?: number;
+  } = {},
 ) {
   const timeoutMs = 30_000;
   const spareId = '4F2C6A0B9D3E4C1A8B7F5E6D2C1B0A99';
@@ -87,6 +90,11 @@ export async function browserOfPhone(
         const i = tabs.indexOf(tab.id);
         return i < 0 ? tab : { ...tab, id: `${i + 1}` };
       })]));
+    } else if (command.startsWith('new') && createsAfterMs !== undefined) {
+      await sleep(createsAfterMs);
+      const tab = await newTarget(base, 'about:blank', timeoutMs);
+      opened.push(tab.id);
+      res.end(JSON.stringify(tab));
     } else if (command === 'activate' || command === 'close') {
       asked.push(`${command} ${opened.includes(id) ? 'new' : id}`);
       const answer = await fetch(`${base}/json/${command}/${tabs[Number(id) - 1] ?? id}`);

@@ -25,6 +25,15 @@ export function tooLarge(what: string): ToolError {
   });
 }
 
+/**
+ * Calls this once the process of the page has ended. Chrome tells it in one way for a crash, and in another when the
+ * page has used all of its memory.
+ */
+export function whenCrashed(client: CdpClient, handler: () => void): void {
+  client.on('Inspector.targetCrashed', handler);
+  client.on('Inspector.detached', ({ reason }) => { if (reason === 'Render process gone.') handler(); });
+}
+
 export class CdpClient {
   readonly closed: Promise<{ code: number; reason: string }>;
   readonly #socket: WebSocket;

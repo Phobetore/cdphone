@@ -171,7 +171,7 @@ the first message of the page had already been read, and the page had then writt
 
 ```console
 $ cdphone devices --json
-{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This PC","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic","thermal":false},"gatewayPort":9222}]}}
+{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This PC","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic","thermal":false},"gatewayPort":9322}]}}
 
 $ cdphone open examples/pages/scene.html --wait -t local --json
 {"ok":true,"target":"local:default","durationMs":512,"data":{"url":"http://localhost:4780/scene.html","status":200}}

@@ -59,6 +59,8 @@ const NEEDS_SHOWN = new RegExp('"(?:Page\\.(?:bringToFront|captureScreenshot|sta
 const SHOWS_TAB = /"Target\.(?:activateTarget|createTarget)"/;
 /** The types of the events that begin a gesture. The page is then shown for the next ones. */
 const BEGINNINGS = [undefined, 'touchStart', 'mousePressed'];
+/** Those that also do, unless a button is pressed: a click of Puppeteer or Playwright starts with a move. */
+const HOVERS = ['mouseMoved', 'mouseWheel'];
 /** Longer than any of these messages, which would take a while to look for in a long one. */
 const SHORT_LENGTH = 10_000;
 /** How long a page can take to say whether it is shown. */
@@ -323,10 +325,12 @@ function createProxy(
      * hidden, but no longer does once anything has asked its tab to come to the front. So the phone is asked too, but
      * not each time. Gives the reason when the browser cannot be shown.
      */
-    const show = async ({ method, sessionId }: PageMessage): Promise<string | undefined> => {
+    const show = async ({ method, sessionId, isHover }: PageMessage): Promise<string | undefined> => {
       if (isGivenUp) return GIVEN_UP;
       const known = await inPhoneTurn(lastRefusal);
       if (known !== undefined) return known;
+      // A script can move the mouse by hundreds of steps: even the page is not asked for each of them.
+      if (isHover && performance.now() < inFrontUntil) return undefined;
       const isHidden = await valueOf(VISIBILITY, sessionId) === 'hidden';
       if (!isHidden) behindTabUntil.delete(sessionId);
       // The browser can have left the screen since, without any change for a page that was hidden already.
@@ -520,7 +524,8 @@ async function openAndFind(handle: TargetHandle, address: string, searchTimeoutM
   const urlsOf = (tabs: CdpTargetInfo[]) => new Map(tabs.map(({ id, url }) => [id, url]));
   // A tab left open at the same address would otherwise be taken for the new one.
   let known = await list().then(urlsOf, () => undefined);
-  await handle.openUrl(address);
+  // As the browser writes it: a failure goes in the log, where the secrets of an unusual form would be missed.
+  await handle.openUrl(href);
 
   let pages: CdpTargetInfo[] | undefined;
   let failure: unknown;
@@ -661,14 +666,25 @@ export function rewriteDebuggerUrls<T>(json: T, gatewayPort: number): T {
   }) as T;
 }
 
-interface PageMessage { id: number; method: string; sessionId?: string }
+interface PageMessage {
+  id: number;
+  method: string;
+  sessionId?: string;
+  /** Whether it only moves the mouse over the page, or turns its wheel. */
+  isHover: boolean;
+}
+
+interface MouseParams { type?: string; button?: string; buttons?: number }
 
 /** This message, if its page has to be shown for it to be of any use. */
 function pageToShow(raw: string): PageMessage | undefined {
   if (raw.length > SHORT_LENGTH || !NEEDS_SHOWN.test(raw)) return undefined;
   try {
-    const { id, method, params, sessionId } = JSON.parse(raw) as PageMessage & { params?: { type?: string } };
-    return NEEDS_SHOWN.test(`"${method}"`) && BEGINNINGS.includes(params?.type) ? { id, method, sessionId } : undefined;
+    const { id, method, params, sessionId } = JSON.parse(raw) as PageMessage & { params?: MouseParams };
+    const { type, button = 'none', buttons = 0 } = params ?? {};
+    const isHover = HOVERS.includes(type ?? '') && button === 'none' && buttons === 0;
+    const isBeginning = isHover || BEGINNINGS.includes(type);
+    return isBeginning && NEEDS_SHOWN.test(`"${method}"`) ? { id, method, sessionId, isHover } : undefined;
   } catch {
     return undefined;
   }

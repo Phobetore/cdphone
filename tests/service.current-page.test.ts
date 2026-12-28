@@ -356,6 +356,35 @@ test('a browser that opens no tab by HTTP is asked through its own connection be
   assert.deepEqual([late.opened.length, late.asked], [1, ['close new']]);
 });
 
+test('a tab that comes by HTTP once nobody waits for it is closed, and its lateness is not that of the page', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const site = await serve(t, { '/': '<title>opened</title>' });
+  const isListed = async (id: string) => (await listTabs(chrome.base)).some((tab) => tab.id === id);
+  const openLate = async (createsAfterMs: number, ms: number) => {
+    const browser = await browserOfPhone(t, chrome.base, [], { createsAfterMs });
+    const handle = {
+      descriptor: { id: 'G:chrome', driver: 'android' }, cdpBase: async () => `http://127.0.0.1:${browser.port}`,
+      openUrl: async () => { throw new Error('no activity'); },
+    } as unknown as TargetHandle;
+    const page = new CurrentPage(() => {});
+    cleanUp(t, () => page.release());
+    const failure = await page.open(handle, `${site}/`, undefined, new Budget('It', ms)).then(
+      () => assert.fail('it was opened'), (e: ToolError) => e,
+    );
+    while (browser.asked.length === 0 || await isListed(browser.opened[0]!)) await sleep(20);
+    assert.deepEqual([browser.opened.length, browser.asked], [1, ['close new']]);
+    return failure;
+  };
+  const [short, long] = await Promise.all([openLate(1500, 1000), openLate(6000, timeoutMs)]);
+  assert.deepEqual([short.code, long.code], ['timeout', 'timeout']);
+  assert.match(short.hint, /--timeout/);
+  // This step never gets more than five seconds.
+  assert.doesNotMatch(long.hint, /--timeout/);
+  assert.match(long.hint, /Look at the phone.*Then run the command again/);
+  assert.equal(long.retryable, true);
+});
+
 test('when the tab of the last service cannot be looked for, the log says why there is one more', async (t) => {
   const mutePort = await fakeBrowser(t, () => {});
   const browser = await serve(t, {

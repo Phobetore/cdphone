@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Script } from 'node:vm';
-import { CdpClient, tooLarge } from '../cdp/client.js';
+import { CdpClient, tooLarge, whenCrashed } from '../cdp/client.js';
 import { displayOf, type Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
@@ -192,7 +192,8 @@ export class PageSession {
       client.send('Page.handleJavaScriptDialog', { accept: true, promptText: defaultPrompt }).catch(() => {});
     });
 
-    client.on('Inspector.targetCrashed', () => {
+    whenCrashed(client, () => {
+      if (this.#crashed) return;
       this.#crashed = true;
       if (!this.#isEnding) {
         this.#note('browser', Date.now(), 'The page has crashed');

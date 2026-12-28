@@ -15,7 +15,7 @@ import type { TargetHandle } from '../src/drivers/types.js';
 import {
   interceptClientMessage, openOnDevice, rewriteDebuggerUrls, startGateway, type MetricsPolicy,
 } from '../src/gateway/gateway.js';
-import { hideWindow, sharedChrome } from './helpers/chrome.js';
+import { hidesWindows, hideWindow, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
@@ -307,7 +307,7 @@ test('when upstream /json/new fails, the gateway calls handle.openUrl and return
     },
   });
   const page = await newTarget(base, address, timeoutMs);
-  assert.deepEqual(opened, [address]);
+  assert.deepEqual(opened, [url]);
   assert.deepEqual(page, {
     ...pageAt('new', `${url}#loaded`), webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/new`,
   });
@@ -364,6 +364,20 @@ test('without a new page, a tab that already had this address is returned, or el
     assert.equal(status, 500);
     assert.equal(headers['content-type'], 'text/html');
     assert.equal(body, 'Could not create a page with PUT');
+  }
+});
+
+test('the log has no secret of an address that nothing could open, however it is written', async (t) => {
+  for (const address of [
+    'https://user:SECRET@bank.example/a?token=SECRET#SECRET', 'https://bank.example/?q=two words&token=SECRET',
+    'https:user:SECRET@bank.example/a?token=SECRET', 'HTTPS:\\\\user:SECRET@bank.example\\a?token=SECRET',
+  ]) {
+    const { port, lines } = await start(t, await stubbornBrowser(t, address, []), {
+      openUrl: async (asked) => { throw new Error(`the phone did not open ${asked}: no activity`); },
+    });
+    assert.equal((await send(port, `/json/new?${encodeURIComponent(address)}`)).status, 500);
+    assert.match(lines.join('\n'), /the phone did not open https:\/\/bank\.example\/a?/);
+    assert.doesNotMatch(lines.join('\n'), /SECRET/);
   }
 });
 
@@ -1070,7 +1084,7 @@ function plug(t: TestContext, port: number): Socket {
   return socket.on('error', () => {});
 }
 
-test('a page behind another application is brought to the front for what needs it, unseen by the client', async (t) => {
+test('a page behind another application is brought to the front, unseen by the client', hidesWindows, async (t) => {
   const real = await realPage(t);
   if (!real) return;
   const { chrome: { base }, path, valueOf } = real;

@@ -47,6 +47,8 @@ export async function coveredBrowser(t: Cleanable, app: string) {
   /** The connections that have a finger on their page. */
   const touching = new WeakSet<WebSocket>();
   let load = async (_url: string) => {};
+  /** How many expressions the pages were asked to run. */
+  let questions = 0;
   /** What to do just before some messages are answered, by method. */
   const interruptions = new Map<string, Listener>();
   /** How long a page takes to draw an image. */
@@ -124,6 +126,7 @@ export async function coveredBrowser(t: Cleanable, app: string) {
       case 'Page.createIsolatedWorld':
         return { executionContextId: worldOf(tab, params.worldName).id };
       case 'Runtime.evaluate': {
+        questions++;
         const { contextId = worldOf(tab, '').id, expression } = params;
         const world = [...tab.worlds.values()].find(({ id }) => id === contextId);
         if (!world) throw new Error('Cannot find context with specified id');
@@ -209,6 +212,7 @@ export async function coveredBrowser(t: Cleanable, app: string) {
     port: (server.address() as AddressInfo).port,
     tooEarly,
     touches,
+    get questions() { return questions; },
     get urls() { return tabs.map(({ url }) => url); },
     /** The address of the page that can be seen, if any. */
     get onScreen() { return isInFront ? front?.url : undefined; },

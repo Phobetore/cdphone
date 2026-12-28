@@ -1,5 +1,5 @@
 import { hintFor, toToolError, ToolError } from '../core/errors.js';
-import { firstFreePort } from '../core/ports.js';
+import { firstFreePort, LAST_PORT } from '../core/ports.js';
 import { isWebView } from '../drivers/android.js';
 import { browserFor, notOpen, slugForPackage } from '../drivers/browsers.js';
 import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from '../drivers/types.js';
@@ -37,6 +37,12 @@ interface Source {
 const NOTHING: ScanResult = { devices: [], targets: [] };
 /** On a busy PC, adb can fail once or twice while the phones and their connections are fine. */
 const FAILURE_LIMIT = 3;
+
+/**
+ * How far from the ports of the phones those of this PC start. Its browser is often there first, and the examples that
+ * people copy to drive a phone would otherwise reach it instead, without a word.
+ */
+const PC_PORTS = 100;
 
 /** When no phone can be used, the problem reported is that of the phone that needs the least to be ready. */
 const CLOSEST_TO_READY: DeviceStatus['state'][] = [
@@ -144,7 +150,10 @@ export class Registry {
     return source!.driver.acquire(id);
   }
 
-  /** Gives the target a port the first time, then always the same one, even if another program uses it meanwhile. */
+  /**
+   * Gives the target a port the first time, then always the same one, even if another program uses it meanwhile. The
+   * first ones are for the phones, even when none is there yet.
+   */
   portFor(id: string): Promise<number> {
     // One at a time, or two targets could get the same port.
     const port = this.#turn.then(() => this.#givePort(id));
@@ -154,11 +163,13 @@ export class Registry {
 
   async #givePort(id: string): Promise<number> {
     const { basePort, savePorts } = this.opts;
+    const hasRange = id.startsWith('local:') && basePort + PC_PORTS <= LAST_PORT;
+    const start = hasRange ? basePort + PC_PORTS : basePort;
     const known = this.#ports[id];
-    if (known !== undefined && known >= basePort) return known;
+    if (known !== undefined && known >= start) return known;
 
     const reserved = new Set(Object.values(this.#ports));
-    let port = await firstFreePort(basePort);
+    let port = await firstFreePort(start);
     while (reserved.has(port)) port = await firstFreePort(port + 1);
     const ports = { ...this.#ports, [id]: port };
     await savePorts({ ...ports });

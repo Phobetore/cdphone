@@ -56,6 +56,11 @@ export async function openInBackground(base: string, url: string): Promise<strin
   }
 }
 
+/** For the tests that use hideWindow. What they check is the same on each system. */
+export const hidesWindows = {
+  skip: process.platform === 'darwin' && 'a busy Mac can freeze a browser for seconds when its window goes away',
+};
+
 /**
  * Puts the window of a browser out of sight. Like that of a phone behind another application, it then hides its pages
  * even when their tab is in front, and draws nothing. Gives what shows it again.

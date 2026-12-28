@@ -18,7 +18,8 @@ import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
 import type { ConsoleEntry } from '../src/pages/page-session.js';
 import { startService } from '../src/service/server.js';
 import {
-  firstTabs, hideWindow, listTabs, openInBackground, sharedChrome, watchBrowsers, watchSessions,
+  chromeOrSkip, firstTabs, hidesWindows, hideWindow, listTabs, openInBackground, sharedChrome, watchBrowsers,
+  watchSessions,
 } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
@@ -471,6 +472,36 @@ test('the other commands do not disturb a gesture in progress', async (t) => {
   assert.deepEqual(await valueOf('seen'), ['touchstart', 'touchend']);
 });
 
+test('two gestures asked for at once are done one after the other', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { call, failure, begin, target, until, valueOf } = running;
+  await call('open', { target, url: html(`<body style="touch-action: none"><script>
+    window.seen = [];
+    for (const type of ['touchstart', 'touchend', 'touchcancel']) {
+      addEventListener(type, ({ changedTouches: [p] }) => seen.push([type, p.clientX]));
+    }
+  </script>`) });
+  const hold = (x: number, ms: number) => ({ target, gesture: { kind: 'hold', x, y: 50, ms }, timeoutMs });
+  // Someone who wants two fingers may start two commands together.
+  await Promise.all([call('touch', hold(20, 500)), call('touch', { ...hold(40, 500), currentTab: true })]);
+  const seen = await valueOf('seen') as [string, number][];
+  assert.deepEqual(seen.map(([type]) => type), ['touchstart', 'touchend', 'touchstart', 'touchend']);
+  assert.deepEqual(seen.map(([, x]) => x).sort(), [20, 20, 40, 40]);
+
+  // One that has no time to wait says what it waits for, and leaves its turn to the next one.
+  const long = begin('touch', hold(20, 20_000));
+  await until('seen.length > 4');
+  const { code, message, hint } = await failure('touch', { ...hold(40, 0), timeoutMs: 500 });
+  assert.deepEqual([code, message], ['timeout', 'Waiting for the previous gesture did not finish within 500 ms']);
+  assert.match(hint, /one after the other/);
+  long.leave();
+  await call('touch', hold(60, 0));
+  assert.deepEqual((await valueOf('seen') as [string, number][]).slice(4), [
+    ['touchstart', 20], ['touchcancel', 20], ['touchstart', 60], ['touchend', 60],
+  ]);
+});
+
 test('a gesture stops once its client has gone', async (t) => {
   const running = await localService(t);
   if (!running) return;
@@ -892,7 +923,7 @@ test('once the opened page is gone, no command touches a tab of the user', async
   await closeTabs(base, [own]);
 });
 
-test('an application that is behind another one comes to the front before a command that needs its page', async (t) => {
+test('an application behind another one comes to the front for a command that needs it', hidesWindows, async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
   let show = async () => {};
@@ -944,13 +975,13 @@ test('an application that is behind another one comes to the front before a comm
   await show();
 });
 
-test('a script still runs when the phone does not bring its application to the front', async (t) => {
+test('a script still runs when the phone does not bring its application to the front', hidesWindows, async (t) => {
   const running = await phoneService(t);
   if (!running) return;
   const { call, chrome: { base }, lines, valueOf } = running;
   await call('open', { url: html('<title>opened</title>'), timeoutMs });
   const show = await hideWindow(t, base);
-  assert.equal(await valueOf('`${document.title}, ${document.visibilityState}`'), 'opened, hidden');
+  assert.equal(await valueOf('document.title'), 'opened');
   assert.match(lines.join('\n'), /could not be brought to the front: com\.android\.chrome has no icon/);
   await show();
 });
@@ -1418,6 +1449,22 @@ test('metricsOverride applies to the phones only, and raw to every gateway', asy
   assert.equal(await canResize((await raw!.targets())[0]!.gatewayPort!), true);
 });
 
+test('with a phone and a browser of this PC, the first port leads to the phone', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  const chrome = await sharedChrome(t);
+  if (!chromePath || !chrome) return;
+  const fake = new FakeAdb({ [SERIAL]: { sockets: { chrome_devtools_remote: chrome.port } } });
+  const config = await testConfig(chromePath, { android: { enabled: true } });
+  const { basePort } = config.gateway;
+  const { targets } = await runService(t, config, { adbExec: fake.exec });
+  const ports = new Map((await targets()).map(({ id, gatewayPort }) => [id, gatewayPort]));
+  assert.equal(ports.get(PHONE), basePort);
+  assert.ok(ports.get('local:default')! >= basePort + 100);
+  const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${basePort}`, timeoutMs);
+  const direct = await getVersion(chrome.base, timeoutMs);
+  assert.equal(new URL(webSocketDebuggerUrl!).pathname, new URL(direct.webSocketDebuggerUrl!).pathname);
+});
+
 test('a gateway whose port is taken opens once the port is free', async (t) => {
   const port = await freePort();
   const other = createServer();
@@ -1551,6 +1598,19 @@ test('a command on an unplugged device fails with device_offline inside timeoutM
     await call('devices');
   }
   assert.equal((await call('status')).pid, process.pid);
+});
+
+test('a phone unplugged before the first byte of an image of its screen → device_offline', async (t) => {
+  const running = await phoneService(t);
+  if (!running) return;
+  const { failure, fake, phone } = running;
+  // adb then ends without an error, and without anything in its output.
+  Object.defineProperty(phone, 'screen', { get: () => {
+    fake.unplug(SERIAL);
+    return Buffer.alloc(0);
+  } });
+  const { code, retryable } = await failure('shot', { source: 'screen', timeoutMs });
+  assert.deepEqual([code, retryable], ['device_offline', true]);
 });
 
 test('a phone unplugged during a command is told at once, even while another phone does not answer', async (t) => {

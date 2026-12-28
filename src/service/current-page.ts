@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createTab } from '../cdp/browser.js';
-import { closeTarget, newTarget, type CdpTargetInfo } from '../cdp/http.js';
+import { createTab, requestTab } from '../cdp/browser.js';
+import { closeTarget, type CdpTargetInfo } from '../cdp/http.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
@@ -13,6 +13,7 @@ import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js
 import { showAppOf, showPage, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { ShownTab } from './shown-tab.js';
 import { baseOf, hasTabsOfUser, listTabs, waitForTabs, type OnSilence } from './tabs.js';
+import { Turns } from './turns.js';
 
 /** How long one tab can keep the others from being tried. */
 const ATTACH_LIMIT_MS = 5000;
@@ -27,6 +28,8 @@ const STATUS_LIMIT_MS = 2000;
 const NOTE_LIMIT_MS = 1000;
 const WAIT_HINT = 'Another command is still opening a page on this target. Wait for it to end, or stop it. '
   + 'You can also allow more time with --timeout.';
+const GESTURE_HINT = 'The gestures of a page are done one after the other. Allow more time with --timeout, or use a pinch '
+  + 'for two fingers at once.';
 /** The hint of a command whose page is gone, although its browser has just answered. */
 const PAGE_GONE = 'Its tab or its browser was closed. Open the page again with "cdphone open <url>".';
 /** The same for a WebView, where "open" needs a page to load the address in. */
@@ -79,7 +82,10 @@ export class CurrentPage {
   #pastEnd = -Infinity;
   /** The number of the last entry that the session has got again from before "open". */
   #lastOld = 0;
-  #turn: Promise<unknown> = Promise.resolve();
+  /** Two commands at once would otherwise each open a session, or load their pages over each other. */
+  readonly #turns = new Turns('Waiting for the previous command', WAIT_HINT);
+  /** Two gestures at once would lift the fingers of each other. */
+  readonly gestures = new Turns('Waiting for the previous gesture', GESTURE_HINT);
   /** The commands that work on the page, apart from "open". */
   readonly #inProgress = new Set<Promise<void>>();
   /** Whether "open" is going to another tab. A new command then waits for this tab. */
@@ -125,7 +131,7 @@ export class CurrentPage {
     { canStayBehind = false, mustBeShown }: UseOptions & { canStayBehind?: boolean } = {},
   ): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
-    const { page, end } = live ? this.#begin(live) : await this.#inTurn(budget, async () => {
+    const { page, end } = live ? this.#begin(live) : await this.#turns.take(budget, async () => {
       const onSilence = canStayBehind ? undefined : this.#bringerOf(handle, budget);
       const find = () => {
         if (this.#isOpened) return this.#returnToOpened(handle, budget, onSilence);
@@ -153,7 +159,7 @@ export class CurrentPage {
     waitFor: string | true | undefined,
     budget: Budget,
   ): Promise<{ url: string; status: number | null }> {
-    return this.#inTurn(budget, async () => {
+    return this.#turns.take(budget, async () => {
       this.#handle = handle;
       // Before the browser opens or shows any tab. A WebView has none, and its page is enough to tell.
       if (!isWebView(handle.descriptor.id)) await showApp(handle, budget, this.log);
@@ -226,22 +232,6 @@ export class CurrentPage {
     this.#inProgress.add(work);
     void work.then(() => this.#inProgress.delete(work));
     return { page, end };
-  }
-
-  /** Two commands at once would otherwise each open a session, or load their pages over each other. */
-  async #inTurn<T>(budget: Budget, work: () => Promise<T>): Promise<T> {
-    const { left, signal } = budget;
-    const wait = new Budget('Waiting for the previous command', left, { hint: WAIT_HINT, signal });
-    const before = this.#turn;
-    let finish = () => {};
-    const finished = new Promise<void>((resolve) => { finish = resolve; });
-    this.#turn = before.then(() => finished);
-    try {
-      await withTimeout(before, left, wait.step, signal).catch(() => { throw wait.spent(); });
-      return await work();
-    } finally {
-      finish();
-    }
   }
 
   async #pageToLoad(
@@ -429,14 +419,18 @@ export class CurrentPage {
   /** The address is only loaded afterwards: nobody could close a dialog box that opens before the session. */
   async #createTab(handle: TargetHandle, url: string, budget: Budget): Promise<NewTab> {
     const failures: ToolError[] = [];
-    for (const create of [newTarget, createTab]) {
+    /** Whether the browser was late although this step had all the time that it can get, whatever that of the command. */
+    let isSlow = false;
+    for (const create of [requestTab, createTab]) {
+      const limitMs = Math.min(NEW_TAB_LIMIT_MS, budget.left / 2);
       // Without the signal: the browser may open the tab all the same, and nobody would know which one it is.
-      const share = new Budget('Opening a tab', Math.min(NEW_TAB_LIMIT_MS, budget.left / 2));
+      const share = new Budget('Opening a tab', limitMs);
       try {
         const tab = await create(await baseOf(handle, share), 'about:blank', share.left);
         return { tab, isOwn: true, isLoading: false };
       } catch (e) {
         failures.push(toToolError(e));
+        isSlow = toToolError(e).code === 'timeout' && limitMs === NEW_TAB_LIMIT_MS;
         // It would not answer the other way either.
         if (toToolError(e).code === 'timeout') break;
       }
@@ -453,7 +447,7 @@ export class CurrentPage {
       signal?.throwIfAborted();
       this.log(forLog(`${problem}. The device could not open it either: ${toToolError(e).message}`));
     }
-    throw withoutNewTab(handle, failures[0]!);
+    throw withoutNewTab(handle, failures[0]!, isSlow);
   }
 
   async #attach(tab: CdpTargetInfo, { left, signal }: Budget, timeoutMs = left): Promise<PageSession> {
@@ -496,8 +490,14 @@ function notOpened(id: string): ToolError {
 }
 
 /** What to say once Android has not opened the address either. The usual advice is to run this very command. */
-function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: ToolError): ToolError {
+function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: ToolError, isSlow: boolean): ToolError {
   const { code, message } = failure;
+  if (isSlow) {
+    // More time for the command would not give more to this step.
+    const hint = driver === 'local' ? 'The browser may be busy: run the command again in a few seconds.'
+      : 'Look at the phone: the browser can be busy, or behind another application. Then run the command again.';
+    return new ToolError(code, message, { hint, retryable: true });
+  }
   if (driver === 'local' || (code !== 'browser_not_running' && code !== 'target_not_found')) return failure;
   return new ToolError('browser_not_running', `${id} did not open a tab: ${message}`, {
     hint: 'Look at the phone: the browser can be waiting for you to go through its first screens, or something can '

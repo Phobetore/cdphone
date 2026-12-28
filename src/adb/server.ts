@@ -9,7 +9,7 @@ const DEFAULT_PORT = 5037;
 const WORD = 4;
 
 /** The server or the phone has said no. */
-class Refusal extends Error {}
+export class Refusal extends Error {}
 
 /** The end of the answer never came, so the phone may have opened the port all the same. */
 export class NoAnswer extends Error {}

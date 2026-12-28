@@ -43,19 +43,22 @@ Give `--timeout` to a command that may take long, and look at `retryable` in the
 
 ## Puppeteer, Playwright and others
 
-Each target has a port of this computer that answers like a Chrome started with `--remote-debugging-port`.
-`cdphone devices` shows it:
+Each target has a port of this computer that answers like a Chrome started with `--remote-debugging-port`. It is open
+while the service runs, so start it with `cdphone up` first. `cdphone devices` shows which port is whose:
 
 ```console
 $ cdphone devices
-DEVICE  NAME     STATE
-local   This PC  ready
 
-TARGET         ALIAS  BROWSER               PORT
-local:default  -      Chrome 151.0.7922.34  9222
+  ● Pixel 8         R5CT1234
+    └ Chrome 151    -t R5CT1234   127.0.0.1:9222
+  ● This computer   local
+    └ Chrome 151    -t local      127.0.0.1:9322
+
+  Without -t, the commands go to Chrome on Pixel 8.
 ```
 
-A target keeps its port from one start of the service to the next, so a script can keep the address.
+The first browser of a phone usually gets 9222, and that of this computer 9322, or the next free port. A target then
+keeps its port from one start of the service to the next, so a script can keep the address.
 
 With [Puppeteer](https://pptr.dev) (`npm install puppeteer-core`):
 
@@ -85,11 +88,11 @@ await browser.close();
 ```
 
 [examples/witness-bench.mjs](../examples/witness-bench.mjs) does the same with nothing but Node.js: it opens a tab,
-loads a scene, touches it, takes a screenshot and closes the tab.
+loads a scene, touches it, takes a screenshot and closes the tab. Here in the browser of this computer:
 
 ```console
 $ cdphone up --serve examples/pages
-$ node examples/witness-bench.mjs 9222 http://localhost:4780/scene.html
+$ node examples/witness-bench.mjs 9322 http://localhost:4780/scene.html
 {"ok":true,"renderer":"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)","pixel":[102,153,51,255],"screenshotBytes":3265,"consoleLines":1,"touchSeen":true}
 ```
 
@@ -101,8 +104,8 @@ $ node examples/witness-bench.mjs 9222 http://localhost:4780/scene.html
   Set [`gateway.metricsOverride`](configuration.md) to change this.
 - The phone is woken before a message that follows 10 seconds of silence.
 - When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
-  click or a touch. Its pages draw nothing until then. If it does not come within about five seconds, the script gets an
-  error that says so, and cdphone waits five more seconds before it tries again.
+  touch, a click, or a move of the mouse. Its pages draw nothing until then. If it does not come within about five
+  seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

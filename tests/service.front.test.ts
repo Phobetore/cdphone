@@ -26,6 +26,7 @@ const DRAWN = 'new Promise((resolve) => requestAnimationFrame(() => resolve("dra
 const LOOK = 'dumpsys activity activities';
 const TAP = { gesture: { kind: 'tap', x: 1, y: 1 } };
 const TOUCH = 'Input.dispatchTouchEvent';
+const MOUSE = 'Input.dispatchMouseEvent';
 const CAPTURE = 'Page.captureScreenshot';
 
 /** How long something takes, in milliseconds, with what it gives. */
@@ -546,6 +547,43 @@ test('a script that shows, captures or touches a page through the port brings th
     await page.send('Page.captureScreenshot');
     assert.equal(browser.onScreen, url);
   }
+});
+
+test('a mouse that moves over the page, or turns its wheel, brings the browser back too, at little cost', async (t) => {
+  const { browser, call, fake, script, show } = await phoneToLeave(t);
+  await call('open', { url, timeoutMs });
+  const { page } = await script();
+  const looks = () => fake.received(LOOK).length;
+  const mouse = (type: string, params: object = {}) => page.send(MOUSE, { type, x: 1, y: 1, ...params });
+  // As Puppeteer and Playwright write it, then with nothing but what the protocol requires.
+  for (const act of [
+    () => mouse('mouseMoved', { button: 'none', buttons: 0 }), () => mouse('mouseMoved'),
+    () => mouse('mouseWheel', { deltaX: 0, deltaY: 100 }),
+    () => page.send('Input.emulateTouchFromMouseEvent', { type: 'mouseMoved', x: 1, y: 1, button: 'none' }),
+  ]) {
+    show([HOME]);
+    // What was seen of the phone is believed for two seconds.
+    await sleep(2100);
+    await act();
+    assert.equal(browser.onScreen, url);
+  }
+
+  // A script can move the mouse by hundreds of steps, and the page has other things to do than to answer each time.
+  const [before, questions, startedAt] = [looks(), browser.questions, Date.now()];
+  for (let i = 0; i < 300; i++) await mouse('mouseMoved', { button: 'none', buttons: 0 });
+  const allowed = 1 + (Date.now() - startedAt) / 2000;
+  assert.ok(looks() - before <= allowed, `the phone was asked ${looks() - before} times`);
+  assert.ok(browser.questions - questions <= allowed, `the page was asked ${browser.questions - questions} times`);
+
+  // In the middle of a drag, the gesture goes on as it can.
+  show([HOME]);
+  await sleep(2100);
+  const last = looks();
+  for (const pressed of [{ button: 'left', buttons: 1 }, { button: 'left' }, { buttons: 1 }]) {
+    await mouse('mouseMoved', pressed);
+  }
+  await mouse('mouseReleased', { button: 'left', buttons: 0 });
+  assert.deepEqual([looks(), browser.onScreen], [last, undefined]);
 });
 
 test('a tab behind another one is not a browser behind another application', async (t) => {

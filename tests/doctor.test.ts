@@ -229,6 +229,7 @@ test('the checks attach to no tab of the user, and what these tabs said is not k
   const { fake, chrome: { base }, config, call, failure } = running;
   const own = await newTarget(base, html('<title>owner</title><script>console.log("private")</script>'), timeoutMs);
   cleanUp(t, () => closeTarget(base, own.id, timeoutMs));
+  while ((await listTabs(base)).find(({ id }) => id === own.id)?.title !== 'owner') await sleep(20);
   const { visited } = await watchSessions(t, base);
   const { red, of } = await examine({}, {
     adb: new Adb(fake.exec, 5000),
