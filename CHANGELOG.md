@@ -3,6 +3,10 @@
 The versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version can change how a command
 behaves: it is then written here.
 
+## 0.1.1
+
+cdphone is in the npm registry: `npm install -g cdphone`.
+
 ## 0.1.0
 
 First version.
