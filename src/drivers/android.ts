@@ -1,7 +1,7 @@
 import type { Adb } from '../adb/adb.js';
 import {
-  parseAwake, parseDeviceName, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, quoteForDeviceShell,
-  type AdbDevice,
+  parseAwake, parseDeviceName, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, parseVisibleApps,
+  quoteForDeviceShell, VISIBLE_APPS, type AdbDevice,
 } from '../adb/parse.js';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
@@ -181,7 +181,10 @@ class AndroidDriver implements Driver {
         phone.ownRoutes.set(port, hostPort);
         return outcome;
       },
-      ...(app !== undefined && { bringToFront: () => this.#bringToFront(id, app) }),
+      ...(app !== undefined && {
+        bringToFront: () => this.#bringToFront(id, app),
+        isInFront: async () => (await readVisibleApps(this.#adb, serial))?.includes(app),
+      }),
       openUrl: async (url) => {
         const what = `-a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app ? ` -p ${app}` : ''}`;
         const problem = await this.#startActivity(serial, what);
@@ -659,6 +662,17 @@ export async function readWindow(adb: Adb, serial: string): Promise<string> {
     });
   }
   return answer;
+}
+
+/** The packages of the applications that can be seen on the phone, or undefined when it does not say. */
+async function readVisibleApps(adb: Adb, serial: string): Promise<string[] | undefined> {
+  try {
+    return parseVisibleApps(await adb.shell(serial, `dumpsys activity activities | grep -E '${VISIBLE_APPS}'`));
+  } catch (e) {
+    // "grep" fails when it finds nothing.
+    if (toToolError(e).code === 'internal') return undefined;
+    throw e;
+  }
 }
 
 /** The DevTools sockets open on the phone: their inodes, by name. */

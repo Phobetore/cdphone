@@ -86,13 +86,19 @@ you were reading. If you have just opened another one in the background, they ca
 
 `--current-tab` makes a command act on the tab that the browser shows, whatever `open` has done. A tab that you have
 opened in the background is not used, and the command fails when no tab is shown. cdphone leaves the tab when the
-command ends, or 10 seconds after the last look at its console, and keeps nothing of what it said. On a phone, its
-dialog boxes wait for you, while cdphone accepts those of the page that it has opened. `--since` and `--follow` stay
-with the tab where they have begun, even when you show another one.
+command ends, or 10 seconds after the last look at its console, and keeps nothing of what it said. If you hide the page
+during a touch, cdphone stays until you come back to it, as the page would otherwise never see the finger go up. On a
+phone, its dialog boxes wait for you, while cdphone accepts those of the page that it has opened. `--since` and
+`--follow` stay with the tab where they have begun, even when you show another one.
 
 A page hidden by another tab, or by another application of the phone, draws nothing and takes no touch. So each command
 brings its page to the front, except `console` and `shot --source screen`, which shows the screen as it is. If a script
 of yours works [through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
+
+On a phone, `open`, `touch` and a `shot` of the page only succeed with the page on the screen. If the browser does not
+come to the front, or leaves it before the end, they
+[fail within a few seconds](troubleshooting.md#the-browser-stays-behind-another-application). `eval` and `info` wait for
+it for about two seconds, then go on without it.
 
 A WebView opens no tab: the commands use the page that the application shows, and `open` loads its address there.
 

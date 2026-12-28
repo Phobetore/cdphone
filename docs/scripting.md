@@ -101,7 +101,8 @@ $ node examples/witness-bench.mjs 9222 http://localhost:4780/scene.html
   Set [`gateway.metricsOverride`](configuration.md) to change this.
 - The phone is woken before a message that follows 10 seconds of silence.
 - When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
-  click or a touch. Its pages draw nothing until then.
+  click or a touch. Its pages draw nothing until then. If it does not come within about five seconds, the script gets an
+  error that says so, and cdphone waits five more seconds before it tries again.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

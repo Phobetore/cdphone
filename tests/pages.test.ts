@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
+import { displayOf } from '../src/cdp/visibility.js';
 import { ToolError, withTimeout } from '../src/core/errors.js';
 import { cropPng, decodePng, pngSize } from '../src/core/png.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
@@ -1303,17 +1304,19 @@ test('crash ends a page that a script blocks', async (t) => {
   await page.crash({ timeoutMs });
 });
 
-test('attach brings the page to the front', async (t) => {
+test('attach leaves the tabs where they are, and bringToFront shows the page', async (t) => {
   const behind = await openPage(t);
   const inFront = await openPage(t);
   if (!behind || !inFront) return;
   assert.equal(await behind.valueOf('document.visibilityState'), 'hidden');
   const again = await PageSession.attach(behind.wsUrl, { timeoutMs });
   cleanUp(t, () => again.close());
+  assert.equal(await behind.valueOf('document.visibilityState'), 'hidden');
+  await again.bringToFront({ timeoutMs });
   assert.equal(await behind.valueOf('document.visibilityState'), 'visible');
 });
 
-test('isShown tells whether the page is hidden, whatever its scripts say, and leaves little in it', async (t) => {
+test('a page tells whether it is on the screen, whatever its scripts say, and little is left in it', async (t) => {
   const behind = await openPage(t);
   const inFront = await openPage(t);
   if (!behind || !inFront) return;
@@ -1324,17 +1327,47 @@ test('isShown tells whether the page is hidden, whatever its scripts say, and le
   await client.send('Runtime.enable');
   const lie = 'Object.defineProperty(document, "visibilityState", { get: () => "visible" }), document.visibilityState';
   assert.equal(await behind.valueOf(lie), 'visible');
-  for (let i = 0; i < 3; i++) assert.equal(await behind.page.isShown({ timeoutMs }), false);
-  assert.equal(await inFront.page.isShown({ timeoutMs }), true);
+  for (let i = 0; i < 3; i++) assert.equal(await behind.page.display({ timeoutMs }), 'hidden');
+  assert.equal(await inFront.page.display({ timeoutMs }), 'shown');
   assert.deepEqual(worlds, ['', 'cdphone']);
 
   // While the page goes to another address, the frame or its world can be gone from one question to the next.
   const site = await serve(t, { '/': '<title>next</title>' });
   const answers = await Promise.all([
-    ...Array.from({ length: 20 }, async (_, i) => sleep(i * 5).then(() => inFront.page.isShown({ timeoutMs }))),
+    ...Array.from({ length: 20 }, async (_, i) => sleep(i * 5).then(() => inFront.page.display({ timeoutMs }))),
     inFront.page.navigate(`${site}/`, { timeoutMs }),
   ]);
-  assert.ok(answers.slice(0, -1).every((answer) => answer === true));
+  assert.ok(answers.slice(0, -1).every((answer) => answer === 'shown'));
+});
+
+test('a page that is visible, but draws nothing, is not on the screen', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  const client = await CdpClient.connect(opened.wsUrl, { timeoutMs });
+  cleanUp(t, () => client.close());
+  const display = () => displayOf((method, params) => client.send(method, params));
+  const { frameTree } = await client.send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+  const { executionContextId: contextId } = await client.send<{ executionContextId: number }>(
+    'Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'cdphone' },
+  );
+  const run = async (expression: string) => (
+    (await client.send<{ result: { value: unknown } }>('Runtime.evaluate', { expression, contextId })).result.value
+  );
+  // As behind another application of a phone, where the images asked for wait until it is back.
+  await run('globalThis.images = [], globalThis.requestAnimationFrame = (draw) => images.push(draw)');
+  const draw = () => run('images.splice(0).map((draw) => draw()).length');
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([await display(), await display()], ['still', 'still']);
+    assert.equal(await draw(), 1);
+    assert.deepEqual([await display(), await draw()], ['shown', 0]);
+
+    // What it drew before it was hidden proves nothing afterwards, even if nobody has asked meanwhile.
+    const other = await openPage(t);
+    assert.equal(await opened.valueOf('document.visibilityState'), 'hidden');
+    if (i > 0) assert.equal(await display(), 'hidden');
+    await other!.closeTab();
+    await opened.page.bringToFront({ timeoutMs });
+  }
 });
 
 test('a session tells when its connection has ended', async (t) => {

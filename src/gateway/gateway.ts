@@ -9,10 +9,12 @@ import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { createTab } from '../cdp/browser.js';
 import { MAX_PAYLOAD } from '../cdp/client.js';
 import { ask, listTargets, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
-import { VISIBILITY } from '../cdp/visibility.js';
+import { DRAWS, VISIBILITY } from '../cdp/visibility.js';
+import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import { listenOnLocalhost } from '../core/ports.js';
+import { isOnScreen, showApp } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
 
 /** What to do with a message that sets the size of the page, when the page is on a real screen. */
@@ -53,12 +55,25 @@ const PRESENCE_CHECK_MS = 2000;
 /** What only works on a page that is shown. */
 const NEEDS_SHOWN = new RegExp('"(?:Page\\.(?:bringToFront|captureScreenshot|startScreencast)'
   + '|Input\\.(?:dispatch(?:Touch|Mouse)Event|emulateTouchFromMouseEvent|synthesize\\w+Gesture))"');
+/** What shows a tab without a word to its page, which then says that it is visible wherever the browser is. */
+const SHOWS_TAB = /"Target\.(?:activateTarget|createTarget)"/;
 /** The types of the events that begin a gesture. The page is then shown for the next ones. */
 const BEGINNINGS = [undefined, 'touchStart', 'mousePressed'];
 /** Longer than any of these messages, which would take a while to look for in a long one. */
 const SHORT_LENGTH = 10_000;
 /** How long a page can take to say whether it is shown. */
 const VISIBILITY_LIMIT_MS = 1000;
+const SHOW_LIMIT_MS = 15_000;
+/**
+ * How long an answer of the phone is trusted. It takes about 200 ms, which a script that touches the page hundreds of
+ * times must not lose each time. A phone that does not answer would make it lose seconds: it is left alone for longer.
+ */
+const IN_FRONT_MS = 2000;
+const UNKNOWN_MS = 20_000;
+/** How long a refusal is repeated without another try, and how often the phone is asked if the user has ended it. */
+const REFUSED_MS = 5000;
+const REFUSED_LOOK_MS = 500;
+const GIVEN_UP = 'the connection ended while the browser was behind another application';
 /** The questions of the gateway go from this number down, where no client goes. */
 const FIRST_QUESTION = -1_000_000_000;
 const REFUSAL_LOG_INTERVAL_MS = 60_000;
@@ -125,6 +140,12 @@ function createProxy(
 ): Server {
   const log = (line: string) => write(`${handle.descriptor.id}: ${line}`);
   const logRefusal = refusalLog(log);
+  /** Until when the browser is taken to be in front of the other applications of the phone. */
+  let inFrontUntil = -Infinity;
+  /** Why it did not come there, until when this is the answer, and when the phone has last confirmed it. */
+  let refusal: { reason: string; until: number; seenAt: number } | undefined;
+  /** The phone is asked once for all the messages that wait for it, whatever their connection. */
+  let phoneTurn: Promise<unknown> = Promise.resolve();
 
   const server = createServer({
     maxHeaderSize: MAX_HEADERS,
@@ -168,6 +189,7 @@ function createProxy(
     checkOrigin(req, localPort);
     const [, command, query = ''] = /^\/json(?:\/([^/?]*)[^?]*)?(?:\?(.*))?$/s.exec(path) ?? notFound(path);
     const relayed = command === 'new' ? await openPage(req.socket, path, query) : await relay(method, path);
+    if (command === 'new' || command === 'activate') inFrontUntil = -Infinity;
     return relayed.status === 200 ? { ...relayed, body: rewriteBody(relayed.body, localPort) } : relayed;
   }
 
@@ -244,6 +266,26 @@ function createProxy(
     return upstream;
   }
 
+  function inPhoneTurn<T>(work: () => Promise<T>): Promise<T> {
+    const result = phoneTurn.then(work);
+    phoneTurn = result.catch(() => {});
+    return result;
+  }
+
+  /** The reason of the last refusal, as long as it holds. */
+  async function lastRefusal(): Promise<string | undefined> {
+    const now = performance.now();
+    if (!refusal || now >= refusal.until) return undefined;
+    if (now - refusal.seenAt >= REFUSED_LOOK_MS) {
+      if (await isOnScreen(handle, new Budget('Looking at the screen', SHOW_LIMIT_MS), log)) {
+        refusal = undefined;
+        return undefined;
+      }
+      refusal.seenAt = performance.now();
+    }
+    return refusal.reason;
+  }
+
   function join(client: WebSocket, upstream: WebSocket): void {
     // Nothing tells whether the phone is awake when a client arrives.
     let lastMessageAt = -Infinity;
@@ -254,18 +296,84 @@ function createProxy(
     /** What the gateway itself has asked the browser, by number. The client must not see the answers. */
     const questions = new Map<number, (answer: string) => void>();
     let lastQuestion = FIRST_QUESTION;
+    /**
+     * Until when a page is taken to be hidden by another tab, by session: it was hidden although the browser was in
+     * front.
+     */
+    const behindTabUntil = new Map<string | undefined, number>();
+    /** Whether a message was given up because one side had left. The next ones have the same fate. */
+    let isGivenUp = false;
 
-    /** Behind another application, a page draws nothing. It tells so itself, and the phone is only asked to then. */
-    const show = async (sessionId: string | undefined): Promise<void> => {
+    /** The value of an expression in a page, or nothing when it does not come in time. */
+    const valueOf = async (expression: string, sessionId: string | undefined): Promise<unknown> => {
       const id = --lastQuestion;
       const answered = new Promise<string>((resolve) => { questions.set(id, resolve); });
-      const params = { expression: VISIBILITY, returnByValue: true };
+      const params = { expression, returnByValue: true, awaitPromise: true };
       upstream.send(JSON.stringify({ id, sessionId, method: 'Runtime.evaluate', params }));
-      const answer = await withTimeout(answered, VISIBILITY_LIMIT_MS, 'Looking at the page').catch(() => '');
-      if (!answer.includes('"hidden"')) return;
-      await handle.bringToFront?.().catch((e: unknown) => {
-        log(`the application could not be brought to the front: ${explain(e)}`);
+      try {
+        const answer = await withTimeout(answered, VISIBILITY_LIMIT_MS, 'Looking at the page');
+        return (JSON.parse(answer) as { result?: { result?: { value?: unknown } } }).result?.result?.value;
+      } catch {
+        return undefined;
+      }
+    };
+
+    /**
+     * Puts the browser in front, as its pages draw nothing behind another application. There, a page says that it is
+     * hidden, but no longer does once anything has asked its tab to come to the front. So the phone is asked too, but
+     * not each time. Gives the reason when the browser cannot be shown.
+     */
+    const show = async ({ method, sessionId }: PageMessage): Promise<string | undefined> => {
+      if (isGivenUp) return GIVEN_UP;
+      const known = await inPhoneTurn(lastRefusal);
+      if (known !== undefined) return known;
+      const isHidden = await valueOf(VISIBILITY, sessionId) === 'hidden';
+      if (!isHidden) behindTabUntil.delete(sessionId);
+      // The browser can have left the screen since, without any change for a page that was hidden already.
+      const mustAsk = isHidden && method === 'Page.bringToFront';
+      const isKnown = () => (
+        !mustAsk && performance.now() < (isHidden ? behindTabUntil.get(sessionId) ?? -Infinity : inFrontUntil)
+      );
+      if (isKnown()) return undefined;
+      return inPhoneTurn(async () => {
+        // Another connection may have had the answer meanwhile.
+        const reason = await lastRefusal();
+        if (reason !== undefined || isKnown()) return reason;
+        return bringBrowser(method, sessionId, isHidden);
       });
+    };
+    const bringBrowser = async (
+      method: string,
+      sessionId: string | undefined,
+      isHidden: boolean,
+    ): Promise<string | undefined> => {
+      const isWanted = () => client.readyState === WebSocket.OPEN && upstream.readyState === WebSocket.OPEN;
+      try {
+        const budget = new Budget('Showing the browser', SHOW_LIMIT_MS);
+        const state = await showApp(handle, budget, log, { isHidden, isWanted });
+        if (state === 'behind') {
+          isGivenUp = true;
+          log(`${method} was given up: ${GIVEN_UP}`);
+          return GIVEN_UP;
+        }
+        inFrontUntil = performance.now() + (state === 'unknown' ? UNKNOWN_MS : IN_FRONT_MS);
+        if (isHidden && state === 'in front') behindTabUntil.set(sessionId, inFrontUntil);
+        return undefined;
+      } catch (e) {
+        const { code, message } = toToolError(e);
+        // Android only tells of the activities, and a WebView can be in a keyboard or over the other applications.
+        if (code === 'browser_not_running' && !isHidden && await valueOf(DRAWS, sessionId) === true) {
+          log(`${message}, but its page draws`);
+          inFrontUntil = performance.now() + UNKNOWN_MS;
+          return undefined;
+        }
+        // This advice is for someone who types commands.
+        const reason = explain(e).replace('run the command again', 'try again');
+        const now = performance.now();
+        refusal = { reason, until: now + REFUSED_MS, seenAt: now };
+        log(`${method} was refused: ${reason}`);
+        return reason;
+      }
     };
     /** Whether this message answers the gateway. */
     const isForGateway = (data: RawData): boolean => {
@@ -289,10 +397,19 @@ function createProxy(
       const now = performance.now();
       if (now - lastMessageAt > SILENCE_LIMIT_MS) turn = turn.then(wake);
       lastMessageAt = now;
-      const shown = handle.bringToFront && pageToShow(text);
-      if (shown) turn = turn.then(() => show(shown.sessionId));
+      const needsShown = handle.bringToFront && pageToShow(text);
+      const showsTab = handle.bringToFront && SHOWS_TAB.test(text);
       const noteSent = fromClient(data);
-      turn = turn.then(() => upstream.send(data, { binary: isBinary }, noteSent));
+      turn = turn.then(async () => {
+        const problem = needsShown && await show(needsShown);
+        if (problem === undefined) {
+          upstream.send(data, { binary: isBinary }, noteSent);
+          if (showsTab) inFrontUntil = -Infinity;
+          return;
+        }
+        const { id, sessionId } = needsShown!;
+        client.send(JSON.stringify({ id, error: { code: -32_000, message: problem }, sessionId }), noteSent);
+      });
     });
     // While nothing is read from a client, only a message that cannot reach it tells that it has left.
     const check = setInterval(() => {
@@ -544,14 +661,14 @@ export function rewriteDebuggerUrls<T>(json: T, gatewayPort: number): T {
   }) as T;
 }
 
-/** The session of the page that has to be shown for this message to be of any use, if there is one. */
-function pageToShow(raw: string): { sessionId?: string } | undefined {
+interface PageMessage { id: number; method: string; sessionId?: string }
+
+/** This message, if its page has to be shown for it to be of any use. */
+function pageToShow(raw: string): PageMessage | undefined {
   if (raw.length > SHORT_LENGTH || !NEEDS_SHOWN.test(raw)) return undefined;
   try {
-    const { method, params, sessionId } = JSON.parse(raw) as {
-      method: string; params?: { type?: string }; sessionId?: string;
-    };
-    return NEEDS_SHOWN.test(`"${method}"`) && BEGINNINGS.includes(params?.type) ? { sessionId } : undefined;
+    const { id, method, params, sessionId } = JSON.parse(raw) as PageMessage & { params?: { type?: string } };
+    return NEEDS_SHOWN.test(`"${method}"`) && BEGINNINGS.includes(params?.type) ? { id, method, sessionId } : undefined;
   } catch {
     return undefined;
   }

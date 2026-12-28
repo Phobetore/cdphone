@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { CdpClient, tooLarge } from '../cdp/client.js';
-import { isVisible } from '../cdp/visibility.js';
+import { displayOf, type Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
 import { cropPng, pngSize } from '../core/png.js';
@@ -118,6 +118,8 @@ export class PageSession {
   #asked: string | undefined;
   /** Until this page comes, the number of the last entry before each one that does. */
   #arrivals: Map<string, number> | undefined;
+  /** The touches that the page has not taken yet. */
+  readonly #touches = new Set<Promise<void>>();
   #evaluations = 0;
   #releasePlanned = false;
   #crashed = false;
@@ -125,8 +127,8 @@ export class PageSession {
   #isEnding = false;
 
   /**
-   * The entries of the console are numbered from "firstSeq". "onCrash" is not called when cdphone ends the page. A
-   * guest is in a tab of the user: it does not bring it to the front, and leaves its dialog boxes to whoever sees them.
+   * The tab stays where it is. The entries of the console are numbered from "firstSeq". "onCrash" is not called when
+   * cdphone ends the page. A guest is in a tab of the user: it leaves its dialog boxes to whoever sees them.
    */
   static async attach(
     wsUrl: string,
@@ -144,7 +146,6 @@ export class PageSession {
         session.#client.send('Inspector.enable').catch(() => {});
         for (const method of ['Page.enable', 'Runtime.enable', 'Log.enable']) await session.#send(budget, method);
         session.#sortEntries();
-        if (!isGuest) await session.#send(budget, 'Page.bringToFront');
       });
     } catch (e) {
       await session.close();
@@ -258,19 +259,22 @@ export class PageSession {
     });
   }
 
-  /** Another tab in front hides the page, which then draws nothing, and only takes a touch once it is shown again. */
+  /**
+   * Another tab in front hides the page, which then draws nothing, and only takes a touch once it is shown again. On a
+   * phone, the browser has to be in front already: its page would otherwise believe that it is shown.
+   */
   bringToFront({ timeoutMs, signal }: Limits): Promise<void> {
     const budget = new Budget('Bringing the page to the front', timeoutMs, { signal });
     return this.#run(budget, async () => { await this.#sendOnceActive(budget, 'Page.bringToFront'); });
   }
 
-  /** Whether the page is shown. In front of the other tabs, it can still be behind another application. */
-  isShown({ timeoutMs, signal }: Limits): Promise<boolean> {
+  /** Whether the page is on the screen. In front of the other tabs, it can still be behind another application. */
+  display({ timeoutMs, signal }: Limits): Promise<Display> {
     const budget = new Budget('Looking whether the page is shown', timeoutMs, { signal });
     return this.#run(budget, async () => {
       for (;;) {
         try {
-          return await isVisible((method, params) => this.#send(budget, method, params));
+          return await displayOf((method, params) => this.#send(budget, method, params));
         } catch (e) {
           // The page is on its way to another address.
           if (!isRefusal(e)) throw e;
@@ -356,12 +360,13 @@ export class PageSession {
           due += delayMs;
           const wait = due - performance.now();
           if (wait > 0) await this.#pause(wait, budget, ended);
-          await this.#send(budget, 'Input.dispatchTouchEvent', { type, touchPoints });
+          const { left } = budget;
+          await withTimeout(this.#sendTouch(type, touchPoints), left, budget.step, signal);
           if (type === 'touchStart') due = performance.now();
         }
       } catch (e) {
         // A finger left down would spoil the next gesture.
-        this.#client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }).catch(() => {});
+        this.#sendTouch('touchCancel', []).catch(() => {});
         throw e;
       }
     });
@@ -382,6 +387,24 @@ export class PageSession {
     return this.#client.close();
   }
 
+  /** Whether the page still has to take a touch, which it only does on the screen. */
+  get isTouched(): boolean {
+    return this.#touches.size > 0;
+  }
+
+  /**
+   * Closes the connection once the page has taken all the touches. Chrome would forget them with it, and the finger
+   * would stay down for the page. Meanwhile, nothing else of this page is followed or kept.
+   */
+  async leave(): Promise<void> {
+    if (this.isTouched) {
+      for (const domain of ['Page', 'Runtime', 'Log']) this.#client.send(`${domain}.disable`).catch(() => {});
+      this.#entries = [];
+      await Promise.all(this.#touches);
+    }
+    await this.close();
+  }
+
   async #run<T>(budget: Budget, work: () => Promise<T>): Promise<T> {
     try {
       return await work();
@@ -394,6 +417,14 @@ export class PageSession {
 
   #send<T>(budget: Budget, method: string, params: object = {}): Promise<T> {
     return this.#client.send<T>(method, params, { timeoutMs: budget.left, signal: budget.signal });
+  }
+
+  #sendTouch(type: string, touchPoints: TouchStep['touchPoints']): Promise<unknown> {
+    const answer = this.#client.send('Input.dispatchTouchEvent', { type, touchPoints }, UNTIL_ANSWERED);
+    const forget = () => { this.#touches.delete(taken); };
+    const taken = answer.then(forget, forget);
+    this.#touches.add(taken);
+    return answer;
   }
 
   async #pause(ms: number, budget: Budget, ended = this.#disconnected.signal): Promise<void> {

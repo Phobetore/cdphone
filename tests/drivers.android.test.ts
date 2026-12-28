@@ -441,6 +441,31 @@ test('an application is brought to the front as its icon does, without opening a
   await assert.rejects((await other.driver.acquire(`${SERIAL}:chrome`)).bringToFront!(), /has no icon to open it with/);
 });
 
+test('an application is in front when Android shows it, alone or not, and nothing is made up otherwise', async (t) => {
+  const app = 'com.example.shop';
+  const [brave, webView] = [await versionPort(t, { 'Android-Package': BRAVE }), await versionPort(t, {})];
+  const { fake, driver } = setUp({ [SERIAL]: {
+    sockets: { [CHROME]: brave, webview_devtools_remote_7: webView },
+    shell: { 'cat /proc/7/cmdline': `${app}\0` },
+  } });
+  await driver.scan();
+  const phone = fake.phones[SERIAL]!;
+  const handles = await Promise.all([`${SERIAL}:brave`, `${SERIAL}:webview:${app}`].map((id) => driver.acquire(id)));
+  const ask = () => Promise.all(handles.map((handle) => handle.isInFront!()));
+  for (const [seen, locked, expected] of [
+    [undefined, false, [undefined, undefined]],
+    [[BRAVE], false, [true, false]],
+    [['com.android.launcher3'], false, [false, false]],
+    [[app, BRAVE], false, [true, true]],
+    [[app, BRAVE], true, [false, false]],
+  ] as const) {
+    Object.assign(phone, { seen, locked });
+    assert.deepEqual(await ask(), expected, `${seen}, ${locked}`);
+  }
+  phone.state = 'offline';
+  await assert.rejects(ask(), failsWith('device_offline'));
+});
+
 test('no devtools socket → status no_browser', async () => {
   const { driver } = setUp({ [SERIAL]: {} });
   const { devices, targets } = await driver.scan();

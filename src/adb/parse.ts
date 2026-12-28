@@ -60,6 +60,24 @@ export function parseAwake(dumpsysWindow: string): boolean | null {
   return value === undefined ? null : value === 'true';
 }
 
+/** What to ask "dumpsys activity activities" for. The last two are for the versions of Android that lack the first. */
+export const VISIBLE_APPS = 'VisibleActivityProcess|topResumedActivity=|mResumedActivity';
+
+/**
+ * The packages of the applications that can be seen, two of them when the screen is split, or undefined when this
+ * version of Android does not say. A panel or a dialog box of Android in front of them changes nothing.
+ */
+export function parseVisibleApps(dumpsysActivities: string): string[] | undefined {
+  // The list is empty while the screen is off or locked.
+  const [, processes] = /\bVisibleActivityProcess:\[(.*)/.exec(dumpsysActivities) ?? [];
+  const resumed = /\b(?:top|m)ResumedActivity[=:] ?ActivityRecord\{\S+ \S+ ([\w.]+)\//g;
+  const apps = [
+    // The name of a process starts with the package, as in "com.example.app:web".
+    ...(processes ?? '').matchAll(/ \d+:([\w.]+)[^/ ]*\//g), ...dumpsysActivities.matchAll(resumed),
+  ].map(([, app = '']) => app);
+  return processes === undefined && apps.length === 0 ? undefined : [...new Set(apps)];
+}
+
 /** Reads the output of "getprop": one "[name]: [value]" per line. */
 export function parseProperties(getprop: string): Map<string, string> {
   return new Map([...getprop.matchAll(/^\[(.+?)\]: \[(.*)\]\r?$/gm)].map(([, name = '', value = '']) => [name, value]));

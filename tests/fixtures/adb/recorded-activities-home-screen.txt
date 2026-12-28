@@ -1,0 +1,2 @@
+      topResumedActivity=ActivityRecord{a5adb61 u0 com.gogo.launcher/com.android.launcher3.Launcher3QuickStepGo t2 d0}
+  VisibleActivityProcess:[ ProcessRecord{b4e9ebd 1868:com.gogo.launcher/u0a93}]

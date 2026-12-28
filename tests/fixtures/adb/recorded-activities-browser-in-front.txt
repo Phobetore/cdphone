@@ -1,0 +1,2 @@
+    topResumedActivity=ActivityRecord{cf193f7 u0 com.brave.browser/com.google.android.apps.chrome.Main t110 d0}
+  VisibleActivityProcess:[ ProcessRecord{75b66da 20628:com.brave.browser/u0a225}]

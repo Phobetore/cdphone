@@ -47,6 +47,8 @@ export interface TargetHandle {
    * none, as on this PC.
    */
   bringToFront?(): Promise<void>;
+  /** Whether this application can be seen on the screen, or undefined when the device does not say. */
+  isInFront?(): Promise<boolean | undefined>;
   /** Opens an address without the DevTools Protocol. */
   openUrl(url: string): Promise<void>;
   deviceInfo(): Promise<Record<string, unknown>>;

@@ -13,6 +13,7 @@ const OTHER_SOCKETS = adbFixture('proc-net-unix.txt').replace(/^.*_devtools_remo
 
 const STAY_ON = 'global stay_on_while_plugged_in';
 const RESOLVE_LAUNCHER = 'cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ';
+const ACTIVITIES = 'dumpsys activity activities | grep ';
 const MAIN_ACTIVITY = 'com.google.android.apps.chrome.Main';
 
 export interface FakePhone {
@@ -34,6 +35,8 @@ export interface FakePhone {
   defaultBrowser: string | undefined;
   /** The package of the application that was brought to the front last. */
   front: string | undefined;
+  /** The packages of the applications that can be seen. Without them, Android does not say, like an old version. */
+  seen: string[] | undefined;
   /** Ports that an application of the phone already uses: "adb reverse" cannot open them. */
   takenPorts: number[];
   /** Answers to shell commands, before those that the fake knows. An Error makes the command fail with its message. */
@@ -71,6 +74,7 @@ export class FakeAdb {
         browsers: {},
         defaultBrowser: undefined,
         front: undefined,
+        seen: undefined,
         takenPorts: [],
         shell: {},
         screen: Buffer.alloc(0),
@@ -250,6 +254,7 @@ export class FakeAdb {
           ? `${phone.defaultBrowser}/com.google.android.apps.chrome.IntentDispatcher`
           : 'android/com.android.internal.app.ResolverActivity');
       default:
+        if (command.startsWith(ACTIVITIES)) return activitiesOf(phone);
         if (command.startsWith(RESOLVE_LAUNCHER)) {
           const pkg = command.slice(RESOLVE_LAUNCHER.length);
           return pkg in phone.browsers ? activityLines(`${pkg}/${MAIN_ACTIVITY}`) : 'No activity found\n';
@@ -269,6 +274,16 @@ export class FakeAdb {
     phone.browsers[pkg]!();
     return `Starting: Intent { cmp=${pkg}/${activity} }\n`;
   }
+}
+
+/** The lines that "grep" keeps, as a phone with Android 15 writes them. */
+function activitiesOf({ seen, locked }: FakePhone): string {
+  // "grep" then finds nothing, which is a failure.
+  if (!seen) throw new Error('');
+  const [top] = locked ? [] : seen;
+  const resumed = `    topResumedActivity=ActivityRecord{cf193f7 u0 ${top}/${MAIN_ACTIVITY} t110 d0}\n`;
+  const processes = (locked ? [] : seen).map((pkg) => ` ProcessRecord{75b66da 20628:${pkg}/u0a225}`);
+  return `${top ? resumed : ''}  VisibleActivityProcess:[${processes.join('')}]\n`;
 }
 
 /** As "resolve-activity --brief" gives an activity. */

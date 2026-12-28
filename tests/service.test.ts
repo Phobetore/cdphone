@@ -57,9 +57,14 @@ async function tabTitled(base: string, title: string, id?: string): Promise<CdpT
 async function closeTabs(base: string, tabs: CdpTargetInfo[]): Promise<void> {
   const ids = tabs.map(({ id }) => id);
   for (const id of ids) await closeTarget(base, id, timeoutMs);
-  for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
-    if (!(await listTabs(base)).some(({ id }) => ids.includes(id))) return;
+  const deadline = Date.now() + timeoutMs;
+  for (let round = 1; ; round++) {
+    const open = (await listTabs(base)).filter(({ id }) => ids.includes(id));
+    if (open.length === 0) return;
     assert.ok(Date.now() < deadline, 'the tabs did not close');
+    // Chrome can forget it when the page of the tab is changing at the same time.
+    if (round % 50 === 0) for (const { id } of open) await closeTarget(base, id, timeoutMs).catch(() => {});
+    await sleep(20);
   }
 }
 

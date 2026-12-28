@@ -3,8 +3,8 @@ import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { PageSession, type ConsoleEntry } from '../pages/page-session.js';
-import { bringAppToFront } from './front.js';
-import { findShownTab, waitForTabs } from './tabs.js';
+import { showAppOf, tryToShowApp, workOnShown, type UseOptions } from './front.js';
+import { findShownTab, waitForTabs, type OnSilence } from './tabs.js';
 
 /** How long the console of a tab is followed after the last look at it. */
 const STAY_MS = 10_000;
@@ -33,17 +33,29 @@ interface ConsoleAnswer { entries: ConsoleEntry[]; cursor: number }
 export class ShownTab {
   /** Each tab has numbers of its own, by its place here: a number then leads to the tab that has given it. */
   readonly #readings: Reading[] = [];
+  /** The connections to the tabs that were hidden during a touch, and that have not seen its end yet. */
+  readonly #touched = new Set<PageSession>();
 
   constructor(private readonly log: (line: string) => void = () => {}, private readonly stayMs = STAY_MS) {}
 
   /** The browser is brought in front of the other applications if needed, so that it shows its tab again. */
-  async use<T>(handle: TargetHandle, budget: Budget, work: (page: PageSession) => Promise<T>): Promise<T> {
-    const tab = await findShownTab(handle, budget, () => bringAppToFront(handle, budget, this.log));
-    const session = await attach(handle, tab, budget);
+  async use<T>(
+    handle: TargetHandle,
+    budget: Budget,
+    work: (page: PageSession) => Promise<T>,
+    { mustBeShown = false }: UseOptions = {},
+  ): Promise<T> {
+    let session: PageSession | undefined;
+    const goToTab = async (limits: Budget, onHidden?: OnSilence) => (
+      session = await attach(handle, await findShownTab(handle, limits, onHidden), limits)
+    );
     try {
-      return await work(session);
+      const app = mustBeShown ? await showAppOf(goToTab, handle, budget, this.log) : undefined;
+      const page = session ?? await goToTab(budget, () => tryToShowApp(handle, budget, this.log));
+      // A tab that says that it is visible may not be on the screen.
+      return await workOnShown(page, handle, budget, this.log, work, { mustBeShown, app, isCurrentTab: true });
     } finally {
-      await session.close();
+      if (session) await this.#quit(session);
     }
   }
 
@@ -79,9 +91,20 @@ export class ShownTab {
     throw new ToolError('browser_not_running', 'The connection to the page was closed', { retryable: true });
   }
 
-  /** Leaves the tabs whose console is followed, and forgets what they said. */
+  /** Leaves every tab, and forgets what it said. */
   async release(): Promise<void> {
-    await Promise.all(this.#readings.map((reading) => this.#leave(reading)));
+    await Promise.all([
+      ...this.#readings.map((reading) => this.#leave(reading)), ...[...this.#touched].map((session) => session.close()),
+    ]);
+  }
+
+  /** The page may only see the end of a touch once the user comes back to it. The command does not wait for that. */
+  async #quit(session: PageSession): Promise<void> {
+    const { isTouched } = session;
+    const left = session.leave();
+    if (!isTouched) return left;
+    this.#touched.add(session);
+    void left.then(() => { this.#touched.delete(session); });
   }
 
   #add(tabId: string, hasSpoken: boolean): Reading {

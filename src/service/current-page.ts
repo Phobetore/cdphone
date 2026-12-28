@@ -6,10 +6,11 @@ import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import type { KnownTab } from '../core/state.js';
 import { isWebView } from '../drivers/android.js';
+import { showApp } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { openOnDevice } from '../gateway/gateway.js';
 import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
-import { bringAppToFront, showPage } from './front.js';
+import { showAppOf, showPage, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { ShownTab } from './shown-tab.js';
 import { baseOf, hasTabsOfUser, listTabs, waitForTabs, type OnSilence } from './tabs.js';
 
@@ -121,7 +122,7 @@ export class CurrentPage {
     handle: TargetHandle,
     budget: Budget,
     work: (page: PageSession) => Promise<T>,
-    { canStayBehind = false } = {},
+    { canStayBehind = false, mustBeShown }: UseOptions & { canStayBehind?: boolean } = {},
   ): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
     const { page, end } = live ? this.#begin(live) : await this.#inTurn(budget, async () => {
@@ -134,8 +135,10 @@ export class CurrentPage {
       return this.#begin(this.#live() ?? await find());
     });
     try {
-      if (!canStayBehind) await showPage(page, handle, budget, this.log);
-      return await work(page);
+      if (canStayBehind) return await work(page);
+      // What the page says of itself can be wrong, and Android knows.
+      const app = mustBeShown ? await showAppOf(() => page, handle, budget, this.log) : undefined;
+      return await workOnShown(page, handle, budget, this.log, work, { mustBeShown, app });
     } catch (e) {
       throw await this.#explain(e, page, handle, budget);
     } finally {
@@ -152,13 +155,22 @@ export class CurrentPage {
   ): Promise<{ url: string; status: number | null }> {
     return this.#inTurn(budget, async () => {
       this.#handle = handle;
+      // Before the browser opens or shows any tab. A WebView has none, and its page is enough to tell.
+      if (!isWebView(handle.descriptor.id)) await showApp(handle, budget, this.log);
       const { page, isLoading } = await this.#pageToLoad(handle, url, budget);
       const limits = () => ({ waitFor, timeoutMs: budget.left, signal: budget.signal });
+      const show = (canBeSlow: boolean) => (
+        showPage(page, handle, budget, this.log, { mustBeShown: true, canBeSlow })
+      );
       try {
-        await showPage(page, handle, budget, this.log);
+        // The page to leave may have stopped drawing for good.
+        const problem = await show(true);
         const arrival = (isLoading && await page.awaitLoad(url, limits())) || await page.navigate(url, limits());
         // The session does not tell it when the tab was already on this page, and only goes to another part of it.
         this.#tab!.url = arrival.url;
+        // The user may have left the browser while the page was loading. In a tab that was seen to draw, a page that
+        // does not yet is a heavy one.
+        if (handle.bringToFront) await show(problem === undefined);
         return { ...arrival, status: await statusOf(page, budget) };
       } catch (e) {
         throw await this.#explain(e, page, handle, budget, closedOnTheWay);
@@ -200,7 +212,7 @@ export class CurrentPage {
 
   /** What to do of a browser that does not answer. */
   #bringerOf(handle: TargetHandle, budget: Budget): OnSilence {
-    return () => bringAppToFront(handle, budget, this.log);
+    return () => tryToShowApp(handle, budget, this.log);
   }
 
   #live(): PageSession | undefined {

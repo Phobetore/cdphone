@@ -1,0 +1,2 @@
+    topResumedActivity=ActivityRecord{a69df97 u0 com.android.settings/.homepage.SettingsHomepageActivity t109 d0}
+  VisibleActivityProcess:[ ProcessRecord{6d04b2d 2059:com.android.settings/1000}]

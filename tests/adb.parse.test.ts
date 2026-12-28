@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   parseActivity, parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties,
-  parseReverses, quoteForDeviceShell,
+  parseReverses, parseVisibleApps, quoteForDeviceShell, VISIBLE_APPS,
 } from '../src/adb/parse.js';
 
 // Those whose name starts with "recorded" come from a phone with Android 15. The others follow the documented formats.
@@ -132,6 +132,33 @@ test('what a phone with Android 15 answers is read', () => {
   });
   const window = fixture('recorded-dumpsys-window.txt');
   assert.deepEqual([parseKeyguard(window), parseAwake(window)], [false, true]);
+  for (const [name, app] of [
+    ['browser-in-front', 'com.brave.browser'], ['home-screen', 'com.gogo.launcher'],
+    ['other-app', 'com.android.settings'],
+  ]) assert.deepEqual(parseVisibleApps(fixture(`recorded-activities-${name}.txt`)), [app]);
+});
+
+test('parseVisibleApps gives both sides of a split screen, and tells nothing in front from no answer', () => {
+  const process = (name: string) => ` ProcessRecord{75b66da 20628:${name}/u0a225}`;
+  const list = (...names: string[]) => `  VisibleActivityProcess:[${names.map(process).join('')}]\r\n`;
+  const activity = (app: string) => `ActivityRecord{cf193f7 u0 ${app}/.Main t110 d0}\n`;
+  for (const [output, expected] of [
+    [list('com.android.chrome', 'com.example.notes'), ['com.android.chrome', 'com.example.notes']],
+    [list('com.example.shop:web'), ['com.example.shop']],
+    // An application can run under another name than its own.
+    [`topResumedActivity=${activity('com.example.shop')}${list('com.example.engine')}`,
+      ['com.example.engine', 'com.example.shop']],
+    [list(), []],
+    // Android 10, then 9.
+    [`    topResumedActivity=${activity('com.android.chrome')}`, ['com.android.chrome']],
+    [`    mResumedActivity: ${activity('com.android.chrome')}`, ['com.android.chrome']],
+    ['', undefined],
+    ['    mResumedActivity: null\n', undefined],
+  ] as const) {
+    assert.deepEqual(parseVisibleApps(output), expected, output);
+    // These are the only lines that the phone sends.
+    assert.ok(output.split('\n').filter(Boolean).every((line) => new RegExp(VISIBLE_APPS).test(line)));
+  }
 });
 
 test('quoteForDeviceShell survives quotes, ampersands and spaces', () => {

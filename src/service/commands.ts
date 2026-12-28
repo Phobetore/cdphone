@@ -5,13 +5,15 @@ import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
+import { lockedScreen } from '../drivers/app.js';
 import { browserFor, notOpen } from '../drivers/browsers.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
-import type { Gesture, PageSession } from '../pages/page-session.js';
+import type { Gesture, Limits, PageSession } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
+import { whileShown, type UseOptions } from './front.js';
 import { disconnected, type ListedTarget, type Registry } from './registry.js';
 import { waitForTabs } from './tabs.js';
 
@@ -53,7 +55,7 @@ interface Work {
   page: CurrentPage;
   budget: Budget;
   /** Does something in this page, or in the tab that the browser shows when the command asks for it. */
-  use<T>(work: (session: PageSession) => Promise<T>): Promise<T>;
+  use<T>(work: (session: PageSession) => Promise<T>, opts?: UseOptions): Promise<T>;
 }
 
 const WAKE_LIMIT_MS = 5000;
@@ -140,14 +142,14 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           details: { targets },
         });
       };
-      return onTarget('shot', body, call, async ({ handle, budget, use }) => {
-        const { signal } = budget;
+      return onTarget('shot', body, call, async (work) => {
+        const { handle, budget } = work;
         const image = await capture(handle, budget, async () => {
           if (source === 'screen') {
-            return withTimeout(handle.screenCapture(), budget.left, 'Capturing the screen', signal);
+            return withTimeout(handle.screenCapture(), budget.left, 'Capturing the screen', budget.signal);
           }
           const hasBars = handle.descriptor.driver !== 'local';
-          return use((session) => session.screenshot({ hasBars, timeoutMs: budget.left, signal }));
+          return onScreen(work, (page, limits) => page.screenshot({ hasBars, ...limits }));
         });
         return { pngBase64: image.toString('base64'), ...pngSize(image), name: nameOf(handle.descriptor) };
       }, check);
@@ -187,8 +189,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     touch: async (body, call) => {
       const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
-      return onTarget('touch', body, call, async ({ budget, use }) => {
-        await use((session) => session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal }));
+      return onTarget('touch', body, call, async (work) => {
+        await onScreen(work, (page, limits) => page.touch(gesture, limits), 'ms' in gesture ? gesture.ms : 0);
         return {};
       });
     },
@@ -213,7 +215,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       await wake(handle, budget);
       const page = ctx.pageOf(target.id);
       const place = wantsShown ? page.shown : page;
-      return await work({ handle, page, budget, use: (workInPage) => place.use(handle, budget, workInPage) });
+      return await work({
+        handle, page, budget, use: (workInPage, options) => place.use(handle, budget, workInPage, options),
+      });
     } catch (e) {
       call.signal.throwIfAborted();
       const error = await explain(toToolError(e), name, target, budget);
@@ -222,6 +226,18 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const { message, hint, retryable, details } = error;
       throw new ToolError('timeout', message.replace(/\d+ ms$/, `${timeoutMs} ms`), { hint, retryable, details });
     }
+  }
+
+  /** Does something that needs the page on the screen until its end, which usually takes "usualMs". */
+  function onScreen<T>(
+    { handle, budget, use }: Work,
+    act: (page: PageSession, limits: Limits) => Promise<T>,
+    usualMs?: number,
+  ): Promise<T> {
+    const log = (line: string) => ctx.log(`${handle.descriptor.id}: ${line}`);
+    return use((page) => whileShown(
+      page, handle, budget, log, (signal) => act(page, { timeoutMs: budget.left, signal }), usualMs,
+    ), { mustBeShown: true });
   }
 
   function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
@@ -384,7 +400,7 @@ async function capture(handle: TargetHandle, budget: Budget, take: () => Promise
   // The image can still come first, when the phone is only slow.
   const hasNoImage = await Promise.race([locked, image.then(() => false, () => locked)]);
   if (!hasNoImage) return image;
-  throw new ToolError('device_locked', `The screen of ${handle.descriptor.id} is locked or off: it gives no image`);
+  throw lockedScreen(handle);
 }
 
 async function addressOf(body: Body, call: Call, { cwd, serve }: CommandContext): Promise<string> {

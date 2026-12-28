@@ -37,6 +37,16 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 - `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
 - Another application may cover the browser of the phone, or ask you something. Look at its screen.
 
+## The browser stays behind another application
+
+cdphone asks Android to bring the browser to the front, and Android has not done it. Look at the phone: a call, a
+question of the system or a pinned application can keep the screen. Bring the browser to the front yourself, then run
+the command again.
+
+If the message says that the browser does not show its page, another tab or another screen of the browser, such as its
+settings, can cover it. Go back to the page. If you were on it, the page is only slow to draw: run the command again,
+with a longer `--timeout` for a script that takes time.
+
 ## `This browser has no WebGL2`
 
 Chrome no longer draws WebGL without a graphics card unless it is told to. On a virtual machine or a server, write this
