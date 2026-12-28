@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-  <img src="docs/images/logo-light.svg" alt="cdphone" width="320">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Phobetore/cdphone/main/docs/images/logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/Phobetore/cdphone/main/docs/images/logo-light.svg" alt="cdphone" width="320">
 </picture>
 
 **Drive the browser of a real Android phone from your terminal and your scripts.**
@@ -11,7 +11,7 @@
 <a href="https://github.com/Phobetore/cdphone/releases/latest"><img src="https://img.shields.io/github/v/release/Phobetore/cdphone?style=flat-square&labelColor=24292f&color=1f6feb" alt="Latest release"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square&labelColor=24292f" alt="MIT license"></a>
 
-<img src="docs/images/terminal.png" width="600" alt="Three commands in a terminal: cdphone open sunset.html opens the page in Brave on a Redmi A5, cdphone eval gives the size of its window, and cdphone shot saves a screenshot, whose preview is drawn in the terminal.">
+<img src="https://raw.githubusercontent.com/Phobetore/cdphone/main/docs/images/terminal.png" width="600" alt="Three commands in a terminal: cdphone open sunset.html opens the page in Brave on a Redmi A5, cdphone eval gives the size of its window, and cdphone shot saves a screenshot, whose preview is drawn in the terminal.">
 
 </div>
 
@@ -24,10 +24,8 @@ You need [Node.js](https://nodejs.org) 22 or later, and
 [adb](https://developer.android.com/tools/releases/platform-tools), on Windows, macOS or Linux:
 
 ```sh
-npm install -g https://github.com/Phobetore/cdphone/releases/latest/download/cdphone.tgz
+npm install -g cdphone
 ```
-
-Run the same command again to update. cdphone is not in the npm registry.
 
 Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
 `cdphone doctor`, which says what is missing. cdphone drives Chrome, Brave, Samsung Internet, Edge and other browsers
