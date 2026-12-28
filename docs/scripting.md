@@ -64,6 +64,24 @@ $ cdphone devices
 The first browser of a phone usually gets 9222, that of this computer 9322, and the first WebView 9422, or the next free
 port. A target then keeps its port from one start of the service to the next, so a script can keep the address.
 
+### Keep your own tabs and sessions safe
+
+The browser of a phone is the one that you use every day, and all its tabs share the same cookies. A script connected to
+its port can read, change and close all of them, and most libraries were written for a browser that nobody else uses:
+
+- `context.clearCookies()` of Playwright signs you out of **every** site, and `context.storageState()` writes your
+  sessions in a file. Do not call them there. `route()` and `addInitScript()` of that context act in your tabs too.
+- While a script is paused in a debugger, a tab of yours that opens a window can freeze for good.
+- While Playwright is connected, a file that you download yourself can be lost.
+
+To avoid all of this, from the safest to the lightest:
+
+1. Install a second browser on the phone, such as Chrome Beta, and use it for tests only. `cdphone devices` gives its
+   port, and its name for `-t`.
+2. Give your site a name of its own under `.localhost`, such as `http://tests.localhost:5173`. It reaches your computer
+   like `localhost`, and has cookies and storage of its own.
+3. Only use the pages that the script has opened itself, with `newPage()`, and close them one by one.
+
 With [Puppeteer](https://pptr.dev) (`npm install puppeteer-core`):
 
 ```js

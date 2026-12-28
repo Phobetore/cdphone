@@ -55,6 +55,10 @@ const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222', d
 const browser = await chromium.connectOverCDP('http://127.0.0.1:9222'); // Playwright
 ```
 
+> [!WARNING]
+> On a phone, such a script reaches every tab and every site where you are signed in, not only its own page. Read
+> [how to keep them safe](docs/scripting.md#keep-your-own-tabs-and-sessions-safe) first.
+
 ## Documentation
 
 - [Commands](docs/commands.md): every option, result and exit code
