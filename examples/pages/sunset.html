@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sunset</title>
+<style>
+  html, body, canvas { display: block; width: 100%; height: 100%; margin: 0; overflow: hidden; background: #211c54; }
+</style>
+<canvas></canvas>
+<script type="module">
+  const VERTEX = `#version 300 es
+    void main() {
+      // One triangle that covers the whole canvas.
+      gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0);
+    }`;
+  const FRAGMENT = `#version 300 es
+    precision highp float;
+    uniform vec2 size;
+    uniform float seconds;
+    out vec4 colour;
+
+    const float HORIZON = 0.38;
+    const vec2 SUN = vec2(0.0, 0.17);
+    const float RADIUS = 0.115;
+
+    vec3 sky(float height) {
+      vec3 low = mix(vec3(1.0, 0.66, 0.32), vec3(0.88, 0.31, 0.43), smoothstep(0.0, 0.3, height));
+      return mix(low, vec3(0.13, 0.11, 0.33), smoothstep(0.16, 0.62, height));
+    }
+
+    float hills(float x) {
+      return 0.045 + 0.022 * sin(x * 13.0 + 1.0) + 0.012 * sin(x * 31.0);
+    }
+
+    void main() {
+      // The height of the canvas is 1, and x is 0 in its middle.
+      vec2 place = vec2(gl_FragCoord.x - 0.5 * size.x, gl_FragCoord.y) / size.y;
+      float height = place.y - HORIZON;
+      float edge = 1.5 / size.y;
+      vec3 shown;
+      if (height > 0.0) {
+        float far = distance(vec2(place.x, height), SUN);
+        shown = sky(height) + vec3(0.35, 0.16, 0.05) * exp(-7.0 * far);
+        shown = mix(shown, vec3(1.0, 0.93, 0.66), 1.0 - smoothstep(RADIUS - edge, RADIUS + edge, far));
+        shown = mix(vec3(0.25, 0.12, 0.31), shown, smoothstep(-edge, edge, height - hills(place.x)));
+      } else {
+        // Waves look wider and slower as they come closer.
+        float depth = -height;
+        float wave = sin(26.0 * log(depth + 0.05) + 1.4 * seconds + 0.5 * sin(place.x * 17.0));
+        float path = RADIUS * (0.75 + 0.9 * depth) * (0.72 + 0.28 * wave);
+        float light = (1.0 - smoothstep(0.6 * path, path, abs(place.x))) * smoothstep(-0.55, 0.35, wave);
+        shown = mix(0.72 * sky(0.9 * depth + 0.05 + 0.02 * wave), vec3(0.17, 0.10, 0.30), 0.3);
+        shown = mix(shown, vec3(1.0, 0.80, 0.48), light * (0.95 - 1.3 * depth));
+      }
+      colour = vec4(shown, 1.0);
+    }`;
+
+  const canvas = document.querySelector('canvas');
+
+  function prepare() {
+    const gl = canvas.getContext('webgl2');
+    if (!gl) throw new Error('This browser has no WebGL2');
+    const program = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    return { gl, size: gl.getUniformLocation(program, 'size'), seconds: gl.getUniformLocation(program, 'seconds') };
+  }
+
+  let frames = 0;
+
+  function draw({ gl, size, seconds }, milliseconds) {
+    const width = Math.floor(canvas.clientWidth * devicePixelRatio);
+    const height = Math.floor(canvas.clientHeight * devicePixelRatio);
+    // Setting the size of a canvas clears it, even when it does not change.
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    gl.viewport(0, 0, width, height);
+    gl.uniform2f(size, width, height);
+    gl.uniform1f(seconds, milliseconds / 1000);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    frames++;
+  }
+
+  async function start() {
+    const scene = prepare();
+    const next = (now) => {
+      draw(scene, now);
+      requestAnimationFrame(next);
+    };
+    next(performance.now());
+  }
+
+  window.__cdphone = {
+    ready: start(),
+    /** The number of frames drawn so far, and their size. */
+    diagnostics: async () => ({ frames, size: [canvas.width, canvas.height] }),
+  };
+</script>
+</html>

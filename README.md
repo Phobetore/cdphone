@@ -7,15 +7,13 @@
 
 **Drive the browser of a real Android phone from your terminal and your scripts.**
 
+<a href="https://github.com/Phobetore/cdphone/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Phobetore/cdphone/ci.yml?branch=main&label=tests&style=flat-square&labelColor=24292f" alt="Tests"></a>
+<a href="https://github.com/Phobetore/cdphone/releases/latest"><img src="https://img.shields.io/github/v/release/Phobetore/cdphone?style=flat-square&labelColor=24292f&color=1f6feb" alt="Latest release"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square&labelColor=24292f" alt="MIT license"></a>
+
+<img src="docs/images/terminal.png" width="600" alt="Three commands in a terminal: cdphone open sunset.html opens the page in Brave on a Redmi A5, cdphone eval gives the size of its window, and cdphone shot saves a screenshot, whose preview is drawn in the terminal.">
+
 </div>
-
-```console
-$ cdphone open https://example.com
-✓ https://example.com/   200   Chrome on Pixel 8   0.4 s
-
-$ cdphone eval "document.title"
-Example Domain
-```
 
 Some bugs only show up on a phone. Plug it in, and cdphone opens a page there, runs JavaScript in it, reads its console,
 takes screenshots and touches the screen. Every command also speaks JSON, for scripts. Nothing to install on the phone.
@@ -25,10 +23,7 @@ takes screenshots and touches the screen. Every command also speaks JSON, for sc
 With [Node.js](https://nodejs.org) 22 or later:
 
 ```sh
-git clone https://github.com/Phobetore/cdphone.git
-cd cdphone
-npm ci
-npm link
+npm install -g https://github.com/Phobetore/cdphone/releases/latest/download/cdphone.tgz
 ```
 
 Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
