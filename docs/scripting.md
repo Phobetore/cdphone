@@ -110,6 +110,8 @@ $ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
 - When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
   touch, a click, or a move of the mouse. Its pages draw nothing until then. If it does not come within about five
   seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.
+- Puppeteer and Playwright wait for the page to draw before they click. When the browser can have been left behind
+  another application, call `page.bringToFront()` first: the click would otherwise wait for good.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

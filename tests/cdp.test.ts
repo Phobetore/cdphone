@@ -6,8 +6,9 @@ import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import type WebSocket from 'ws';
 import { promisify } from 'node:util';
-import { CdpClient } from '../src/cdp/client.js';
+import { CdpClient, whenCrashed } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
 import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchOptions } from '../src/drivers/local-chrome.js';
@@ -639,6 +640,32 @@ test('after kill, a program that the browser leaves behind holds nothing of this
   await chrome.kill();
   assert.ok(isRunning(helper));
   for (const end = Date.now() + 5000; pipes() > before; await sleep(20)) assert.ok(Date.now() < end, 'a pipe is left');
+});
+
+test('a page whose process is gone has crashed, unless its tab is being closed', async (t) => {
+  const gone = JSON.stringify({ method: 'Inspector.detached', params: { reason: 'Render process gone.' } });
+  const crashed = JSON.stringify({ method: 'Inspector.targetCrashed', params: {} });
+  const crashOf = async (end: (socket: WebSocket) => void) => {
+    const port = await fakeBrowser(t, (socket) => socket.once('message', () => end(socket)));
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}`, { timeoutMs });
+    cleanUp(t, () => client.close());
+    let count = 0;
+    whenCrashed(client, () => { count++; });
+    client.send('Inspector.enable').catch(() => {});
+    return { client, count: () => count };
+  };
+  const [closing, full, broken] = await Promise.all([
+    crashOf((socket) => {
+      socket.send(gone);
+      setTimeout(() => socket.close(), 200);
+    }),
+    crashOf((socket) => socket.send(gone)),
+    crashOf((socket) => socket.send(crashed)),
+  ]);
+  await closing.client.closed;
+  assert.deepEqual([closing.count(), full.count(), broken.count()], [0, 0, 1]);
+  while (full.count() === 0) await sleep(20);
+  assert.equal(closing.count(), 0);
 });
 
 test('a page that crashes does not hand its memory to another program, which would delay the news', {

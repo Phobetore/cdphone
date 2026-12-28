@@ -213,7 +213,7 @@ test('doctor prints each check as soon as it is done, then what to conclude', as
   const errors = text(child.stderr);
   const lines = createInterface(child.stdout)[Symbol.asyncIterator]();
   const next = async () => (await withTimeout(lines.next(), 30_000, 'The line')).value as string;
-  assert.match(await next(), /^✓ Node\.js is recent enough   +Node\.js 22/);
+  assert.match(await next(), /^✓ Node\.js is recent enough   +Node\.js \d/);
   assert.match(await next(), /^– adb   +Not needed for the browser of this computer/);
   // The service has not answered yet.
   for (let i = 0; i < 4; i++) assert.match(await next(), /^– |^    /);

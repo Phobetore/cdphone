@@ -174,7 +174,7 @@ test('a page that draws nothing is not on the screen, even when Android sees its
   const { ms, result } = await timed(watch('eval', { expression: '1 + 1' }));
   assert.deepEqual(result, { data: { type: 'number', value: 2 }, looks: 1, starts: 0 });
   assert.ok(ms < 2000, `${ms} ms`);
-  const late = await failure('eval', { expression: DRAWN, timeoutMs: 1500 });
+  const late = await failure('eval', { expression: DRAWN, timeoutMs: 4000 });
   assert.equal(late.code, 'timeout');
   assert.match(late.hint, /does not show its page\..*another screen of the browser.*allow more time with --timeout/);
   assert.equal(starts(), 0);

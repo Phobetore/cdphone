@@ -146,8 +146,7 @@ async function stateOf(
     client.send<T>(method, params, { timeoutMs, signal })
   );
   try {
-    let hasCrashed = false;
-    whenCrashed(client, () => { hasCrashed = true; });
+    const crashed = new Promise<'crashed'>((resolve) => { whenCrashed(client, () => resolve('crashed')); });
     try {
       // The browser answers this one itself, even while a script blocks the page. Chrome for Android accepts a session
       // on a tab that it has not loaded, and then never answers.
@@ -156,8 +155,8 @@ async function stateOf(
       if (toToolError(e).code === 'timeout') return 'not loaded';
       throw e;
     }
-    if (hasCrashed) return 'crashed';
-    return await isVisible(send) ? 'visible' : 'hidden';
+    const shown = isVisible(send).then((isShown) => (isShown ? 'visible' : 'hidden'));
+    return await Promise.race([crashed, shown]);
   } finally {
     await client.close();
   }

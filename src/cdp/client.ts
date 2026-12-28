@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { debuglog } from 'node:util';
 import WebSocket from 'ws';
 import { LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
@@ -6,6 +7,8 @@ import { LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.j
 // Screenshots and large evaluation results exceed the 100 MiB that ws accepts by default.
 export const MAX_PAYLOAD = 256 * 1024 * 1024;
 const CLOSE_LIMIT_MS = 1000;
+/** How long a busy browser can take to end the connection to a tab that it closes, once its process is gone. */
+const CLOSING_LIMIT_MS = 2000;
 
 const debug = debuglog('cdphone');
 
@@ -26,12 +29,16 @@ export function tooLarge(what: string): ToolError {
 }
 
 /**
- * Calls this once the process of the page has ended. Chrome tells it in one way for a crash, and in another when the
- * page has used all of its memory.
+ * Calls this once the page has crashed. On some systems, Chrome only says that its process is gone when it has used all
+ * of its memory. Its recent versions also say so of each tab that is closed, just before they end the connection.
  */
 export function whenCrashed(client: CdpClient, handler: () => void): void {
   client.on('Inspector.targetCrashed', handler);
-  client.on('Inspector.detached', ({ reason }) => { if (reason === 'Render process gone.') handler(); });
+  client.on('Inspector.detached', async ({ reason }) => {
+    if (reason !== 'Render process gone.') return;
+    const isClosing = client.closed.then(() => true);
+    if (!await Promise.race([isClosing, sleep(CLOSING_LIMIT_MS, false, { ref: false })])) handler();
+  });
 }
 
 export class CdpClient {
