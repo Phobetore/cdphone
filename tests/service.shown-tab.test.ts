@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { RequestListener } from 'node:http';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
@@ -8,12 +9,12 @@ import { ToolError } from '../src/core/errors.js';
 import type { TargetHandle } from '../src/drivers/types.js';
 import type { ConsoleEntry, PageSession } from '../src/pages/page-session.js';
 import { ShownTab } from '../src/service/shown-tab.js';
-import { findShownTab } from '../src/service/tabs.js';
+import { findShownTab, listTabs as listTabsOf, waitForTabs } from '../src/service/tabs.js';
 import { listTabs, sharedChrome, watchSessions } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { fakeBrowser } from './helpers/fake-browser.js';
-import { serve } from './helpers/page.js';
+import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
+import { html, serve } from './helpers/page.js';
 
 const timeoutMs = 30_000;
 
@@ -29,7 +30,7 @@ async function phoneBrowser(t: TestContext, stayMs?: number) {
   const handle = {
     descriptor: { id: 'A:chrome', driver: 'android' }, cdpBase: async () => base,
   } as unknown as TargetHandle;
-  const shown = new ShownTab(stayMs);
+  const shown = new ShownTab(undefined, stayMs);
   cleanUp(t, () => shown.release());
   const budget = () => new Budget('It', timeoutMs);
 
@@ -59,6 +60,56 @@ async function phoneBrowser(t: TestContext, stayMs?: number) {
   };
   return { base, budget, handle, openTab, read, shown, showTab };
 }
+
+test('the empty page that a browser of Android keeps ready is no tab, unlike that of a WebView', async (t) => {
+  const browser = await phoneBrowser(t);
+  if (!browser) return;
+  const { base, openTab } = browser;
+  const { id, leave } = await openTab(html('<title>user</title>'));
+  await leave();
+  const { port, asked } = await browserOfPhone(t, base, [id], { hasSpare: true });
+  const handleOf = (target: string, address: string) => ({
+    descriptor: { id: target, driver: 'android' }, cdpBase: async () => address,
+  } as unknown as TargetHandle);
+  const phone = handleOf('A:chrome', `http://127.0.0.1:${port}`);
+  assert.deepEqual((await findShownTab(phone, new Budget('It', timeoutMs))).id, '1');
+  assert.deepEqual(asked, []);
+
+  const empty = await serve(t, { '/json/list': JSON.stringify([{ id: '4F2C6A0B', type: 'page', url: '' }]) });
+  const none = waitForTabs(handleOf('A:chrome', empty), new Budget('It', timeoutMs));
+  await assert.rejects(none, failsWith('browser_not_running', /No page is open/));
+  assert.equal((await waitForTabs(handleOf('A:webview:x', empty), new Budget('It', timeoutMs))).length, 1);
+});
+
+test('a silent browser is brought to the front, and gives its tabs whether it was slow or frozen', async (t) => {
+  const tabs = [{ id: '1', type: 'page', url: 'about:blank' }];
+  // One server for each browser: a request that is still on its way to one of them is not taken for that of another.
+  const browserThat = async (answer: RequestListener) => {
+    const base = await serve(t, { '/json/list': answer });
+    const handle = {
+      descriptor: { id: 'A:chrome', driver: 'android' }, cdpBase: async () => base,
+    } as unknown as TargetHandle;
+    return (limitMs = 3000) => listTabsOf(handle, new Budget('It', limitMs), () => sleep(800));
+  };
+
+  // It would not have the time to do it all over again.
+  const listOfSlow = await browserThat((_req, res) => { setTimeout(() => res.end(JSON.stringify(tabs)), 1800); });
+  assert.deepEqual(await listOfSlow(), tabs);
+
+  // What it was asked before can be lost.
+  let requests = 0;
+  let isLeft = false;
+  const listOfFrozen = await browserThat((_req, res) => {
+    if (++requests > 1) res.end(JSON.stringify(tabs));
+    else res.on('close', () => { isLeft = true; });
+  });
+  // Left to itself, the first request would last as long as this.
+  assert.deepEqual(await listOfFrozen(2 * timeoutMs), tabs);
+  await until('the first request is still waiting', async () => isLeft);
+
+  const listOfSilent = await browserThat(() => {});
+  await assert.rejects(listOfSilent(), failsWith('timeout'));
+});
 
 test('the tab whose console was read is left a while after the last look at it', async (t) => {
   const browser = await phoneBrowser(t, 2000);

@@ -1,9 +1,10 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { delimiter, join, resolve } from 'node:path';
-import { MAX_DELAY_MS, ToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { isFile } from '../core/files.js';
 import { PNG_SIGNATURE } from '../core/png.js';
 import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
+import { NoAnswer, reverseOnLocalhost, type ServerAddress } from './server.js';
 
 export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<ExecResult>;
 
@@ -11,6 +12,8 @@ interface ExecResult { code: number; stdout: Buffer; stderr: string }
 
 const WINDOWS = process.platform === 'win32';
 const OUTPUT_LENGTH = 2000;
+/** The server has just answered another command when it is asked for a port. */
+const SERVER_LIMIT_MS = 3000;
 const COMMAND_LENGTH = 200;
 
 /** The path of adb, or null. A path given explicitly is never replaced by another adb. */
@@ -161,8 +164,18 @@ function failure(args: string[], result: ExecResult, otherwise = `exit code ${re
 
 const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex');
 
+interface AdbOptions {
+  /** Where the server of adb listens. Without it, the ports of the phones are open on all of their networks. */
+  server?: ServerAddress;
+  log?: (line: string) => void;
+}
+
 export class Adb {
-  constructor(private readonly exec: Exec, private readonly timeoutMs: number) {}
+  constructor(
+    private readonly exec: Exec,
+    private readonly timeoutMs: number,
+    private readonly opts: AdbOptions = {},
+  ) {}
 
   /** The version of the platform-tools, or that of adb itself if it is too old to tell. */
   async version(): Promise<string> {
@@ -196,9 +209,49 @@ export class Adb {
     await this.remove(['-s', serial, 'forward', '--remove', `tcp:${localPort}`]);
   }
 
-  /** Fails when this port of the phone already leads somewhere. */
+  /**
+   * Opens this port on the localhost of the phone. Fails when it already leads somewhere. If the server of adb does not
+   * do it, adb opens the port on every network of the phone.
+   */
   async reverse(serial: string, devicePort: number, hostPort: number): Promise<void> {
-    await this.text(['-s', serial, 'reverse', '--no-rebind', `tcp:${devicePort}`, `tcp:${hostPort}`]);
+    const { server, log = () => {} } = this.opts;
+    const { problem, mayBeOpen = false } = server
+      ? await this.#reverseOnLocalhost(server, serial, devicePort, hostPort)
+      : { problem: 'ADB_SERVER_SOCKET does not name a port' };
+    if (problem === undefined) return;
+    try {
+      await this.text(['-s', serial, 'reverse', '--no-rebind', `tcp:${devicePort}`, `tcp:${hostPort}`]);
+    } catch (e) {
+      // The phone had opened it for the server, without the answer coming back in time.
+      const isOpen = mayBeOpen && toToolError(e).message.includes('cannot rebind')
+        && await this.#leadsTo(serial, devicePort, hostPort);
+      if (!isOpen) throw e;
+      return;
+    }
+    log(`${serial}: port ${devicePort} can be open on every network of the phone, as adb had to open it without its `
+      + `server: ${problem}`);
+  }
+
+  /** Gives what went wrong, if anything, and whether the port may be open all the same. */
+  async #reverseOnLocalhost(
+    server: ServerAddress,
+    serial: string,
+    devicePort: number,
+    hostPort: number,
+  ): Promise<{ problem?: string; mayBeOpen?: boolean }> {
+    try {
+      const limitMs = Math.min(SERVER_LIMIT_MS, this.timeoutMs / 2);
+      const port = await reverseOnLocalhost(server, serial, devicePort, hostPort, limitMs);
+      if (port === devicePort) return {};
+      if (await this.#leadsTo(serial, port, hostPort)) await this.removeReverse(serial, port);
+      return { problem: `the phone has opened port ${port} instead` };
+    } catch (e) {
+      return { problem: toToolError(e).message, mayBeOpen: e instanceof NoAnswer };
+    }
+  }
+
+  async #leadsTo(serial: string, devicePort: number, hostPort: number): Promise<boolean> {
+    return (await this.listReverses(serial)).get(devicePort) === `tcp:${hostPort}`;
   }
 
   /** Where the ports of the phone lead, whoever has opened them. */

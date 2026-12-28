@@ -29,7 +29,7 @@ const image = png(2, 2, [[0, 1, 2, 3, 4, 5, 6], [0, 7, 8, 9, 1, 1, 1]], { colorT
 const ANSWERS: Record<string, object> = {
   open: { url: 'https://example.com/', status: 200 },
   eval: { type: 'object', value: { a: 'é' } },
-  shot: { pngBase64: image.toString('base64'), width: 2, height: 2 },
+  shot: { pngBase64: image.toString('base64'), width: 2, height: 2, name: 'Moto g(7) Été:chrome' },
   console: { entries: [{ seq: 1, ts: 0, kind: 'warning', text: 'low\u001b[31m' }], cursor: 1 },
   touch: {},
   devices: { devices, targets: [target] },
@@ -124,7 +124,20 @@ test('shot draws the image in a terminal that has every colour, unless it is tol
   assert.match(drawn, /\u001b\[38;2;1;2;3m\u001b\[48;2;7;8;9m▀.*▀\u001b\[39;49m\n\n$/);
   assert.doesNotMatch(await shot(2 ** 24, '--no-preview'), /▀/);
   assert.doesNotMatch(await shot(256), /▀/);
-  assert.ok((await shot(1)).startsWith(`✓ cdphone-out${sep}shot-R5CT1234-chrome-`));
+  assert.ok((await shot(1)).startsWith(`✓ cdphone-out${sep}shot-moto-g-7-été-chrome-`));
+});
+
+test('what the service has done to open the page is told on the error output, one thing per line', async (t) => {
+  const data = { url: 'https://example.com/', status: 200 };
+  const notes = ['The service now serves C:\\site.', 'cdphone has opened Brave on Pixel 8.'];
+  const { run, runInTerminal } = await projectWithPhone(t, { open: (_req, res) => {
+    res.end(JSON.stringify(ok(data, { target: id, startedAt: Date.now(), note: notes.join('\n') })));
+  } });
+  const { stdout, stderr } = await run('open', 'https://example.com');
+  assert.equal(stderr, `${notes.join('\n')}\n`);
+  assert.equal('note' in JSON.parse(stdout), false);
+  const shown = await runInTerminal({ streams: ['stdout', 'stderr'] }, 'open', 'https://example.com');
+  assert.deepEqual(visible(shown.stderr).trim().split('\n'), notes);
 });
 
 test('shot tells where the image is before it draws it', async (t) => {

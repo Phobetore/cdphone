@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../../src/adb/adb.js';
+import type { ServerAddress } from '../../src/adb/server.js';
 import { DEFAULTS, type Config, type DeepPartial } from '../../src/core/config.js';
 import { ToolError, type ErrorBody } from '../../src/core/errors.js';
 import { createAndroidDriver } from '../../src/drivers/android.js';
@@ -37,7 +38,9 @@ export async function testConfig(chromePath: string | undefined, changes: DeepPa
 export async function runService(
   t: TestContext,
   config: Config,
-  { home = tempDir(t), ...means }: { drivers?: Driver[]; adbExec?: Exec; home?: string } = {},
+  { home = tempDir(t), ...means }: {
+    drivers?: Driver[]; adbExec?: Exec; adbServer?: ServerAddress; home?: string;
+  } = {},
 ) {
   setEnv(t, { CDPHONE_HOME: home });
   const lines: string[] = [];

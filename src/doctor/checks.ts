@@ -8,13 +8,15 @@ import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCo
 import { answeringHosts } from '../core/ports.js';
 import { readPorts, stateDir } from '../core/state.js';
 import {
-  isWebView, isWebViewSocket, notReady, NOTICE_LIMIT_MS, readSockets, readWindow, silentBrowserHint,
+  isWebView, isWebViewSocket, labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
+import { browserFor, findInstalled, noneInstalled } from '../drivers/browsers.js';
 import { findChrome } from '../drivers/local-chrome.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { DeviceStatus } from '../drivers/types.js';
 import { NoService, STOPPING, type callService } from '../service/client.js';
 import { startedWithout, type ListedTarget } from '../service/registry.js';
+import { withSerial } from '../service/selector.js';
 import type { ServiceStatus } from '../service/server.js';
 import { openOwnTab, type OwnTab } from './own-tab.js';
 
@@ -36,8 +38,8 @@ export interface DoctorContext {
   /** Opens an empty tab in a browser. Only the tests change it. */
   openTab?: typeof openOwnTab;
   /**
-   * The id or the alias of the only target to check, or the serial number of the only device. By default, every browser
-   * of the phones, or else of this PC. A WebView only counts when it is named, as for the other commands.
+   * The id or the alias of the only target to check, or what designates the only device. By default, every browser of
+   * the phones, or else of this PC. A WebView only counts when it is named, as for the other commands.
    */
   target?: string;
   /** To follow the checks: called when each one starts, then with its result. */
@@ -109,9 +111,11 @@ class Examination {
   readonly #results = new Map<CheckId, CheckResult>();
   readonly #budget: Budget;
   /** The id of the only target to check, or the serial number of the only device, if any. */
-  readonly #wanted: string | undefined;
+  #wanted: string | undefined;
   readonly #isOnPc: boolean;
   #phones: AdbDevice[] = [];
+  /** What the phones are called, by serial number. */
+  #names = new Map<string, string>();
   /** The names of the DevTools sockets open on each phone. */
   #sockets = new Map<string, string[]>();
   /** The serial numbers of the devices that should have a target to check. */
@@ -204,18 +208,48 @@ class Examination {
     return this.#phones.map(({ serial }) => serial);
   }
 
+  /** What to call a phone. Its serial number is long, and only told once unless two phones have the same name. */
+  #nameOf(serial: string): string {
+    const name = this.#names.get(serial) ?? serial;
+    return [...this.#names.values()].filter((other) => other === name).length > 1 ? this.#fullNameOf(serial) : name;
+  }
+
+  #fullNameOf(serial: string): string {
+    const name = this.#names.get(serial) ?? serial;
+    return name === serial ? serial : `${name} (${serial})`;
+  }
+
+  /** What to call a target, such as "Brave on Redmi Note 13". */
+  #placeOf(id: string): string {
+    const serial = this.#serials.find((known) => id.startsWith(`${known}:`));
+    if (serial === undefined) return id;
+    const isOnSame = (target: ListedTarget) => target.serial === serial;
+    const name = this.#listed.find((target) => target.id === id)?.browser.name;
+    // Two versions of Chrome have the same name.
+    const isClear = !isWebView(id)
+      && this.#listed.filter((target) => isOnSame(target) && target.browser.name === name).length === 1;
+    return `${isClear ? name : id.slice(serial.length + 1)} on ${this.#nameOf(serial)}`;
+  }
+
   async #findPhones(): Promise<Outcome> {
     const listed = await this.#adb.devices();
     if (listed.length === 0) {
       const hint = hintFor('no_device') + USB_HINT + this.#adviceForPc;
       throw new ToolError('no_device', 'adb sees no phone', { hint });
     }
+    this.#names = new Map(await Promise.all(listed.map(async (device): Promise<[string, string]> => {
+      const { serial, state } = device;
+      // The model does without it, and what is wrong with a phone comes with the next checks.
+      const name = state === 'device' ? await readName(this.#adb, serial).catch(() => undefined) : undefined;
+      return [serial, labelOf(device, name)];
+    })));
+    this.#wanted &&= withSerial(this.#wanted, [...this.#names].map(([serial, label]) => ({ serial, label })));
     const wanted = this.#wanted;
     const chosen = listed.filter(({ serial }) => (
       wanted === undefined || wanted === serial || wanted.startsWith(`${serial}:`)
     ));
     if (chosen.length === 0) {
-      const seen = listed.map(({ serial }) => serial).join(', ');
+      const seen = listed.map(({ serial }) => this.#fullNameOf(serial)).join(', ');
       throw new ToolError('target_not_found', `"${wanted}" is not on a connected phone. adb sees ${seen}`, {
         hint: 'Connect this phone, or choose another target. "cdphone devices" lists them.',
       });
@@ -224,8 +258,9 @@ class Examination {
     const isThere = ({ state }: AdbDevice) => state === 'device' || notReady(state).state === 'unauthorized';
     this.#phones = chosen.filter(isThere);
     const others = chosen.filter((device) => !isThere(device));
-    const problems = others.map(({ serial, state }) => `${serial}: ${state}`);
-    if (this.#phones.length > 0) return [...this.#phones.map(nameOf), ...problems].join(', ');
+    const problems = others.map(({ serial, state }) => `${this.#fullNameOf(serial)}: ${state}`);
+    const names = this.#serials.map((serial) => this.#fullNameOf(serial));
+    if (names.length > 0) return [...names, ...problems].join(', ');
     throw new ToolError('device_offline', problems.join(', '), {
       hint: distinct(others.map(({ state }) => notReady(state).hint)),
     });
@@ -233,7 +268,7 @@ class Examination {
 
   async #checkAuthorization(): Promise<Outcome> {
     const states = new Map(this.#phones.map(({ serial, state }) => [serial, state]));
-    await onEach(this.#serials, async (serial) => {
+    await this.#onEach(this.#serials, async (serial) => {
       const state = states.get(serial)!;
       if (state !== 'device') throw new ToolError('device_unauthorized', state, { hint: notReady(state).hint });
     });
@@ -241,7 +276,7 @@ class Examination {
   }
 
   async #checkScreens(): Promise<Outcome> {
-    await onEach(this.#serials, async (serial) => {
+    await this.#onEach(this.#serials, async (serial) => {
       if (parseKeyguard(await readWindow(this.#adb, serial)) !== true) return;
       throw new ToolError('device_locked', 'the phone is locked', {
         hint: 'Unlock the phone once. While the service runs, its screen then stays on as long as it is plugged in.',
@@ -251,13 +286,47 @@ class Examination {
   }
 
   async #findBrowsers(): Promise<Outcome> {
-    const sockets = await onEach(this.#serials, async (serial) => [...(await readSockets(this.#adb, serial)).keys()]);
+    const sockets = await this.#onEach(this.#serials, async (serial) => (
+      [...(await readSockets(this.#adb, serial)).keys()]
+    ));
     this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
     const hasSocket = (name: string) => this.#isForWebView || !isWebViewSocket(name);
     this.#expected = this.#serials.filter((_, i) => sockets[i]!.some(hasSocket));
-    const found = this.#serials.map((serial, i) => `${serial}: ${sockets[i]!.join(', ') || 'no browser is open'}`);
-    if (this.#expected.length === 0) throw new ToolError('browser_not_running', found.join('; '));
-    return found.join('; ');
+    const found = this.#serials.map((serial, i) => (
+      `${this.#nameOf(serial)}: ${sockets[i]!.join(', ') || 'no browser is open'}`
+    ));
+    if (this.#expected.length > 0) return found.join('; ');
+    // Only its application can open a WebView.
+    if (this.#isForWebView) {
+      const hint = 'Show a web page in the application, then run this command again.';
+      throw new ToolError('browser_not_running', found.join('; '), { hint });
+    }
+    return { skipped: `No browser is open yet. "cdphone open" opens ${await this.#findClosedBrowsers()}` };
+  }
+
+  /** The browser that the target names, when it is one of a phone. */
+  get #wantedBrowser(): ReturnType<typeof browserFor> {
+    const id = this.#wantedId;
+    const phone = this.#serials.find((serial) => id?.startsWith(`${serial}:`));
+    return id === undefined || phone === undefined ? undefined : browserFor(id.slice(phone.length + 1));
+  }
+
+  /** Whether the target names a browser that is not open, next to another one. "open" can open it too. */
+  async #isWantedClosed(): Promise<boolean> {
+    const wanted = this.#wantedBrowser;
+    if (!wanted || this.#targets.length > 0 || this.#silent.length > 0) return false;
+    return await findInstalled(this.#adb, this.#serials[0]!, wanted) !== undefined;
+  }
+
+  /** What "open" can open, such as "Brave on Pixel 8". Throws when there is nothing on any phone. */
+  async #findClosedBrowsers(): Promise<string> {
+    const wanted = this.#wantedBrowser;
+    const found = await this.#onEach(this.#serials, async (serial) => (
+      (await findInstalled(this.#adb, serial, wanted))?.browser
+    ));
+    const names = this.#serials.flatMap((serial, i) => (found[i] ? `${found[i].name} on ${this.#nameOf(serial)}` : []));
+    if (names.length === 0) throw noneInstalled(this.#serials.map((serial) => this.#nameOf(serial)).join(', '), wanted);
+    return names.join(', ');
   }
 
   /** Whatever the state of the phones: several browsers can be installed on this PC, and cdphone takes one of them. */
@@ -347,10 +416,12 @@ class Examination {
     if (this.#targets.length === 0) return { skipped: 'No target is ready' };
     const closed = this.#targets.filter(({ gatewayPort }) => gatewayPort === null);
     if (closed.length === 0) {
-      return this.#targets.map(({ id, gatewayPort }) => `${id} on port ${gatewayPort}`).join(', ');
+      return this.#targets.map(({ id, gatewayPort }) => `${this.#placeOf(id)} has port ${gatewayPort}`).join(', ');
     }
     const ports = await readPorts();
-    const problems = closed.map(({ id }) => `${id} has no port. cdphone cannot open ${ports[id] ?? 'any'}`);
+    const problems = closed.map(({ id }) => (
+      `${this.#placeOf(id)} has no port. cdphone cannot open ${ports[id] ?? 'any'}`
+    ));
     throw new ToolError('port_in_use', problems.join('; '), {
       hint: 'Stop the program that uses this port. Or set gateway.basePort to a higher port in cdphone.config.json, '
         + `then run "cdphone down" and "cdphone up". The reason is in ${join(stateDir(), 'service.log')}.`,
@@ -379,7 +450,7 @@ class Examination {
       const opened = await this.#openedOn(serial);
       for (const { port, reason, hint } of missed) {
         // cdphone makes it lead to another port, from where it reaches the server.
-        if (opened.get(port) === `tcp:${port}`) notes.push(`On ${serial}, ${reason}. ${hint}`);
+        if (opened.get(port) === `tcp:${port}`) notes.push(`On ${this.#nameOf(serial)}, ${reason}. ${hint}`);
       }
     }
     if (notes.length > 0) this.#results.get('ports')!.detail += `. ${notes.join('. ')}`;
@@ -414,20 +485,24 @@ class Examination {
       if (this.#isOnPc) findChrome(this.ctx.config.local.chromePath);
       return { skipped: NOT_STARTED };
     }
+    if (this.#expected.length === 0) return { skipped: 'No browser is open yet' };
+    if (await this.#isWantedClosed()) {
+      return { skipped: `${this.#wantedBrowser!.name} is not open yet. "cdphone open" opens it with the same --target` };
+    }
     const { left } = this.#budget;
     const timeoutMs = left - Math.min(ANSWER_MARGIN_MS, left / 2);
-    const advice = this.#silent.length > 0 ? [silentBrowserHint(this.#silent.join(', '))] : [];
+    const silent = this.#silent.map((serial) => this.#nameOf(serial));
+    const advice = silent.length > 0 ? [silentBrowserHint(silent.join(', '))] : [];
     const ids = this.#idsToEvaluate;
-    await onEach(ids, (id) => this.#compute(id, timeoutMs)).catch((e) => {
+    await this.#onEach(ids, (id) => this.#compute(id, timeoutMs)).catch((e) => {
       const { code, message, hint } = toToolError(e);
       throw new ToolError(code, message, { hint: [hint, ...advice].join(' ') });
     });
     const others = this.#targets.map(({ id }) => id).filter((id) => isWebView(id) && !ids.includes(id));
     const note = others.length > 0 ? [`Use --target to check a WebView too: ${others.join(', ')}`] : [];
     const warnings = [...this.#warnings, ...advice];
-    return [
-      `"1+1" gave 2 in ${ids.join(', ')}`, ...note, ...(warnings.length > 0 ? [warnings.join(' ')] : []),
-    ].join('. ');
+    const places = ids.map((id) => this.#placeOf(id)).join(', ');
+    return [`"1+1" gave 2 in ${places}`, ...note, ...(warnings.length > 0 ? [warnings.join(' ')] : [])].join('. ');
   }
 
   async #compute(id: string, timeoutMs: number): Promise<void> {
@@ -484,7 +559,8 @@ class Examination {
   get #warnings(): string[] {
     return this.#expected.flatMap((expected) => {
       const { state, serial, hint, error } = this.#statusOf(expected) ?? {};
-      return state === 'ready' && hint ? `${serial}: ${error ? `${error.message}. ` : ''}${hint}` : [];
+      if (state !== 'ready' || !hint) return [];
+      return `${this.#nameOf(serial!)}: ${error ? `${error.message}. ` : ''}${hint}`;
     });
   }
 
@@ -494,21 +570,22 @@ class Examination {
     if (!serve) return { skipped: 'No directory is served' };
     const targets = this.#chosen.filter(({ id }) => this.#tabs.has(id));
     if (targets.length === 0) {
-      return { skipped: this.#isForWebView ? `${this.#wantedId} opens no tab for this check` : 'No target is ready' };
+      const webView = this.#isForWebView && this.#placeOf(this.#wantedId!);
+      return { skipped: webView ? `${webView} opens no tab for this check` : 'No target is ready' };
     }
 
     const site = `http://localhost:${serve.port}`;
     // The port belongs to the phone: one of its browsers is enough to tell that it leads here.
     const reached = new Map<string, string>();
-    const problems: { id: string; serial: string; error: ToolError }[] = [];
+    const problems: { name: string; serial: string; error: ToolError }[] = [];
     for (const [i, { id, serial }] of targets.entries()) {
       if (reached.has(serial)) continue;
       const timeoutMs = Math.min(LOAD_LIMIT_MS, this.#budget.left / (targets.length - i + 1));
       try {
         await this.#load(await this.#tabs.get(id)!, `${site}/__cdphone/ping`, timeoutMs);
-        reached.set(serial, id);
+        reached.set(serial, this.#placeOf(id));
       } catch (e) {
-        problems.push({ id, serial, error: this.#explain(e, serial, serve.port) });
+        problems.push({ name: this.#placeOf(id), serial, error: this.#explain(e, serial, serve.port) });
       }
     }
     const lost = problems.filter(({ serial }) => !reached.has(serial));
@@ -538,6 +615,17 @@ class Examination {
     });
   }
 
+  /** Does the same work on each target or phone, then tells all the problems at once. */
+  async #onEach<T>(ids: string[], work: (id: string) => Promise<T>): Promise<T[]> {
+    const works = ids.map(work);
+    const nameOf = (id: string) => (this.#serials.includes(id) ? this.#nameOf(id) : this.#placeOf(id));
+    const problems = (await Promise.allSettled(works)).flatMap((result, i) => (
+      result.status === 'fulfilled' ? [] : [{ name: nameOf(ids[i]!), error: toToolError(result.reason) }]
+    ));
+    if (problems.length > 0) throw together(problems);
+    return Promise.all(works);
+  }
+
   async #ask<T>(command: string, body: object = {}, timeoutMs = this.#budget.left): Promise<T> {
     const answer = await this.ctx.call<T>(command, body, { timeoutMs });
     if (answer.ok) return answer.data;
@@ -557,23 +645,9 @@ function nodeVersion(): string {
   });
 }
 
-/** adb replaces every space of the model with an underscore. */
-function nameOf({ serial, model }: AdbDevice): string {
-  return model ? `${model.replaceAll('_', ' ')} (${serial})` : serial;
-}
-
-/** Does the same work on each target or phone, then tells all the problems at once. */
-async function onEach<T>(ids: string[], work: (id: string) => Promise<T>): Promise<T[]> {
-  const works = ids.map(work);
-  const problems = (await Promise.allSettled(works)).flatMap((result, i) => (
-    result.status === 'fulfilled' ? [] : [{ id: ids[i]!, error: toToolError(result.reason) }]
-  ));
-  if (problems.length > 0) throw together(problems);
-  return Promise.all(works);
-}
-
-function together(problems: { id: string; error: ToolError }[]): ToolError {
-  return new ToolError(problems[0]!.error.code, problems.map(({ id, error }) => `${id}: ${error.message}`).join('; '), {
+function together(problems: { name: string; error: ToolError }[]): ToolError {
+  const messages = problems.map(({ name, error }) => `${name}: ${error.message}`);
+  return new ToolError(problems[0]!.error.code, messages.join('; '), {
     hint: distinct(problems.map(({ error }) => error.hint)),
   });
 }

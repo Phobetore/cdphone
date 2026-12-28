@@ -9,7 +9,7 @@ import { createAndroidDriver } from '../src/drivers/android.js';
 import type { Driver } from '../src/drivers/types.js';
 import { sharedChrome } from './helpers/chrome.js';
 import { failsWith } from './helpers/errors.js';
-import { adbFixture, FakeAdb, slowAdb, type FakePhone } from './helpers/fake-adb.js';
+import { adbFixture, FakeAdb, fakeAdbServer, slowAdb, type FakePhone } from './helpers/fake-adb.js';
 import { serve } from './helpers/page.js';
 
 const SERIAL = 'R5CT1234';
@@ -31,8 +31,8 @@ function setUp(
   const fake = new FakeAdb(phones);
   const clock = { ms: 0 };
   const store = { saved: opts.saved ?? {}, forwards: opts.forwards ?? {}, reverses: opts.reverses ?? {} };
-  const newDriver = (exec = fake.exec) => createAndroidDriver({
-    adb: new Adb(exec, 5000),
+  const newDriver = (exec = fake.exec, adb = new Adb(exec, 5000)) => createAndroidDriver({
+    adb,
     reversePorts: opts.reversePorts ?? [4780],
     savedSettings: {
       read: async () => ({ ...store.saved }),
@@ -88,7 +88,7 @@ test('a ready device with a chrome socket yields target SERIAL:chrome with its v
   await driver.start();
   const { devices, targets } = await driver.scan();
 
-  assert.deepEqual(devices, [{ serial: SERIAL, label: 'SM S901U', driver: 'android', state: 'ready' }]);
+  assert.deepEqual(devices, [{ serial: SERIAL, label: 'SM-S901U', driver: 'android', state: 'ready' }]);
   assert.equal(targets.length, 1);
   const [target] = targets;
   assert.match(target?.browser.version ?? '', /^\d+\.\d+\.\d+\.\d+$/);
@@ -327,12 +327,126 @@ test('what adb says of a phone that was ready counts at once, and so does its lo
   assert.equal((await driver.scan()).devices[0]?.state, 'locked');
 });
 
+const BRAVE = 'com.brave.browser';
+const CHROME_APP = 'com.android.chrome';
+const starts = (fake: FakeAdb) => fake.received('am start').map((command) => command.replace(/^\S+ shell /, ''));
+
+test('openBrowser opens the usual browser of the phone if it can be driven, or else the first that can', async () => {
+  const nothing = () => {};
+  const both = { [CHROME_APP]: nothing, [BRAVE]: nothing };
+  for (const [what, phone, slug, expected] of [
+    ['the usual one', { browsers: both, defaultBrowser: BRAVE }, undefined, [BRAVE, 'brave', 'Brave']],
+    ['none is the usual one', { browsers: both }, undefined, [CHROME_APP, 'chrome', 'Chrome']],
+    ['the usual one is of another family', { browsers: both, defaultBrowser: 'org.mozilla.firefox' }, undefined,
+      [CHROME_APP, 'chrome', 'Chrome']],
+    ['Chrome is disabled', { browsers: { [BRAVE]: nothing } }, undefined, [BRAVE, 'brave', 'Brave']],
+    ['one is asked for', { browsers: both, defaultBrowser: BRAVE }, 'chrome', [CHROME_APP, 'chrome', 'Chrome']],
+    ['an unknown one is asked for', { browsers: { 'org.example.web': nothing } }, 'org.example.web',
+      ['org.example.web', 'org.example.web', 'org.example.web']],
+    // It resolves the links of the user, but its icon is hidden.
+    ['the usual one cannot be opened', { browsers: { [CHROME_APP]: nothing }, defaultBrowser: BRAVE }, undefined,
+      [CHROME_APP, 'chrome', 'Chrome']],
+  ] as const) {
+    const { fake, driver } = setUp({ [SERIAL]: phone });
+    await driver.scan();
+    const [app, id, name] = expected;
+    assert.deepEqual(await driver.openBrowser!(SERIAL, slug), { id: `${SERIAL}:${id}`, name }, what);
+    assert.deepEqual([fake.phones[SERIAL]!.front, starts(fake)], [
+      app, [`am start -W -n '${app}/com.google.android.apps.chrome.Main' 2>&1 || true`],
+    ], what);
+    assert.ok(fake.commands.indexOf(`${SERIAL} shell input keyevent KEYCODE_WAKEUP`) < fake.commands.length - 1);
+  }
+});
+
+test('openBrowser says what to install or to enable when there is nothing to open', async () => {
+  const properties = { 'ro.product.model': 'Pixel 8' };
+  const gone = new Error('cmd: Can\'t find service: package');
+  const usual = 'cmd package resolve-activity --brief -a android.intent.action.VIEW -d https://example.com';
+  for (const [phone, slug, message, hint] of [
+    [{ properties }, undefined, /^No browser that cdphone can use is installed and enabled on Pixel 8$/,
+      /^Install Chrome, Brave, /],
+    [{ properties }, 'brave', /^Brave is not installed on Pixel 8, or it is disabled$/, /^Install Brave /],
+    [{ properties, shell: { [usual]: gone } }, undefined, /^No browser/, /open it by hand/],
+  ] as const) {
+    const { fake, driver } = setUp({ [SERIAL]: phone });
+    await driver.scan();
+    await assert.rejects(driver.openBrowser!(SERIAL, slug), (e: ToolError) => {
+      assert.match(e.hint, hint);
+      return failsWith('browser_not_running', message)(e);
+    });
+    assert.deepEqual(starts(fake), []);
+  }
+
+  const { fake, driver } = setUp({ [SERIAL]: { browsers: { [BRAVE]: () => {} } } });
+  await assert.rejects(driver.openBrowser!(SERIAL), unplugged(SERIAL));
+  await driver.scan();
+  const command = `am start -W -n '${BRAVE}/com.google.android.apps.chrome.Main' 2>&1 || true`;
+  fake.phones[SERIAL]!.shell[command] = 'Starting: Intent\nError: Activity not started, unknown error code 102\n';
+  const refusal = failsWith('browser_not_running', /^Brave did not open on .*code 102/);
+  await assert.rejects(driver.openBrowser!(SERIAL), refusal);
+  fake.unplug(SERIAL);
+  await driver.scan();
+  await assert.rejects(driver.openBrowser!(SERIAL), unplugged(SERIAL));
+});
+
+test('a browser that takes longer to be displayed than a command of adb goes on opening', async () => {
+  const { fake, newDriver } = setUp({ [SERIAL]: { browsers: { [BRAVE]: () => {} } } });
+  const driver = newDriver(async (args, opts) => {
+    const result = await fake.exec(args, opts);
+    if (args.join(' ').includes('am start -W')) throw TIMED_OUT;
+    return result;
+  });
+  await driver.scan();
+  assert.equal((await driver.openBrowser!(SERIAL)).name, 'Brave');
+});
+
+test('a browser that was frozen is asked again as soon as it was opened', async (t) => {
+  let isFrozen = true;
+  const base = await serve(t, { '/json/version': (_req, res) => {
+    if (isFrozen) res.destroy();
+    else res.end(JSON.stringify({ Browser: 'Chrome/120.0.6099.43', 'Android-Package': BRAVE }));
+  } });
+  const { driver } = setUp({ [SERIAL]: {
+    sockets: { [CHROME]: Number(new URL(base).port) }, browsers: { [BRAVE]: () => { isFrozen = false; } },
+  } });
+  assert.equal((await driver.scan()).devices[0]?.state, 'no_browser');
+  const { id } = await driver.openBrowser!(SERIAL);
+  assert.deepEqual((await driver.scan()).targets.map((target) => target.id), [id]);
+});
+
+test('an application is brought to the front as its icon does, without opening anything in it', async (t) => {
+  const app = 'com.example.shop';
+  const [brave, webView] = [await versionPort(t, { 'Android-Package': BRAVE }), await versionPort(t, {})];
+  const { fake, driver } = setUp({ [SERIAL]: {
+    sockets: { [CHROME]: brave, webview_devtools_remote_7: webView },
+    shell: { 'cat /proc/7/cmdline': `${app}\0` },
+    browsers: { [BRAVE]: () => {}, [app]: () => {} },
+  } });
+  const { targets } = await driver.scan();
+  assert.equal(targets.length, 2);
+  for (const { id, browser } of targets) {
+    const handle = await driver.acquire(id);
+    for (let i = 0; i < 2; i++) await handle.bringToFront!();
+    assert.equal(fake.phones[SERIAL]!.front, browser.package);
+  }
+  const command = 'am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n';
+  assert.deepEqual([...new Set(starts(fake))].sort(), [BRAVE, app].map((pkg) => (
+    `${command} '${pkg}/com.google.android.apps.chrome.Main' 2>&1 || true`
+  )));
+  assert.equal(fake.received('resolve-activity').length, 2, 'asked for once for each application');
+
+  // An application can have no icon.
+  const other = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } });
+  await other.driver.scan();
+  await assert.rejects((await other.driver.acquire(`${SERIAL}:chrome`)).bringToFront!(), /has no icon to open it with/);
+});
+
 test('no devtools socket → status no_browser', async () => {
   const { driver } = setUp({ [SERIAL]: {} });
   const { devices, targets } = await driver.scan();
   assert.deepEqual(targets, []);
   assert.equal(devices[0]?.state, 'no_browser');
-  assert.match(devices[0]?.hint ?? '', /Open Chrome on the phone/);
+  assert.match(devices[0]?.hint ?? '', /"cdphone open <url>", which also opens the browser of the phone/);
 });
 
 test('first sight saves stay_on_while_plugged_in, sets stayon usb, adds reverse; stop restores all', async (t) => {
@@ -827,6 +941,21 @@ test('a port that was opened although the command did not end in time is closed 
   assert.equal(fake.reverses.size, 0);
 });
 
+test('a port that was opened although the server of adb did not say so in time is closed by stop', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, store, newDriver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [] });
+  const { address: server } = await fakeAdbServer(t, fake, { answer: () => {
+    fake.openReverse(SERIAL, 'tcp:5173', 'tcp:51000');
+  } });
+  const driver = newDriver(undefined, new Adb(fake.exec, 1000, { server }));
+  await driver.scan();
+  assert.equal(await (await driver.acquire(`${SERIAL}:chrome`)).reverse!(5173, 51_000), 51_000);
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:5173 tcp:51000`]);
+  assert.deepEqual(store.reverses, { [`${SERIAL} 5173`]: 51_000 });
+  await driver.stop();
+  assert.deepEqual([[...fake.reverses], store.reverses], [[], {}]);
+});
+
 test('a port opened by another tool at the same moment is used too', async (t) => {
   const sockets = { [CHROME]: await versionPort(t, {}) };
   const { fake, newDriver } = setUp({ [SERIAL]: { sockets } }, { reversePorts: [4780, 5173] });
@@ -1118,6 +1247,7 @@ test('deviceInfo merges getprop values and the GLES line', async (t) => {
   await driver.scan();
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   const expected = {
+    name: 'SM-S901U',
     manufacturer: 'samsung',
     model: 'SM-S901U',
     androidVersion: '14',
@@ -1137,6 +1267,38 @@ test('deviceInfo merges getprop values and the GLES line', async (t) => {
   // Android gives the model of the processor since version 12.
   fake.phones[SERIAL]!.shell.getprop = getprop.replace('[ro.soc.model]: [SM8450]\n', '');
   assert.deepEqual(await handle.deviceInfo(), { ...expected, soc: 'taro' });
+});
+
+test('a phone has the name that it is sold under, or else its model, asked for once per connection', async (t) => {
+  const model = { 'ro.product.model': '23129RAA4G' };
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const shell = { 'dumpsys SurfaceFlinger': '', 'wm density': '', 'wm size': '' };
+  const { fake, driver } = setUp({
+    A: { sockets, shell, properties: { ...model, 'ro.product.marketname': 'Redmi Note 13' } },
+    B: { locked: true, properties: { ...model, 'ro.product.marketname': '', 'ro.config.marketing_name': 'P30 Pro ' } },
+    C: { properties: model },
+    // This one does not tell, and adb has the model with underscores.
+    D: { model: 'Pixel_8', shell: { getprop: new Error('getprop: not found') } },
+    E: { state: 'unauthorized' },
+  });
+  const labels = async () => (await driver.scan()).devices.map(({ label }) => label);
+  assert.deepEqual(await labels(), ['Redmi Note 13', 'P30 Pro', '23129RAA4G', 'Pixel 8', 'E']);
+  await driver.scan();
+  assert.equal(fake.received('getprop').length, 4);
+  const { name, model: known } = await (await driver.acquire('A:chrome')).deviceInfo();
+  assert.deepEqual([name, known], ['Redmi Note 13', '23129RAA4G']);
+
+  // Another emulator can come with the serial number of the one before.
+  fake.unplug('C');
+  await driver.scan();
+  fake.replug('C');
+  fake.phones.C!.properties = { 'ro.product.model': 'Pixel 9' };
+  assert.equal((await labels()).at(-1), 'Pixel 9');
+});
+
+test('a phone unplugged while its name is asked for is offline', async () => {
+  const { driver } = setUp({ [SERIAL]: { shell: { getprop: new Error(`adb: device '${SERIAL}' not found`) } } });
+  assert.equal((await driver.scan()).devices[0]?.state, 'offline');
 });
 
 test('screenCapture returns the image of the screen', async (t) => {
@@ -1229,7 +1391,10 @@ test('a browser closed on the phone → browser_not_running', async (t) => {
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   fake.phones[SERIAL]!.sockets = {};
   await driver.scan();
-  await assert.rejects(handle.cdpBase(), failsWith('browser_not_running', /R5CT1234:chrome/));
+  await assert.rejects(handle.cdpBase(), (e: ToolError) => {
+    assert.match(e.hint, /"cdphone open <url> -t R5CT1234:chrome", which also opens this browser/);
+    return failsWith('browser_not_running', /R5CT1234:chrome/)(e);
+  });
   await assert.rejects(driver.acquire(`${SERIAL}:brave`), failsWith('browser_not_running', /R5CT1234:brave/));
 });
 

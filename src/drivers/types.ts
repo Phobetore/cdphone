@@ -42,6 +42,11 @@ export interface TargetHandle {
    * another tool has opened it already. Rejects when the device refuses. Absent when the browser runs on this PC.
    */
   reverse?(port: number, hostPort: number): Promise<number>;
+  /**
+   * Brings the application of the browser in front of the others, with the tab that it was showing. Absent when it has
+   * none, as on this PC.
+   */
+  bringToFront?(): Promise<void>;
   /** Opens an address without the DevTools Protocol. */
   openUrl(url: string): Promise<void>;
   deviceInfo(): Promise<Record<string, unknown>>;
@@ -65,6 +70,11 @@ export interface Driver {
    * refuses says so in its status.
    */
   reverse?(port: number, hostPort?: number): Promise<void>;
+  /**
+   * Opens a browser on a device where it is not running: the one with this slug, or else the one that suits best. Gives
+   * the id of its target, which the scans that follow find once the browser is ready.
+   */
+  openBrowser?(serial: string, slug?: string): Promise<{ id: string; name: string }>;
   /**
    * Releases every device, whatever goes wrong with one of them. It then rejects if a phone could not get its own
    * settings back: the driver has stopped all the same, and the user has to be told.

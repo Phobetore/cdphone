@@ -56,6 +56,28 @@ export async function openInBackground(base: string, url: string): Promise<strin
   }
 }
 
+/**
+ * Puts the window of a browser out of sight. Like that of a phone behind another application, it then hides its pages
+ * even when their tab is in front, and draws nothing. Gives what shows it again.
+ */
+export async function hideWindow(t: Cleanable, base: string): Promise<() => Promise<void>> {
+  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
+  const put = async (windowState: 'minimized' | 'normal') => {
+    const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+    try {
+      for (const { id: targetId } of await listTabs(base)) {
+        const { windowId } = await browser.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId });
+        await browser.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+      }
+    } finally {
+      await browser.close();
+    }
+  };
+  await put('minimized');
+  cleanUp(t, () => put('normal'));
+  return () => put('normal');
+}
+
 /** Notes the tabs that get a DevTools session from now on, and tells which ones have one at this moment. */
 export async function watchSessions(t: TestContext, base: string) {
   const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);

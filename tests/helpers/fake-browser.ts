@@ -56,18 +56,20 @@ export async function fakeOrphan(
  * A real browser that behaves like Chrome for Android in what matters to the tabs. It gives these ones, in the order of
  * their opening, a number for an id. It opens a tab only through a connection to the browser itself, always in front,
  * and after "opensAfterMs". With "refuses", it opens none, with "isMute", the new one never answers, and with
- * "listsOnce", the list of the tabs is only given once.
+ * "listsOnce", the list of the tabs is only given once. With "hasSpare", this list starts with the empty page that it
+ * keeps ready.
  */
 export async function browserOfPhone(
   t: TestContext,
   base: string,
   tabs: string[],
-  { opensAfterMs = 0, refuses = false, isMute = false, listsOnce = false } = {},
+  { opensAfterMs = 0, refuses = false, isMute = false, listsOnce = false, hasSpare = false } = {},
 ) {
   const timeoutMs = 30_000;
+  const spareId = '4F2C6A0B9D3E4C1A8B7F5E6D2C1B0A99';
   /** The tabs opened through it. */
   const opened: string[] = [];
-  /** The requests that change something, such as "activate 1". */
+  /** The requests that change something, such as "activate 1", and the connections to the page kept ready. */
   const asked: string[] = [];
   let lists = 0;
   const server = createServer(async (req, res) => {
@@ -78,10 +80,13 @@ export async function browserOfPhone(
       res.end(JSON.stringify({ ...await getVersion(base, timeoutMs), webSocketDebuggerUrl }));
     } else if (command === 'list' && !(listsOnce && lists++ > 0)) {
       const listed = (await listTargets(base, timeoutMs)).filter((tab) => [...tabs, ...opened].includes(tab.id));
-      res.end(JSON.stringify(listed.map((tab) => {
+      const { port } = server.address() as AddressInfo;
+      const webSocketDebuggerUrl = `ws://127.0.0.1:${port}/devtools/page/${spareId}`;
+      const spare = { id: spareId, type: 'page', title: '', url: '', webSocketDebuggerUrl };
+      res.end(JSON.stringify([...(hasSpare ? [spare] : []), ...listed.map((tab) => {
         const i = tabs.indexOf(tab.id);
         return i < 0 ? tab : { ...tab, id: `${i + 1}` };
-      })));
+      })]));
     } else if (command === 'activate' || command === 'close') {
       asked.push(`${command} ${opened.includes(id) ? 'new' : id}`);
       const answer = await fetch(`${base}/json/${command}/${tabs[Number(id) - 1] ?? id}`);
@@ -93,6 +98,7 @@ export async function browserOfPhone(
   const webSockets = new WebSocketServer({ server });
   webSockets.on('connection', async (client, { url = '' }) => {
     const isPage = url.startsWith('/devtools/page/');
+    if (url.endsWith(spareId)) asked.push('attach spare');
     if (isPage && isMute) return;
     client.pause();
     const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);

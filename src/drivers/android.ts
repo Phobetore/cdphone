@@ -1,9 +1,13 @@
 import type { Adb } from '../adb/adb.js';
 import {
-  parseAwake, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, quoteForDeviceShell, slugForPackage,
+  parseAwake, parseDeviceName, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, quoteForDeviceShell,
+  type AdbDevice,
 } from '../adb/parse.js';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import {
+  browserFor, findInstalled, launcherOf, nameForSlug, noneInstalled, notOpen, slugForPackage,
+} from './browsers.js';
 import { ReversePorts } from './reverse-ports.js';
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
@@ -28,8 +32,6 @@ const FAILURE_LIMIT = 3;
 const CAPABILITIES: Capabilities = {
   cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real', thermal: true,
 };
-
-const NAMES = new Map([['chrome', 'Chrome'], ['brave', 'Brave'], ['samsung', 'Samsung Internet'], ['edge', 'Edge']]);
 
 interface AndroidOptions {
   adb: Adb;
@@ -72,6 +74,10 @@ interface Phone {
   connected: boolean;
   /** How many times it was lost. */
   losses: number;
+  /** What it is called, read once for each connection. Empty when it does not say. */
+  name?: string;
+  /** The activities that bring its applications to the front, by package. */
+  readonly launchers: Map<string, string>;
   /** What the last look at it gave, since it was plugged in. Nothing until the first one ends. */
   known?: Outcome;
   /** How many looks have failed since the last good one. */
@@ -154,6 +160,7 @@ class AndroidDriver implements Driver {
   async acquire(id: string): Promise<TargetHandle> {
     const { phone: { serial }, target } = this.#find(id);
     const shell = (command: string) => this.#adb.shell(serial, command);
+    const { package: app } = target.browser;
     return {
       descriptor: target,
       cdpBase: async () => {
@@ -174,18 +181,57 @@ class AndroidDriver implements Driver {
         phone.ownRoutes.set(port, hostPort);
         return outcome;
       },
+      ...(app !== undefined && { bringToFront: () => this.#bringToFront(id, app) }),
       openUrl: async (url) => {
-        const app = target.browser.package ? ` -p ${target.browser.package}` : '';
-        // Depending on the version of Android, a failure is an exit code or only a message on the error output.
-        const output = await shell(
-          `am start -a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app} 2>&1 || true`,
-        );
-        const problem = /^(?:Error|Exception|java\.).*$/m.exec(output)?.[0];
+        const what = `-a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app ? ` -p ${app}` : ''}`;
+        const problem = await this.#startActivity(serial, what);
         if (problem) throw new ToolError('navigation_failed', `${id} did not open ${url.slice(0, 200)}: ${problem}`);
       },
       deviceInfo: () => this.#deviceInfo(serial),
       screenCapture: () => this.#adb.screencap(serial),
     };
+  }
+
+  async openBrowser(serial: string, slug?: string): Promise<{ id: string; name: string }> {
+    const phone = this.#phones.get(serial);
+    if (!phone?.connected) throw unplugged(serial);
+    const wanted = slug === undefined ? undefined : browserFor(slug);
+    const label = phone.name || serial;
+    const found = await findInstalled(this.#adb, serial, wanted);
+    if (!found) throw noneInstalled(label, wanted);
+    const { browser, activity } = found;
+    // Some phones refuse it, and their screen may well be on.
+    await this.#adb.shell(serial, 'input keyevent KEYCODE_WAKEUP').catch(() => {});
+    const problem = await this.#startActivity(serial, `-W -n ${quoteForDeviceShell(activity)}`).catch((e: unknown) => {
+      // It is only slow to be displayed.
+      if (toToolError(e).code !== 'timeout') throw e;
+    });
+    if (problem) {
+      throw new ToolError('browser_not_running', `${browser.name} did not open on ${label}: ${problem}`, {
+        hint: 'Open it by hand on the phone, then run the command again.',
+      });
+    }
+    // One that Android had frozen in the background can answer by now.
+    for (const socket of phone.sockets.values()) socket.retryAt = -Infinity;
+    return { id: `${serial}:${browser.slug}`, name: browser.name };
+  }
+
+  /** Brings the task of an application to the front as it is, without opening anything in it. */
+  async #bringToFront(id: string, app: string): Promise<void> {
+    const { phone: { serial, launchers } } = this.#find(id);
+    const activity = launchers.get(app) ?? await launcherOf(this.#adb, serial, app);
+    if (activity === undefined) throw new Error(`${app} has no icon to open it with`);
+    launchers.set(app, activity);
+    const what = '-a android.intent.action.MAIN -c android.intent.category.LAUNCHER';
+    const problem = await this.#startActivity(serial, `${what} -n ${quoteForDeviceShell(activity)}`);
+    if (problem) throw new Error(problem);
+  }
+
+  /** Gives the reason of Android when it refuses. */
+  async #startActivity(serial: string, what: string): Promise<string | undefined> {
+    // Depending on the version of Android, a failure is an exit code or only a message on the error output.
+    const output = await this.#adb.shell(serial, `am start ${what} 2>&1 || true`);
+    return /^(?:Error|Exception|java\.).*$/m.exec(output)?.[0];
   }
 
   async reverse(port: number, hostPort = port): Promise<void> {
@@ -222,8 +268,7 @@ class AndroidDriver implements Driver {
       const { targets = [], ...outcome } = device.state === 'device'
         ? this.#phoneOf(device.serial).known ?? failed(notAnswering(device.serial))
         : notReady(device.state);
-      // adb replaces every space of the model with an underscore.
-      const label = device.model?.replaceAll('_', ' ') ?? device.serial;
+      const label = labelOf(device, this.#phones.get(device.serial)?.name);
       const status: DeviceStatus = { serial: device.serial, label, driver: 'android', ...outcome };
       return { status, targets };
     });
@@ -281,7 +326,7 @@ class AndroidDriver implements Driver {
 
   async #stateOf(phone: Phone): Promise<Outcome> {
     const portProblems = await this.#openReversePorts(phone);
-    await this.#keepScreenOn(phone);
+    await allDone([this.#keepScreenOn(phone), this.#readName(phone)]);
 
     if (await this.#isLocked(phone)) {
       const next = phone.stayOnProblem ?? 'Its screen then stays on while it is plugged in.';
@@ -309,6 +354,16 @@ class AndroidDriver implements Driver {
       const { message } = rethrowIfUnreachable(e);
       phone.stayOnRetryAt = this.#now() + RETRY_DELAY_MS;
       phone.stayOnProblem = `The screen of the phone may turn off: ${message}`;
+    }
+  }
+
+  async #readName(phone: Phone): Promise<void> {
+    if (phone.name !== undefined) return;
+    try {
+      phone.name = await readName(this.#adb, phone.serial) ?? '';
+    } catch (e) {
+      rethrowIfUnreachable(e);
+      phone.name = '';
     }
   }
 
@@ -503,9 +558,7 @@ class AndroidDriver implements Driver {
       }
       // Last, because a browser found by an earlier look can still answer.
       if (error) throw new ToolError(error.code, error.message, error);
-      throw new ToolError('browser_not_running', `The browser of ${id} is not open on the phone`, {
-        hint: 'Open this browser on the phone, then run the command again.',
-      });
+      throw notOpen(serial, id.slice(serial.length + 1));
     }
     throw new ToolError('target_not_found', `There is no target ${id}`);
   }
@@ -516,6 +569,7 @@ class AndroidDriver implements Driver {
     ) as [string, string, string, string];
     const properties = parseProperties(getprop);
     return {
+      name: parseDeviceName(properties),
       manufacturer: properties.get('ro.product.manufacturer'),
       model: properties.get('ro.product.model'),
       androidVersion: properties.get('ro.build.version.release'),
@@ -582,6 +636,17 @@ class AndroidDriver implements Driver {
   }
 }
 
+/** What this phone is called, if it says so. */
+export async function readName(adb: Adb, serial: string): Promise<string | undefined> {
+  return parseDeviceName(parseProperties(await adb.shell(serial, 'getprop')));
+}
+
+/** What to call a phone, given the name that it gives itself, if any. adb only knows the model of one that is ready. */
+export function labelOf({ serial, model }: AdbDevice, name?: string): string {
+  // adb replaces every space of the model with an underscore.
+  return name || (model?.replaceAll('_', ' ') ?? serial);
+}
+
 /** The answer of "dumpsys window", for parseKeyguard and parseAwake. */
 export async function readWindow(adb: Adb, serial: string): Promise<string> {
   // Without its last word, the answer was cut short by the loss of the phone, which adb does not report. It is
@@ -625,6 +690,7 @@ function newPhone(serial: string, reversePorts: ReversePorts): Phone {
     connected: false,
     losses: 0,
     failures: 0,
+    launchers: new Map(),
     sockets: new Map(),
     reversePorts,
     ownRoutes: new Map(),
@@ -636,6 +702,9 @@ function newPhone(serial: string, reversePorts: ReversePorts): Phone {
 function disconnect(phone: Phone): void {
   phone.connected = false;
   phone.losses++;
+  // Two emulators can have the same serial number, one after the other.
+  phone.name = undefined;
+  phone.launchers.clear();
   phone.reversePorts.forget();
   forget(phone);
 }
@@ -701,7 +770,7 @@ function describe(serial: string, socket: string, { Browser }: CdpVersion, app: 
   const prefix = socket.replace(/_devtools_remote.*$/, '');
   const slug = isInApp ? `webview:${app ?? prefix}` : slugForPackage(app ?? prefix);
   const [product = '', version = ''] = Browser.split('/');
-  const name = isInApp ? 'WebView' : NAMES.get(slug) ?? product;
+  const name = isInApp ? 'WebView' : nameForSlug(slug) ?? product;
   return {
     id: `${serial}:${slug}`,
     driver: 'android',

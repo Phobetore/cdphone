@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { Adb, findAdb, realExec, type Exec } from '../src/adb/adb.js';
+import { serverAddress } from '../src/adb/server.js';
 import { ToolError } from '../src/core/errors.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
+import { FakeAdb, fakeAdbServer } from './helpers/fake-adb.js';
+import { freePort } from './helpers/network.js';
 import { setEnv, stopsWithin, tempDir } from './helpers/system.js';
 
 const SERIAL = 'R5CT1234ABC';
@@ -449,4 +453,138 @@ test('findAdb accepts quoted entries in PATH', { skip: process.platform !== 'win
   const plain = install('plain');
   setEnv(t, { PATH: `C:\\absent";${join(root, 'plain')}` });
   assert.equal(findAdb(), plain, 'after an entry with a stray quote');
+});
+
+test('serverAddress reads the variables of adb, in the same order', () => {
+  const local = (port: number) => ({ host: '127.0.0.1', port });
+  for (const [env, expected] of [
+    [{}, local(5037)],
+    [{ ANDROID_ADB_SERVER_PORT: '5038' }, local(5038)],
+    [{ ANDROID_ADB_SERVER_ADDRESS: 'pc.example', ANDROID_ADB_SERVER_PORT: '5038' }, { host: 'pc.example', port: 5038 }],
+    [{ ANDROID_ADB_SERVER_ADDRESS: '', ANDROID_ADB_SERVER_PORT: '' }, local(5037)],
+    [{ ADB_SERVER_SOCKET: 'tcp:5039', ANDROID_ADB_SERVER_PORT: '5038' }, local(5039)],
+    [{ ADB_SERVER_SOCKET: 'tcp:localhost:5039' }, { host: 'localhost', port: 5039 }],
+    [{ ADB_SERVER_SOCKET: 'tcp:[::1]:5039' }, { host: '::1', port: 5039 }],
+    [{ ADB_SERVER_SOCKET: 'localfilesystem:/tmp/adb.sock' }, undefined],
+    [{ ANDROID_ADB_SERVER_PORT: 'none' }, undefined],
+  ] as const) assert.deepEqual(serverAddress(env), expected, JSON.stringify(env));
+});
+
+/** An Adb with a server that answers as told, and what it has written in the log. */
+async function withServer(t: TestContext, opts: Parameters<typeof fakeAdbServer>[2] = {}, timeoutMs = 10_000) {
+  const fake = new FakeAdb({ [SERIAL]: { takenPorts: [5173] } });
+  const { address, asked } = await fakeAdbServer(t, fake, opts);
+  const lines: string[] = [];
+  const adb = new Adb(fake.exec, timeoutMs, { server: address, log: (line) => { lines.push(line); } });
+  return { fake, address, asked, lines, adb };
+}
+
+test('a port of the phone is opened on its localhost only, through the server of adb', async (t) => {
+  const { fake, asked, lines, adb } = await withServer(t);
+  await adb.reverse(SERIAL, 4780, 51_000);
+  const entry = `${SERIAL} tcp:4780 tcp:51000`;
+  assert.deepEqual([[...fake.reverses], [...fake.onLocalhost]], [[entry], [entry]]);
+  assert.deepEqual(asked, [`${SERIAL} reverse:forward:norebind:tcp:localhost:4780;tcp:51000`]);
+  assert.deepEqual([fake.commands, lines], [[], []]);
+  // It is listed and closed like the others.
+  assert.deepEqual([...await adb.listReverses(SERIAL)], [[4780, 'tcp:51000']]);
+  await adb.removeReverse(SERIAL, 4780);
+  assert.equal(fake.reverses.size, 0);
+});
+
+test('a port that the phone refuses gives the same error with the server of adb as without', async (t) => {
+  const { fake, lines, adb } = await withServer(t);
+  await adb.reverse(SERIAL, 4780, 4780);
+  const without = new Adb(fake.exec, 10_000);
+  for (const [port, code, message] of [
+    [4780, 'internal', /cannot rebind existing socket/], [5173, 'port_in_use', /Address already in use/],
+    [80, 'port_in_use', /Permission denied/],
+  ] as const) {
+    for (const either of [adb, without]) {
+      await assert.rejects(either.reverse(SERIAL, port, 51_000), failsWith(code, message));
+    }
+  }
+  // Nothing was opened on the networks of the phone.
+  assert.deepEqual(lines, []);
+});
+
+test('when the server of adb cannot do it, adb opens the port itself, and the log says why', async (t) => {
+  const refusal = 'cannot bind listener: listening on specified hostname currently unsupported';
+  const cases: [what: string, answer: ((socket: Socket) => void) | undefined, reason: RegExp][] = [
+    ['it refuses', (socket) => { socket.end(`OKAYFAIL004b${refusal}`); }, new RegExp(refusal)],
+    ['it does not know this service', (socket) => { socket.end('FAIL0006closed'); }, /closed/],
+    ['it is something else', (socket) => { socket.end('HTTP/1.1 400 Bad Request'); }, /"HTTP"/],
+    ['it leaves', (socket) => { socket.end('OKAY'); }, /it answered ""/],
+    ['it breaks the connection', (socket) => { socket.resetAndDestroy(); }, /./],
+    ['it does not answer', () => {}, /did not finish within 500 ms/],
+    ['nothing listens', undefined, /ECONNREFUSED/],
+  ];
+  assert.equal(refusal.length, 0x4b);
+  await Promise.all(cases.map(async ([what, answer, reason]) => {
+    const { fake, lines, address, adb } = await withServer(t, { answer }, 1000);
+    if (!answer) address.port = await freePort();
+    const startedAt = Date.now();
+    await adb.reverse(SERIAL, 4780, 51_000);
+    assert.ok(Date.now() - startedAt < 900, what);
+    assert.deepEqual([[...fake.reverses], fake.onLocalhost.size], [[`${SERIAL} tcp:4780 tcp:51000`], 0], what);
+    assert.equal(lines.length, 1, what);
+    assert.match(lines[0]!, /^R5CT1234ABC: port 4780 can be open on every network of the phone/);
+    assert.match(lines[0]!, reason, what);
+  }));
+});
+
+test('a port that the phone has opened is told as open, even when the answer comes too late or is cut', async (t) => {
+  const cases: [what: string, answer: string | undefined][] = [
+    ['no answer', undefined], ['nothing about the port', 'OKAY'], ['a part of a status', 'OKAYOK'],
+    ['a part of the length', 'OKAYOKAY00'], ['no port after its length', 'OKAYOKAY0004'],
+    ['a part of the port', 'OKAYOKAY000447'],
+  ];
+  await Promise.all(cases.map(async ([what, answer]) => {
+    const { fake, lines, adb } = await withServer(t, { answer: (socket) => {
+      fake.onLocalhost.add(fake.openReverse(SERIAL, 'tcp:4780', 'tcp:51000'));
+      if (answer !== undefined) socket.end(answer);
+    } }, 1000);
+    await adb.reverse(SERIAL, 4780, 51_000);
+    const entry = `${SERIAL} tcp:4780 tcp:51000`;
+    assert.deepEqual([[...fake.reverses], [...fake.onLocalhost]], [[entry], [entry]], what);
+    assert.deepEqual(lines, [], `${what}: no other network of the phone reaches it`);
+  }));
+
+  // It leads elsewhere: another tool has opened it.
+  const { fake, adb } = await withServer(t, { answer: () => {
+    fake.openReverse(SERIAL, 'tcp:4780', 'tcp:9000');
+  } }, 1000);
+  await assert.rejects(adb.reverse(SERIAL, 4780, 51_000), failsWith('internal', /cannot rebind existing socket/));
+});
+
+test('a version of Android that opens another port than the one asked for is made to close it', async (t) => {
+  const { fake, lines, adb } = await withServer(t, { answer: (socket) => {
+    fake.openReverse(SERIAL, 'tcp:40123', 'tcp:51000');
+    socket.end('OKAYOKAY000540123');
+  } });
+  await adb.reverse(SERIAL, 4780, 51_000);
+  assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:4780 tcp:51000`]);
+  assert.match(lines.join(), /has opened port 40123 instead/);
+
+  // Another tool uses this port: what is left of a number once the answer is cut looks like a number too.
+  const cut = await withServer(t, { answer: (socket) => {
+    cut.fake.openReverse(SERIAL, 'tcp:40123', 'tcp:51000');
+    socket.end('OKAYOKAY00054012');
+  } });
+  const ofAnother = `${SERIAL} tcp:4012 tcp:9000`;
+  cut.fake.reverses.add(ofAnother);
+  await cut.adb.reverse(SERIAL, 4780, 51_000);
+  assert.ok(cut.fake.reverses.has(ofAnother));
+  assert.deepEqual(cut.fake.received('--remove'), []);
+  assert.match(cut.lines.join(), /its answer is cut short/);
+  // Neither is one closed that leads elsewhere by the time cdphone looks at it.
+  const taken = await withServer(t, { answer: (socket) => { socket.end('OKAYOKAY00044012'); } });
+  taken.fake.reverses.add(ofAnother);
+  await taken.adb.reverse(SERIAL, 4780, 51_000);
+  assert.ok(taken.fake.reverses.has(ofAnother));
+
+  // The one that says nothing of the port has opened the right one.
+  const silent = await withServer(t, { answer: (socket) => { socket.end('OKAYOKAY'); } });
+  await silent.adb.reverse(SERIAL, 4780, 51_000);
+  assert.deepEqual([silent.fake.commands, silent.lines], [[], []]);
 });

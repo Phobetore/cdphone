@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { CdpClient, tooLarge } from '../cdp/client.js';
+import { isVisible } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
 import { cropPng, pngSize } from '../core/png.js';
@@ -19,7 +20,13 @@ export interface ConsoleEntry {
 /** How long an operation can take, and what ends it before that. It then fails with the reason of the signal. */
 export interface Limits { timeoutMs: number; signal?: AbortSignal }
 
-interface SessionOptions { firstSeq?: number; isGuest?: boolean; onCrash?: () => void }
+interface SessionOptions {
+  firstSeq?: number;
+  isGuest?: boolean;
+  onCrash?: () => void;
+  /** Called with each address that the page goes to, even one that it cannot load. */
+  onMove?: (url: string) => void;
+}
 
 /** Coordinates and distances are in CSS pixels. */
 export type Gesture =
@@ -146,7 +153,10 @@ export class PageSession {
     return session;
   }
 
-  private constructor(client: CdpClient, { firstSeq = 1, isGuest, onCrash = () => {} }: SessionOptions) {
+  private constructor(
+    client: CdpClient,
+    { firstSeq = 1, isGuest, onCrash = () => {}, onMove = () => {} }: SessionOptions,
+  ) {
     this.#client = client;
     this.#lastSeq = firstSeq - 1;
     void client.closed.then(() => this.#disconnected.abort());
@@ -164,11 +174,15 @@ export class PageSession {
       if (entry.args) this.#release(entry.args);
     });
 
+    let mainFrameId: string | undefined;
     client.on('Page.frameNavigated', ({ frame }) => {
       if (frame.parentId) return;
+      mainFrameId = frame.id;
+      onMove(frame.unreachableUrl ?? addressOf(frame));
       this.#arrivals?.set(frame.loaderId, this.#lastSeq);
       this.#startAgain();
     });
+    client.on('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === mainFrameId) onMove(url); });
 
     // Nobody is there to answer a dialog box, and it blocks the page.
     client.on('Page.javascriptDialogOpening', ({ type, message, defaultPrompt, url }) => {
@@ -240,8 +254,7 @@ export class PageSession {
       await this.#waitFor(HAS_LOADED, budget, budget.step);
       if ((await this.#mainFrame(budget)).unreachableUrl) return undefined;
       if (waitFor) await this.#waitFor(waitFor, budget);
-      const { url: address, urlFragment = '' } = await this.#mainFrame(budget);
-      return { url: address + urlFragment };
+      return { url: addressOf(await this.#mainFrame(budget)) };
     });
   }
 
@@ -249,6 +262,22 @@ export class PageSession {
   bringToFront({ timeoutMs, signal }: Limits): Promise<void> {
     const budget = new Budget('Bringing the page to the front', timeoutMs, { signal });
     return this.#run(budget, async () => { await this.#sendOnceActive(budget, 'Page.bringToFront'); });
+  }
+
+  /** Whether the page is shown. In front of the other tabs, it can still be behind another application. */
+  isShown({ timeoutMs, signal }: Limits): Promise<boolean> {
+    const budget = new Budget('Looking whether the page is shown', timeoutMs, { signal });
+    return this.#run(budget, async () => {
+      for (;;) {
+        try {
+          return await isVisible((method, params) => this.#send(budget, method, params));
+        } catch (e) {
+          // The page is on its way to another address.
+          if (!isRefusal(e)) throw e;
+        }
+        await this.#pause(POLL_MS, budget);
+      }
+    });
   }
 
   /** Without "awaitPromise", a promise gives the type "promise" and no value, and what it stands for goes on. */
@@ -433,7 +462,7 @@ export class PageSession {
       events.push(event);
       onEvent();
     };
-    const noteAddress = ({ id, url, urlFragment = '' }: Frame) => { addresses.set(id, url + urlFragment); };
+    const noteAddress = (frame: Frame) => { addresses.set(frame.id, addressOf(frame)); };
     const unsubscribe = [
       this.#client.on('Page.frameNavigated', ({ frame }) => {
         noteAddress(frame);
@@ -631,6 +660,10 @@ export class PageSession {
       this.#client.send('Runtime.releaseObjectGroup', { objectGroup: 'console' }).catch(() => {});
     }, RELEASE_MS).unref();
   }
+}
+
+function addressOf({ url, urlFragment = '' }: Frame): string {
+  return url + urlFragment;
 }
 
 /** The last of these entries, as many as the console keeps. */

@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, parseReverses,
-  quoteForDeviceShell, slugForPackage,
+  parseActivity, parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties,
+  parseReverses, quoteForDeviceShell,
 } from '../src/adb/parse.js';
 
 // Those whose name starts with "recorded" come from a phone with Android 15. The others follow the documented formats.
@@ -140,11 +140,12 @@ test('quoteForDeviceShell survives quotes, ampersands and spaces', () => {
   assert.equal(quoteForDeviceShell(''), "''");
 });
 
-test('slugForPackage maps known browsers and passes others through', () => {
-  assert.equal(slugForPackage('com.android.chrome'), 'chrome');
-  assert.equal(slugForPackage('com.brave.browser'), 'brave');
-  assert.equal(slugForPackage('com.sec.android.app.sbrowser'), 'samsung');
-  assert.equal(slugForPackage('com.microsoft.emmx'), 'edge');
-  assert.equal(slugForPackage('org.chromium.chrome'), 'org.chromium.chrome');
-  assert.equal(slugForPackage('constructor'), 'constructor');
+test('parseActivity reads the last line, unless it is not an activity', () => {
+  const brave = 'com.brave.browser/com.google.android.apps.chrome.IntentDispatcher';
+  const first = 'priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true';
+  assert.deepEqual(parseActivity(`${first}\r\n${brave}\r\n`), { package: 'com.brave.browser', activity: brave });
+  assert.deepEqual(parseActivity('a.b/.Main$Alias\n'), { package: 'a.b', activity: 'a.b/.Main$Alias' });
+  for (const output of ['No activity found\n', '', first, `${brave}; reboot`]) {
+    assert.equal(parseActivity(output), undefined, output);
+  }
 });

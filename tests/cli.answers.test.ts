@@ -111,7 +111,8 @@ test('about the phones and this computer, a program gets these answers to the le
   const waiting = await projectWithPhones(t, { R58N30XX: { state: 'unauthorized' } });
   await checkAnswers(waiting, [
     [['eval', '1'], failed('device_unauthorized', 'The phone R58N30XX has not authorized this PC',
-      'Unlock the phone and accept the USB debugging request.'), 4],
+      'Unlock the phone and accept the USB debugging request. If you have accepted it and nothing changes, unplug the '
+        + 'phone and plug it back in, or run \\"adb kill-server\\".'), 4],
     [['up', '--no-local'], misused('The service is already running, and uses the browser of this PC',
       'Run \\"cdphone down\\", then this command again.'), 2],
   ]);

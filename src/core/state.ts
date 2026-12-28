@@ -7,11 +7,15 @@ import { ToolError, toToolError } from './errors.js';
 
 export interface State { pid: number; controlPort: number; token: string; startedAt: string; version: string }
 
+/** A tab that cdphone has opened: its id in the browser, and the digest of its address. */
+export interface KnownTab { id: string; digest: string }
+
 const STATE_FILE = 'state.json';
 const PORTS_FILE = 'ports.json';
 const SCREENS_FILE = 'device-settings.json';
 const FORWARDS_FILE = 'forwards.json';
 const REVERSES_FILE = 'reverses.json';
+const TABS_FILE = 'tabs.json';
 
 export function stateDir(): string {
   const custom = process.env.CDPHONE_HOME;
@@ -83,6 +87,15 @@ export async function writeReverses(ports: Record<string, number>): Promise<void
   await writeJson(REVERSES_FILE, ports);
 }
 
+/** The tab that cdphone has opened in each browser of the phones, by target id. */
+export async function readTabs(): Promise<Record<string, KnownTab>> {
+  return readRecord(TABS_FILE, isKnownTab);
+}
+
+export async function writeTabs(tabs: Record<string, KnownTab>): Promise<void> {
+  await writeJson(TABS_FILE, tabs);
+}
+
 /** What cannot be read or makes no sense is left out. */
 async function readRecord<T>(name: string, accepts: (value: unknown) => value is T): Promise<Record<string, T>> {
   const record = await readJson(name);
@@ -147,6 +160,12 @@ function isState(value: unknown): value is State {
   return Number.isSafeInteger(s.pid) && Number(s.pid) > 0
     && isPort(s.controlPort)
     && typeof s.token === 'string' && typeof s.startedAt === 'string' && typeof s.version === 'string';
+}
+
+function isKnownTab(value: unknown): value is KnownTab {
+  if (typeof value !== 'object' || value === null) return false;
+  const { id, digest } = value as Record<keyof KnownTab, unknown>;
+  return typeof id === 'string' && typeof digest === 'string';
 }
 
 function isPort(value: unknown): value is number {

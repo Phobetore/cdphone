@@ -55,11 +55,13 @@ function withCommand(hint: string): string {
   return hint.replace(/, use --target (\S+)\.$/, ': "cdphone doctor -t $1".');
 }
 
-function detailOf({ id, ok, detail }: CheckResult): string {
+function detailOf({ id, ok, skipped, detail }: CheckResult): string {
   const text = onOneLine(detail);
   // The checks that this one needs come before it.
   const shown = text.replace(/ because of the problem with "\w+"/, ' because of the problem above');
-  if (id !== 'browsers' || !(ok || shown !== text)) return shown;
+  // This one is about the browser of this computer.
+  const isElsewhere = skipped && detail.startsWith('Not needed');
+  if (id !== 'browsers' || isElsewhere || !(ok || skipped)) return shown;
   // The names of the sockets of Android, and the browser that a phone does not use, only help with a problem here.
   return shown.split(BROWSER_HERE)[0]!.replace(/: [^;]*_devtools_remote[^;]*/g, '');
 }
@@ -71,9 +73,9 @@ export function verdictLines(checks: CheckResult[], target: string | undefined, 
   if (count > 0) return ['', red(`${count} ${count === 1 ? 'problem' : 'problems'} to fix`)];
   const command = `cdphone open https://example.com${target === undefined ? '' : ` -t ${onOneLine(target)}`}`;
   const lines = suggestion(command, style);
-  // Without the service, nothing has run in a page yet.
-  const isStarted = !checks.some(({ id, skipped }) => id === 'service' && skipped);
-  const conclusion = green(isStarted ? 'Everything works.' : 'Everything is ready.');
+  // Without the service, or a browser, nothing has run in a page yet.
+  const hasRun = !checks.some(({ id, skipped }) => id === 'page_eval' && skipped);
+  const conclusion = green(hasRun ? 'Everything works.' : 'Everything is ready.');
   const whole = `${conclusion} ${lines[0]}`;
   return ['', ...(lines.length === 1 && widthOf(whole) <= columns ? [whole] : [conclusion, ...lines])];
 }

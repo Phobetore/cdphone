@@ -5,6 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { closeTarget, newTarget } from '../src/cdp/http.js';
 import { Budget } from '../src/core/budget.js';
 import { ToolError } from '../src/core/errors.js';
+import type { KnownTab } from '../src/core/state.js';
 import type { TargetHandle } from '../src/drivers/types.js';
 import { openOnDevice } from '../src/gateway/gateway.js';
 import { PageSession } from '../src/pages/page-session.js';
@@ -12,7 +13,8 @@ import { CurrentPage } from '../src/service/current-page.js';
 import { listTabs, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { fakeBrowser } from './helpers/fake-browser.js';
+import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
+import { freePort } from './helpers/network.js';
 import { serve } from './helpers/page.js';
 
 const timeoutMs = 30_000;
@@ -135,12 +137,13 @@ test('a page that is closed during a command is told as such, and not as a lost 
   for (const [id, end, method, message, hint] of [
     ['E:chrome', 'closed', 'Page.bringToFront', gone, /^(?!.*application).*"cdphone open/],
     ['E:chrome', 'closed', 'Runtime.evaluate', gone, /^(?!.*application).*"cdphone open/],
-    ['E:chrome', 'closed', 'Page.navigate', gone, /^(?!.*application).*"cdphone open/],
+    // It is "open" that navigates, so that it does not advise to run it.
+    ['E:chrome', 'closed', 'Page.navigate', /^The tab of E:chrome closed while/, /^Run the command again\.$/],
     ['E:webview:com.example', 'closed', 'Runtime.evaluate', gone, /application/],
     // The tab is still there: the same command can succeed the next time.
     ['E:chrome', 'cut off', 'Runtime.evaluate', lost, /run the command again/],
     // Nothing tells what has become of the tab.
-    ['E:chrome', 'closed with its browser', 'Runtime.evaluate', /502/, /^Open Chrome/],
+    ['E:chrome', 'closed with its browser', 'Runtime.evaluate', /502/, /^Run "cdphone open <url>", which also/],
     ['E:chrome', 'mute', 'Runtime.evaluate', lost, /run the command again/],
   ] as const) {
     let isEnding = false;
@@ -319,6 +322,141 @@ test('a command given while the first page is on its way gets this page, and not
   // Chrome holds the command until the page arrives, and may then run it before it reads anything of the page.
   assert.equal(await page.evaluate('location.href'), `${site}/`);
   await opening;
+});
+
+/** The means to open pages in a browser of a phone, whose application must not have to do it. */
+async function openerOfPhone(t: TestContext, browser: { port: number }) {
+  const lines: string[] = [];
+  const page = new CurrentPage((line) => { lines.push(line); });
+  cleanUp(t, () => page.release());
+  const handle = {
+    descriptor: { id: 'F:chrome', driver: 'android' }, cdpBase: async () => `http://127.0.0.1:${browser.port}`,
+    openUrl: async () => assert.fail('the application was asked to open the address'),
+  } as unknown as TargetHandle;
+  const open = (address: string, ms = timeoutMs) => page.open(handle, address, undefined, new Budget('It', ms));
+  return { lines, open };
+}
+
+test('a browser that opens no tab by HTTP is asked through its own connection before the application is', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const site = await serve(t, { '/': '<title>opened</title>' });
+  const browser = await browserOfPhone(t, chrome.base, []);
+  const { open, lines } = await openerOfPhone(t, browser);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await open(`${site}/`), { url: `${site}/`, status: 200 });
+  assert.deepEqual([browser.opened.length, lines], [1, []]);
+  cleanUp(t, () => closeTarget(chrome.base, browser.opened[0]!, timeoutMs));
+
+  // A tab that only comes once nobody waits for it is closed.
+  const late = await browserOfPhone(t, chrome.base, [], { opensAfterMs: 1500 });
+  const { open: openLate } = await openerOfPhone(t, late);
+  await assert.rejects(openLate(`${site}/`, 1000), failsWith('browser_not_running', /Could not create new page/));
+  const isListed = async () => (await listTabs(chrome.base)).some(({ id }) => id === late.opened[0]);
+  while (late.asked.length === 0 || await isListed()) await sleep(20);
+  assert.deepEqual([late.opened.length, late.asked], [1, ['close new']]);
+});
+
+test('when the tab of the last service cannot be looked for, the log says why there is one more', async (t) => {
+  const mutePort = await fakeBrowser(t, () => {});
+  const browser = await serve(t, {
+    '/json/list': (_req, res) => { res.writeHead(500).end('busy'); },
+    '/json/new?about%3Ablank': JSON.stringify({
+      id: '2', type: 'page', url, webSocketDebuggerUrl: `ws://127.0.0.1:${mutePort}`,
+    }),
+  });
+  const handle = {
+    descriptor: { id: 'G:chrome', driver: 'android' }, cdpBase: async () => browser,
+  } as unknown as TargetHandle;
+  for (const last of [undefined, { id: '1', digest: 'of its address' }]) {
+    const lines: string[] = [];
+    const page = new CurrentPage((line) => { lines.push(line); }, { last, save: () => {} });
+    await assert.rejects(page.open(handle, url, undefined, new Budget('It', 500)), failsWith('timeout'));
+    const told = lines.filter((line) => /tab of the last service is left behind.* 500: busy/.test(line));
+    assert.equal(told.length, last ? 1 : 0, lines.join('\n'));
+  }
+});
+
+test('the next service finds the tab where the page has gone, even if the browser did not list it in time', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const { base } = chrome;
+  let opened = 0;
+  let hasListed = false;
+  const browser = await serve(t, {
+    // Once for each service, when "open" looks for the tab of the one before.
+    '/json/list': async (_req, res) => {
+      if (hasListed) return;
+      hasListed = true;
+      res.end(JSON.stringify(await listTabs(base)));
+    },
+    '/json/new?about%3Ablank': async (_req, res) => {
+      opened++;
+      const tab = await newTarget(base, url, timeoutMs);
+      cleanUp(t, () => closeTarget(base, tab.id, timeoutMs).catch(() => {}));
+      res.end(JSON.stringify(tab));
+    },
+  });
+  const handle = {
+    descriptor: { id: 'H:chrome', driver: 'android' }, cdpBase: async () => browser,
+  } as unknown as TargetHandle;
+  let last: KnownTab | undefined;
+  /** What a service does with its page, from its start to its end. */
+  const inService = async (address: string, work = async (_: CurrentPage) => {}) => {
+    const lines: string[] = [];
+    const page = new CurrentPage((line) => { lines.push(line); }, { last, save: (tab) => { last = tab; } });
+    cleanUp(t, () => page.release());
+    hasListed = false;
+    await page.open(handle, address, undefined, new Budget('It', timeoutMs)).catch((e: unknown) => {
+      failsWith('navigation_failed')(e);
+    });
+    await work(page);
+    const started = Date.now();
+    await page.remember();
+    assert.ok(Date.now() - started < 2000, 'the end of the service waits for the browser');
+    await page.release();
+    return lines;
+  };
+  const goes = (script: string, to: string) => async (page: CurrentPage) => {
+    const evaluate = async (expression: string) => {
+      const work = (session: PageSession) => session.evaluate(expression, { timeoutMs });
+      return (await page.use(handle, new Budget('It', timeoutMs), work)).value;
+    };
+    await evaluate(`${script}; 0`);
+    // It gives no value while the page is on its way.
+    while (await evaluate('location.href').catch(failsWith('page_exception')) !== to) await sleep(20);
+  };
+
+  const site = await serve(t, { '/': '', '/#top': '', '/next': '', '/next?a=1': '' });
+  const nowhere = `http://127.0.0.1:${await freePort()}/`;
+  for (const [address, work] of [
+    [`${site}/`],
+    [`${site}/#top`],
+    [`${site}/`, goes('setTimeout(() => { location.href = "/next?a=1#b"; }), 0', `${site}/next?a=1#b`)],
+    [`${site}/`, goes('history.pushState(null, "", "/state#c")', `${site}/state#c`)],
+    [nowhere],
+    ['data:text/html,<title>é è</title>#d'],
+    [`${site}/`],
+  ] as [string, ReturnType<typeof goes>?][]) {
+    assert.deepEqual(await inService(address, work), [], address);
+    assert.equal(opened, 1, `after ${address}`);
+  }
+
+  // Nothing tells any more where the page goes.
+  const move = async (page: CurrentPage) => {
+    // It has the time to give up what "open" has begun.
+    await page.remember();
+    await page.release();
+    const { webSocketDebuggerUrl } = (await listTabs(base)).find(({ id }) => id === last?.id)!;
+    const session = await PageSession.attach(webSocketDebuggerUrl, { timeoutMs });
+    await session.navigate(`${site}/next`, { timeoutMs });
+    await session.close();
+  };
+  const [line, ...others] = await inService(`${site}/`, move);
+  assert.match(line ?? '', /^the next service may not find the tab again, .* did not finish within \d+ ms$/);
+  assert.deepEqual(others, []);
+  assert.equal(opened, 1);
+  assert.deepEqual(await inService(`${site}/`), ['the tab of the last service is left as it is: its address has changed']);
+  assert.equal(opened, 2);
 });
 
 test('after an open that the device had to do, the console has nothing of what its tab said before', async (t) => {

@@ -35,6 +35,9 @@ const PAGE_IDS = IDS.slice(8);
 const OTHER = '9A251FFAZ000XY';
 const SHOP = 'com.example.shop';
 const WEBVIEW = `${SERIAL}:webview:${SHOP}`;
+/** What the phones of these tests are called, unless they say otherwise, and the browser of the first one. */
+const NAME = 'SM-S901U';
+const PLACE = `Chrome on ${NAME}`;
 
 /** A phone where everything is as it should be. */
 const FINE: Partial<FakePhone> = { sockets: { chrome_devtools_remote: 9 } };
@@ -202,21 +205,21 @@ test('everything fine → all ok, exit 0', async (t) => {
   for (const [id, detail] of [
     ['node', process.versions.node],
     ['adb', '35.0.2'],
-    ['devices', `SM S901U (${SERIAL})`],
+    ['devices', `${NAME} (${SERIAL})`],
     ['browsers', 'chrome_devtools_remote'],
     // Several browsers can be installed on a PC, and which one is used is not obvious.
     ['browsers', process.execPath],
     ['service', String(process.pid)],
-    ['ports', `${PHONE} on port ${gatewayPort}`],
+    ['ports', `${PLACE} has port ${gatewayPort}`],
     ['serve_reachable', dir],
-    ['page_eval', PHONE],
+    ['page_eval', PLACE],
   ] as const) {
     assert.ok(of(id).detail.includes(detail), `${id}: ${of(id).detail}`);
   }
 
   await checkSame();
   // Only what reads: the settings and the ports of the phone are those of the service.
-  const reads = /^(version|devices -l|-s \S+ shell (dumpsys window( && echo \S+)?|cat \/proc\/net\/unix))$/;
+  const reads = /^(version|devices -l|-s \S+ shell (getprop|dumpsys window( && echo \S+)?|cat \/proc\/net\/unix))$/;
   assert.deepEqual(sent.filter((command) => !reads.test(command)), []);
 });
 
@@ -232,7 +235,7 @@ test('the checks attach to no tab of the user, and what these tabs said is not k
     config: { ...config, android: { enabled: true, adbPath: null }, local: { enabled: true } },
     openTab: openOwnTab,
   });
-  assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PHONE}`]);
+  assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PLACE}`]);
   assert.deepEqual([visited.size, visited.has(own.id)], [1, false]);
   while ((await listTabs(base))[0]?.id !== own.id) await sleep(20);
   assert.ok(!(await listTabs(base)).some(({ id }) => visited.has(id)));
@@ -307,15 +310,62 @@ test('locked phone → screen red', async () => {
   const { red, skipped, exitCode, of } = await examine({ [SERIAL]: { ...FINE, locked: true } }, fakeService());
   assert.deepEqual([red, exitCode], [['screen'], 4]);
   assert.deepEqual(skipped, PAGE_IDS);
-  assert.match(of('screen').detail, new RegExp(SERIAL));
+  assert.equal(of('screen').detail, `${NAME}: the phone is locked`);
   assert.match(of('screen').hint ?? '', /Unlock the phone once/);
 });
 
-test('no browser open → browsers red', async () => {
+test('a browser that "open" can open is no problem, and nothing is opened to check it', async (t) => {
+  withoutService(t);
+  const nothing = () => {};
+  const closed: Partial<FakePhone> = {
+    properties: { 'ro.product.model': 'Pixel 8' }, defaultBrowser: 'com.brave.browser',
+    browsers: { 'com.brave.browser': nothing, 'com.android.chrome': nothing },
+  };
+  const running = fakeService({ devices: [[{ ...ready(), state: 'no_browser' }]], targets: [] });
+  for (const service of [{}, running]) {
+    for (const [target, name] of [
+      [undefined, 'Brave'], [SERIAL, 'Brave'], ['pixel', 'Brave'], [PHONE, 'Chrome'], ['pixel:brave', 'Brave'],
+    ] as const) {
+      const fake = new FakeAdb({ [SERIAL]: closed });
+      const setting = { ...service, target, adb: new Adb(fake.exec, 5000) };
+      const { red, skipped, exitCode, of } = await examine({}, setting);
+      assert.deepEqual([red, exitCode], [[], 0], target);
+      const without = service === running ? [] : ['service'];
+      assert.deepEqual(skipped, ['browsers', ...without, 'ports', ...PAGE_IDS]);
+      assert.ok(of('browsers').detail.startsWith(`No browser is open yet. "cdphone open" opens ${name} on Pixel 8`));
+      assert.deepEqual(fake.received('am start'), []);
+    }
+  }
+  // Another one is open, but it is not the one that is asked for.
+  const chromeOnly = { ...closed, sockets: { chrome_devtools_remote: 9 } };
+  const next = await examine({ [SERIAL]: chromeOnly }, { ...fakeService(), target: 'pixel:brave' });
+  assert.deepEqual([next.red, next.skipped, next.exitCode], [[], ['ports', ...PAGE_IDS], 0]);
+  assert.match(next.of('page_eval').detail, /^Brave is not open yet\. "cdphone open" opens it/);
+  const missing = await examine({ [SERIAL]: chromeOnly }, {
+    ...fakeService({ evaluate: () => { throw new ToolError('browser_not_running', 'It is not open'); } }),
+    target: 'pixel:edge',
+  });
+  assert.deepEqual(missing.red, ['page_eval']);
+  // On this phone, only the page of an application is open, and it does not count.
+  const inApp = { ...closed, sockets: { webview_devtools_remote_18279: 9 } };
+  assert.deepEqual((await examine({ [SERIAL]: inApp }, {})).red, []);
+  assert.deepEqual((await examine({ [SERIAL]: closed }, { target: `${SERIAL}:edge` })).red, ['browsers']);
+  // The page of an application can only be opened by its user.
+  const webView = await examine({ [SERIAL]: closed }, { target: WEBVIEW });
+  assert.deepEqual([webView.red, webView.exitCode], [['browsers'], 4]);
+  assert.match(webView.of('browsers').hint ?? '', /^Show a web page in the application/);
+  // The others are of no use when one phone has a browser to open.
+  const other = await examine({ [SERIAL]: closed, [OTHER]: {} }, {});
+  assert.deepEqual(other.red, []);
+  assert.match(other.of('browsers').detail, /opens Brave on Pixel 8(?!, )/);
+});
+
+test('no browser to open → browsers red', async () => {
   const service = fakeService({ devices: [[{ ...ready(), state: 'no_browser' }]], targets: [] });
   const { red, exitCode, of } = await examine({ [SERIAL]: {} }, service);
-  assert.deepEqual([red, exitCode], [['browsers'], 4]);
-  assert.match(of('browsers').hint ?? '', /Open Chrome on the phone/);
+  assert.deepEqual([red, exitCode, of('browsers').code], [['browsers'], 4, 'browser_not_running']);
+  assert.match(of('browsers').detail, /^No browser that cdphone can use is installed and enabled on SM-S901U/);
+  assert.match(of('browsers').hint ?? '', /^Install Chrome, Brave/);
 
   // The commands use the phone that has one.
   const second = await examine({ [SERIAL]: FINE, [OTHER]: {} }, fakeService());
@@ -383,7 +433,7 @@ test('a target without a gateway port → ports red with the port to free, exit 
   const { red, skipped, exitCode, of } = await examine({ [SERIAL]: FINE }, fakeService({ targets }));
   assert.deepEqual([red, exitCode], [['ports'], 3]);
   assert.deepEqual(skipped, PAGE_IDS);
-  assert.match(of('ports').detail, new RegExp(`${PHONE}.*9333`));
+  assert.match(of('ports').detail, new RegExp(`^${PLACE} has no port.*9333`));
   assert.ok(!of('ports').detail.includes('local:default'));
   assert.match(of('ports').hint ?? '', /gateway\.basePort/);
 });
@@ -393,7 +443,7 @@ test('a page that does not compute → page_eval red with the error received and
   const hang = () => { throw new ToolError(error.code, error.message, error); };
   const { red, exitCode, of } = await examine({ [SERIAL]: FINE }, fakeService({ evaluate: hang }));
   assert.deepEqual([red, exitCode], [['page_eval'], 4]);
-  assert.deepEqual([of('page_eval').detail, of('page_eval').hint], [`${PHONE}: ${error.message}`, error.hint]);
+  assert.deepEqual([of('page_eval').detail, of('page_eval').hint], [`${PLACE}: ${error.message}`, error.hint]);
   assert.deepEqual((await examine({ [SERIAL]: FINE }, fakeService({ evaluate: () => '11' }))).red, ['page_eval']);
 });
 
@@ -413,7 +463,7 @@ test('what has become of the page of the last "open" does not matter to the chec
       config: { ...config, android: { enabled: true, adbPath: null }, local: { enabled: true } },
       openTab: openOwnTab,
     });
-    assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PHONE}`]);
+    assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PLACE}`]);
     await page.crash({ timeoutMs });
   }
 });
@@ -474,7 +524,8 @@ test('every target of the phones is tried, and the problem names the one that fa
   const { red, of } = await examine({ [SERIAL]: FINE, [OTHER]: FINE }, { ...service, config });
   assert.deepEqual(service.evaluated.sort(), [PHONE, brave, second].sort());
   assert.deepEqual(red, ['page_eval']);
-  assert.equal(of('page_eval').detail, `${second}: No browser can be used`);
+  // Both phones have the same name.
+  assert.equal(of('page_eval').detail, `chrome on ${NAME} (${OTHER}): No browser can be used`);
   assert.equal(of('page_eval').hint, 'Bring it to the front.');
 });
 
@@ -541,12 +592,13 @@ test('a WebView open next to the browser of a phone is only checked when it is n
       };
       const { ok: passed, exitCode, of } = await examine({}, setting);
       assert.deepEqual([passed, exitCode], [IDS, 0]);
-      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PHONE}\\. .*--target.*${WEBVIEW}`));
+      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PLACE}\\. .*--target.*${WEBVIEW}`));
       assert.ok(!of('serve_reachable').detail.includes(WEBVIEW), of('serve_reachable').detail);
 
       const named = await examine({}, { ...setting, target: WEBVIEW });
       assert.deepEqual([named.red, named.skipped, named.exitCode], [red, ['serve_reachable'], hasPage ? 0 : 4]);
-      if (hasPage) assert.match(named.of('serve_reachable').detail, new RegExp(`${WEBVIEW}.*tab`));
+      const { detail } = named.of('serve_reachable');
+      if (hasPage) assert.ok(detail.startsWith(`webview:${SHOP} on ${NAME} opens no tab`), detail);
       else assert.match(named.of('page_eval').hint ?? '', /^(?!.*cdphone open).*application/);
       // The application could open the address in one of its own screens.
       assert.deepEqual(fake.received('am start'), []);
@@ -558,7 +610,7 @@ test('a WebView is not enough when no browser is open, as the commands then refu
   const sockets = { webview_devtools_remote_18279: 9 };
   const { red, exitCode, of } = await examine({ [SERIAL]: { sockets } }, fakeService({ targets: [targetOf(WEBVIEW)] }));
   assert.deepEqual([red, exitCode, of('browsers').code], [['browsers'], 4, 'browser_not_running']);
-  assert.match(of('browsers').detail, /webview_devtools_remote_18279/);
+  assert.match(of('browsers').detail, /^No browser /);
 
   const service = fakeService({ targets: [targetOf(WEBVIEW)], serve: { dir: 'www', port: 4780 } });
   const named = await examine({ [SERIAL]: { sockets } }, { ...service, target: WEBVIEW });
@@ -596,7 +648,7 @@ test('a target that the service has not reached yet is waited for, even on a pho
 
 test('a browser that never answers is told, even when a WebView of its phone can be used', async () => {
   const config = { timeouts: { ...DEFAULTS.timeouts, commandMs: 6000 } };
-  const advice = new RegExp(`A browser is open on ${SERIAL}, but does not answer\\. Bring it to the front`);
+  const advice = /A browser is open on SM-S901U( \(R5CT1234\))?, but does not answer\. Bring it to the front/;
   const problem = new ToolError('browser_not_running', 'No page is open', { hint: 'Show one in the application.' });
   const other = `${OTHER}:chrome`;
   const check = async (targets: string[], { target, broken }: { target?: string; broken?: string } = {}) => {
@@ -621,12 +673,12 @@ test('a browser that never answers is told, even when a WebView of its phone can
     check([PHONE], { target: WEBVIEW, broken: WEBVIEW }),
   ]);
   for (const { red, detail, hint = '' } of [alone, both, named, byDevice]) {
-    assert.deepEqual([red, detail], [['page_eval'], `${PHONE}: No page is open`]);
+    assert.deepEqual([red, detail.replace(` (${SERIAL})`, '')], [['page_eval'], `chrome on ${NAME}: No page is open`]);
     assert.ok(hint.startsWith(problem.hint), hint);
     assert.match(hint, advice);
   }
   assert.deepEqual(both.evaluated.sort(), [other, PHONE].sort());
-  assert.equal(webView.detail, `"1+1" gave 2 in ${WEBVIEW}`);
+  assert.equal(webView.detail, `"1+1" gave 2 in webview:${SHOP} on ${NAME}`);
   assert.equal(silentWebView.hint, problem.hint);
 });
 
@@ -652,12 +704,13 @@ test('one browser that reaches the served directory is enough for its phone', as
   assert.deepEqual([fine.red, fine.loaded], [[], [`${brave} ${ping}`, `${other} ${ping}`]]);
   const second = await examineWithout(brave);
   assert.deepEqual([second.red, second.detail], [
-    [], `${PHONE}, ${other} can load www from http://localhost:4780/`,
+    [], `chrome on ${NAME} (${SERIAL}), Chrome on ${NAME} (${OTHER}) can load www from http://localhost:4780/`,
   ]);
 
   const none = await examineWithout(brave, PHONE);
   assert.deepEqual([none.red, none.exitCode], [['serve_reachable'], 4]);
-  assert.equal(none.detail, `${brave}: Cannot load it; ${PHONE}: Cannot load it`);
+  const failures = ['brave', 'chrome'].map((slug) => `${slug} on ${NAME} (${SERIAL}): Cannot load it`);
+  assert.equal(none.detail, failures.join('; '));
   assert.ok(none.hint?.startsWith(`${refusal} Unplug the phone`), none.hint);
 });
 
@@ -713,7 +766,7 @@ test('what the service says of a phone that is ready is told', async () => {
   const hint = 'The screen of the phone may turn off: Permission denial.';
   const devices = [[{ ...ready(), hint }, { ...ready(OTHER), hint: 'Not to be checked.' }]];
   const { red, of } = await examine({ [SERIAL]: FINE }, fakeService({ devices }));
-  assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PHONE}. ${SERIAL}: ${hint}`]);
+  assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PLACE}. ${NAME}: ${hint}`]);
 });
 
 test('a port of android.reversePorts without any server is told, and nothing is red', async (t) => {
@@ -729,7 +782,7 @@ test('a port of android.reversePorts without any server is told, and nothing is 
   };
   const { ok: isOk, detail } = await portsWith([taken, silent[0]!]);
   assert.equal(isOk, true);
-  assert.ok(detail.startsWith(`${PHONE} on port 9222. Nothing answers on port ${silent[0]} of this PC`), detail);
+  assert.ok(detail.startsWith(`${PLACE} has port 9222. Nothing answers on port ${silent[0]} of this PC`), detail);
   assert.match(detail, /android\.reversePorts/);
   assert.match((await portsWith(silent)).detail, new RegExp(`Nothing answers on ports ${silent.join(', ')} of this`));
 
@@ -767,7 +820,8 @@ test('a server on ::1 only, behind an adb reverse set by hand: doctor says how t
   assert.deepEqual([isOk, hint], [true, undefined]);
   // Elsewhere, adb also tries ::1.
   if (process.platform !== 'win32') return assert.doesNotMatch(detail, /::1/);
-  assert.match(detail, new RegExp(`\\. On ${SERIAL}, the server on port ${port} of this PC only listens on ::1, `));
+  const problem = `. On ${NAME} (${SERIAL}), the server on port ${port} of this PC only listens on ::1, `;
+  assert.ok(detail.includes(problem), detail);
   assert.ok(detail.includes(`Run "adb -s ${SERIAL} reverse --remove tcp:${port}"`), detail);
   assert.match(detail, /start the server on 127\.0\.0\.1/);
   assert.ok(!detail.includes(`-s ${OTHER}`), detail);
@@ -807,6 +861,34 @@ test('--target of a phone leaves the others out', async () => {
   assert.match(of('devices').detail, new RegExp(`R5CT9999:chrome.*${SERIAL}`));
 });
 
+test('a phone is called by its name, and its long serial number is only told once', async () => {
+  const phones = {
+    [SERIAL]: { ...FINE, properties: { 'ro.product.marketname': 'Redmi Note 13', 'ro.product.model': '23129RAA4G' } },
+    [OTHER]: { ...FINE, properties: { 'ro.product.model': 'Pixel 8' } },
+  };
+  const brave = targetOf(`${SERIAL}:brave`);
+  brave.browser = { ...brave.browser, name: 'Brave' };
+  for (const [target, evaluated] of [
+    ['redmi', brave.id], ['REDMI:brave', brave.id], [SERIAL.slice(0, 5).toLowerCase(), brave.id],
+    ['pixel', `${OTHER}:chrome`],
+  ] as const) {
+    const service = fakeService({
+      devices: [[ready(), ready(OTHER)]], targets: [brave, targetOf(`${OTHER}:chrome`)],
+      serve: { dir: 'www', port: 4780 },
+    });
+    const { red, results, of } = await examine(phones, { ...service, target });
+    assert.deepEqual([red, service.evaluated], [[], [evaluated]], target);
+    if (evaluated !== brave.id) continue;
+    assert.equal(of('devices').detail, `Redmi Note 13 (${SERIAL})`);
+    assert.equal(of('page_eval').detail, '"1+1" gave 2 in Brave on Redmi Note 13');
+    assert.equal(results.map(({ detail }) => detail).join().split(SERIAL).length, 2, 'one serial number in all');
+  }
+
+  const both = await examine(phones, { ...fakeService(), target: 'e' });
+  assert.deepEqual([both.red, both.of('devices').code], [['devices'], 'target_ambiguous']);
+  assert.match(both.of('devices').detail, new RegExp(`Redmi Note 13 \\(${SERIAL}\\), Pixel 8 \\(${OTHER}\\)`));
+});
+
 test('--target of a serial number checks the browsers of this phone, and never its WebViews', async () => {
   const phones = { [SERIAL]: WITH_WEBVIEW, [OTHER]: { state: 'unauthorized' }, X1: { ...FINE, locked: true } };
   const brave = `${SERIAL}:brave`;
@@ -821,7 +903,7 @@ test('--target of a serial number checks the browsers of this phone, and never i
     ...fakeService({ targets: [targetOf(WEBVIEW)] }), target: 'mine', config: { aliases: { mine: SERIAL } },
   });
   assert.deepEqual([app.red, app.exitCode, app.of('browsers').code], [['browsers'], 4, 'browser_not_running']);
-  assert.match(app.of('browsers').detail, /webview_devtools_remote_18279/);
+  assert.match(app.of('browsers').detail, /^No browser /);
 
   const missing = await examine(phones, { ...fakeService(), target: 'R5CT9999' });
   assert.deepEqual(missing.red, ['devices']);

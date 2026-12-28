@@ -15,10 +15,10 @@ import type { TargetHandle } from '../src/drivers/types.js';
 import {
   interceptClientMessage, openOnDevice, rewriteDebuggerUrls, startGateway, type MetricsPolicy,
 } from '../src/gateway/gateway.js';
-import { sharedChrome } from './helpers/chrome.js';
+import { hideWindow, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { fakeBrowser } from './helpers/fake-browser.js';
+import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
 import { connects, send } from './helpers/network.js';
 import { html, openPage, serve } from './helpers/page.js';
 
@@ -315,6 +315,34 @@ test('when upstream /json/new fails, the gateway calls handle.openUrl and return
   assert.match(lines[0]!, /phone:chrome.*500, Could not create a page/);
 });
 
+test('when upstream /json/new fails, the page is first asked for through the connection to the browser', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const { port: phone, opened } = await browserOfPhone(t, chrome.base, []);
+  const { base, port, lines } = await start(t, addressOf(phone), { openUrl: async () => assert.fail('a detour') });
+  const address = html('<title>through the browser</title>');
+  const page = await newTarget(base, address, timeoutMs);
+  cleanUp(t, () => closeTarget(chrome.base, page.id, timeoutMs));
+  assert.deepEqual(opened, [page.id]);
+  assert.equal(page.webSocketDebuggerUrl, `ws://127.0.0.1:${port}/devtools/page/${page.id}`);
+  const client = await attach(t, page.webSocketDebuggerUrl);
+  const expression = 'location.href';
+  const { result } = await client.send<{ result: { value: string } }>('Runtime.evaluate', { expression });
+  assert.equal(result.value, address);
+  assert.deepEqual(lines, []);
+});
+
+test('a browser that opens a page neither way leaves it to the device, with both reasons in the log', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const { port: phone } = await browserOfPhone(t, chrome.base, [], { refuses: true });
+  let asked = 0;
+  const { port, lines } = await start(t, addressOf(phone), { openUrl: async () => { asked++; }, searchTimeoutMs: 300 });
+  assert.equal((await send(port, '/json/new?about:blank')).status, 500);
+  assert.equal(asked, 1);
+  assert.match(lines.join(), /500, Could not create new page\.; Target\.createTarget: Could not create a Tab/);
+});
+
 test('without a new page, a tab that already had this address is returned, or else the upstream error', async (t) => {
   const address = 'http://localhost:4780/';
   const openWith = async (pages: CdpTargetInfo[], options: Options) => {
@@ -369,7 +397,7 @@ test('a tab that was there when the browser started is not taken for the new one
   assert.deepEqual([alone.status, alone.id], [200, 'old']);
   assert.match(alone.line, /may have been open before/);
   assert.equal(unreadable.status, 500);
-  assert.match(unreadable.line, /\/json\/list failed.*Open Chrome on the phone/);
+  assert.match(unreadable.line, /\/json\/list failed.*which also opens the browser of the phone/);
 });
 
 test('pages asked for at once on the same target are opened one after the other', async (t) => {
@@ -482,10 +510,10 @@ test('a browser out of reach gives an answer that says to open it', async (t) =>
     const { port, lines } = await start(t, browser);
     for (const { status, body } of [await send(port, '/json'), await handshake(t, port, '/devtools/page/AB')]) {
       assert.equal(status, 502);
-      assert.match(body, /Open Chrome on the phone/);
+      assert.match(body, /which also opens the browser of the phone/);
     }
     assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /\/devtools\/page\/AB.*Open Chrome on the phone/);
+    assert.match(lines[0]!, /\/devtools\/page\/AB.*which also opens the browser of the phone/);
   }
 });
 
@@ -1042,6 +1070,93 @@ function plug(t: TestContext, port: number): Socket {
   return socket.on('error', () => {});
 }
 
+test('a page behind another application is brought to the front for what needs it, unseen by the client', async (t) => {
+  const real = await realPage(t);
+  if (!real) return;
+  const { chrome: { base }, path, valueOf } = real;
+  let show = async () => {};
+  let brought = 0;
+  const { port, lines } = await start(t, base, { bringToFront: async () => {
+    brought++;
+    await show();
+  } });
+  const { webSocketDebuggerUrl = '' } = await getVersion(base, timeoutMs);
+  const direct = await handshake(t, port, path);
+  const throughBrowser = await handshake(t, port, new URL(webSocketDebuggerUrl).pathname);
+  /** Sends a command as a script does, and gives all that comes until its answer. */
+  const ask = async ({ socket }: typeof direct, message: object) => {
+    const got: { id?: number; method?: string; result?: { sessionId?: string }; error?: object }[] = [];
+    const answered = new Promise<void>((resolve) => socket.on('message', (data) => {
+      got.push(JSON.parse(String(data)));
+      if (got.at(-1)!.id === 7) resolve();
+    }));
+    socket.send(JSON.stringify({ id: 7, ...message }));
+    await withTimeout(answered, timeoutMs, JSON.stringify(message));
+    socket.removeAllListeners('message');
+    return got;
+  };
+  const targetId = path.split('/').at(-1);
+  const attachTo = { method: 'Target.attachToTarget', params: { targetId, flatten: true } };
+  const { sessionId } = (await ask(throughBrowser, attachTo)).at(-1)!.result!;
+  assert.ok(sessionId);
+
+  const touch = (type: string) => ({
+    method: 'Input.dispatchTouchEvent', params: { type, touchPoints: type === 'touchEnd' ? [] : [{ x: 5, y: 5 }] },
+  });
+  const shot = { method: 'Page.captureScreenshot', params: { format: 'png' } };
+  const front = { method: 'Page.bringToFront' };
+  for (const message of [shot, front, touch('touchStart'), touch('touchEnd')]) await ask(direct, message);
+  assert.equal(brought, 0, 'the page is shown');
+
+  for (const [client, more] of [[direct, {}], [throughBrowser, { sessionId }]] as const) {
+    for (const message of [shot, front, touch('touchStart')]) {
+      show = await hideWindow(t, base);
+      brought = 0;
+      const got = await ask(client, { ...message, ...more });
+      assert.deepEqual([brought, await valueOf('document.visibilityState')], [1, 'visible'], message.method);
+      // The question of the gateway is not that of the client.
+      assert.deepEqual(got.map(({ id, error }) => [id, error]), [[7, undefined]]);
+      await ask(client, { ...touch('touchEnd'), ...more });
+    }
+  }
+  show = await hideWindow(t, base);
+  brought = 0;
+  const evaluation = { method: 'Runtime.evaluate', params: { expression: '"Page.captureScreenshot"' } };
+  for (const message of [evaluation, touch('touchMove')]) direct.socket.send(JSON.stringify({ id: 8, ...message }));
+  await ask(direct, evaluation);
+  assert.equal(brought, 0, 'this does without');
+  assert.deepEqual(lines, []);
+  await show();
+});
+
+test('a page that does not say whether it is shown is only waited for a moment', async (t) => {
+  const received: { id: number; method: string }[] = [];
+  let answerLate = () => {};
+  const browser = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const message = JSON.parse(String(data)) as { id: number; method: string };
+    received.push(message);
+    if (message.id > 0) socket.send(JSON.stringify({ id: message.id, result: {} }));
+    else answerLate = () => socket.send(JSON.stringify({ id: message.id, result: { result: { value: 'hidden' } } }));
+  }));
+  const bringToFront = async () => assert.fail('nothing says it is hidden');
+  const { port } = await start(t, addressOf(browser), { bringToFront });
+  const { socket } = await handshake(t, port, '/devtools/page/A');
+  const got: string[] = [];
+  socket.on('message', (data) => got.push(String(data)));
+  const startedAt = Date.now();
+  for (const [i, method] of ['Page.captureScreenshot', 'Page.enable'].entries()) {
+    socket.send(JSON.stringify({ id: i + 1, method }));
+  }
+  await until(() => got.length === 2, 'the answers of the page');
+  assert.ok(Date.now() - startedAt < 3000);
+  // In the order of the client, which never sees the late answer.
+  assert.deepEqual(received.map(({ method }) => method), ['Runtime.evaluate', 'Page.captureScreenshot', 'Page.enable']);
+  answerLate();
+  socket.send(JSON.stringify({ id: 3, method: 'Page.enable' }));
+  await until(() => got.length === 3, 'the last answer');
+  assert.deepEqual(got.map((text) => (JSON.parse(text) as { id: number }).id), [1, 2, 3]);
+});
+
 test('raw: every byte passes unchanged, in both directions', async (t) => {
   // Sends everything back, but only once the client has finished.
   const echo = createServer({ allowHalfOpen: true }, (socket) => {
@@ -1093,7 +1208,7 @@ test('raw: when one side leaves, so does the other, and close ends both', async 
 test('raw: without a browser to reach, the connection ends and the reason is logged', async (t) => {
   for (const [browser, reason] of [
     [async () => { throw new ToolError('device_offline', 'The phone is gone'); }, /phone:chrome.*The phone is gone/],
-    ['http://127.0.0.1:1', /phone:chrome.*ECONNREFUSED.*Open Chrome on the phone/],
+    ['http://127.0.0.1:1', /phone:chrome.*ECONNREFUSED.*which also opens the browser of the phone/],
   ] as const) {
     const { port, lines } = await start(t, browser, { raw: true });
     await withTimeout(once(plug(t, port).resume(), 'close'), timeoutMs, 'the end of the connection');

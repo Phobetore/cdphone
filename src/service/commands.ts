@@ -5,6 +5,7 @@ import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
+import { browserFor, notOpen } from '../drivers/browsers.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture, PageSession } from '../pages/page-session.js';
@@ -12,6 +13,7 @@ import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
 import { disconnected, type ListedTarget, type Registry } from './registry.js';
+import { waitForTabs } from './tabs.js';
 
 export type Body = Record<string, unknown>;
 
@@ -59,6 +61,12 @@ const SLOW_CAPTURE_MS = 2000;
 /** How long a command that failed waits to know whether its phone is still there. */
 const CHECK_LIMIT_MS = 3000;
 const CHECK_INTERVAL_MS = 200;
+/** How long a browser can take to answer once it was opened. An entry-level phone takes more than 5 seconds. */
+const BROWSER_START_LIMIT_MS = 20_000;
+/** What tells that the browser of a command is not there, but could be opened. */
+const MAY_BE_CLOSED: ErrorCode[] = ['browser_not_running', 'target_not_found'];
+/** What is said of a browser that is still starting, which can keep its phone too busy to answer. */
+const MAY_BE_STARTING: ErrorCode[] = ['browser_not_running', 'timeout'];
 /** What a command can fail with when its phone has just been unplugged. */
 const MAY_BE_UNPLUGGED: ErrorCode[] = ['browser_not_running', 'timeout', 'target_not_found'];
 
@@ -141,7 +149,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           const hasBars = handle.descriptor.driver !== 'local';
           return use((session) => session.screenshot({ hasBars, timeoutMs: budget.left, signal }));
         });
-        return { pngBase64: image.toString('base64'), ...pngSize(image) };
+        return { pngBase64: image.toString('base64'), ...pngSize(image), name: nameOf(handle.descriptor) };
       }, check);
     },
 
@@ -153,8 +161,9 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const known = wantsShown
         ? since !== undefined && current.shown.console(since)
         : current.hasConsole && current.console(since);
-      return known || onTarget('console', body, call, ({ handle, page, budget, use }) => (
-        wantsShown ? page.shown.readConsole(handle, budget, since) : use(async () => page.console(since))
+      return known || onTarget('console', body, call, ({ handle, page, budget }) => (
+        wantsShown ? page.shown.readConsole(handle, budget, since)
+          : page.use(handle, budget, async () => page.console(since), { canStayBehind: true })
       ));
     },
 
@@ -195,10 +204,11 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     const timeoutMs = read(body, 'timeoutMs', isLimit, 'a number of milliseconds above 0')
       ?? (name === 'open' ? timeouts.openMs : timeouts.commandMs);
     const wantsShown = wantsShownTab(body);
-    const target = targetOf(body, call);
-    check?.(target);
     const budget = new Budget(`The command "${name}"`, timeoutMs, { signal: call.signal });
+    let target: TargetDescriptor | undefined;
     try {
+      target = name === 'open' ? await targetToOpen(body, call, budget) : targetOf(body, call);
+      check?.(target);
       const handle = await registry.handle(target.id);
       await wake(handle, budget);
       const page = ctx.pageOf(target.id);
@@ -206,7 +216,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       return await work({ handle, page, budget, use: (workInPage) => place.use(handle, budget, workInPage) });
     } catch (e) {
       call.signal.throwIfAborted();
-      const error = await explain(toToolError(e), target, budget);
+      const error = await explain(toToolError(e), name, target, budget);
       // Each step only knows the time left by the previous ones, which is not the one that the user has chosen.
       if (error.code !== 'timeout' || !budget.isSpent) throw error;
       const { message, hint, retryable, details } = error;
@@ -215,10 +225,60 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
   }
 
   function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
-    const selector = read(body, 'target', isText, 'the id or the alias of a target, or the serial number of a device');
-    const target = registry.resolve(selector);
+    const target = registry.resolve(selectorOf(body));
     noteTarget(target.id);
     return target;
+  }
+
+  /** The same for "open", which first opens the browser of the phone when it has none open. */
+  async function targetToOpen(body: Body, call: Call, budget: Budget): Promise<TargetDescriptor> {
+    try {
+      return targetOf(body, call);
+    } catch (e) {
+      const closed = MAY_BE_CLOSED.includes(toToolError(e).code) && registry.closedBrowser(selectorOf(body));
+      if (!closed) throw e;
+      const { serial, label, slug } = closed;
+      const opening = registry.openBrowser(serial, slug);
+      const step = `Opening a browser on ${label}`;
+      const { id, name } = await withTimeout(opening, budget.left, step, budget.signal);
+      call.note(`cdphone has opened ${name} on ${label}.`);
+      const target = await waitForBrowser(id, `${name} is open on ${label}`, budget);
+      call.noteTarget(id);
+      // Its tabs come a little after its port, and the one that cdphone had opened can be among them.
+      await waitForTabs(await registry.handle(id), budget).catch(() => {});
+      return target;
+    }
+  }
+
+  async function waitForBrowser(id: string, whatIsDone: string, budget: Budget): Promise<TargetDescriptor> {
+    const { signal } = budget;
+    // What is left is to say that it does not answer, which helps more than a command out of time.
+    const start = new Budget('The browser', Math.min(BROWSER_START_LIMIT_MS, budget.left * 0.8));
+    for (;;) {
+      await withTimeout(registry.refresh(), budget.left, 'Looking for the browser', signal);
+      let problem: ToolError;
+      try {
+        return registry.resolve(id);
+      } catch (e) {
+        problem = toToolError(e);
+      }
+      if (ctx.isStopping() || !MAY_BE_STARTING.includes(problem.code)) throw problem;
+      if (start.isSpent) {
+        if (problem.code === 'timeout') throw problem;
+        throw new ToolError('browser_not_running', `${whatIsDone}, but does not answer`, {
+          hint: 'Look at the phone: a browser that was never used can be waiting for you to go through its first '
+            + 'screens. Then run the command again.',
+          retryable: true,
+        });
+      }
+      await sleep(CHECK_INTERVAL_MS, undefined, { signal }).catch(() => {});
+    }
+  }
+
+  /** The id of a target, with the name of its phone in place of the serial number. */
+  function nameOf({ id, serial, driver }: TargetDescriptor): string {
+    const device = driver === 'local' ? undefined : registry.list().devices.find((known) => known.serial === serial);
+    return device ? device.label + id.slice(serial.length) : id;
   }
 
   /**
@@ -245,8 +305,14 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
   }
 
   /** A phone that is gone first shows as a lost connection, or as no answer at all. */
-  async function explain(error: ToolError, target: TargetDescriptor, budget: Budget): Promise<ToolError> {
+  async function explain(
+    error: ToolError,
+    name: string,
+    target: TargetDescriptor | undefined,
+    budget: Budget,
+  ): Promise<ToolError> {
     if (ctx.isStopping()) return new ToolError('service_not_running', 'The service was stopped during the command');
+    if (!target) return error;
     const { code, message, hint } = error;
     if (target.driver === 'local') {
       if (code !== 'browser_not_running' || hint !== hintFor(code)) return error;
@@ -261,10 +327,22 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     }
     try {
       registry.resolve(target.id);
-      return error;
     } catch (e) {
-      return toToolError(e);
+      const problem = toToolError(e);
+      if (name !== 'open' || problem.code !== 'browser_not_running') return problem;
+      const { id, serial } = target;
+      const slug = id.slice(serial.length + 1);
+      // The same command would fail for a WebView, or for a browser whose application is not known.
+      const advice = browserFor(slug)
+        ? { hint: 'Run the command again: it also opens the browser of the phone.', retryable: true }
+        : { hint: notOpen(serial, slug).hint };
+      return new ToolError(problem.code, `The browser of ${id} closed while the page was opening`, advice);
     }
+    if (name !== 'open' || code !== 'browser_not_running' || hint !== hintFor(code)) return error;
+    // The usual advice is to run this very command.
+    return new ToolError(code, message, {
+      hint: 'Check that this browser is still open on the phone, then run the command again.', retryable: true,
+    });
   }
 
   /**
@@ -334,7 +412,7 @@ function localPortOf(address: string): number | undefined {
   return Number(port || (protocol === 'https:' ? 443 : 80)) || undefined;
 }
 
-/** The address for a phone: older versions of Android only open the port on 127.0.0.1. */
+/** The address for a phone, where the port is only open on 127.0.0.1. */
 function withoutIpv6(url: string): string {
   const address = new URL(url);
   if (address.hostname !== '[::1]') return url;
@@ -361,6 +439,10 @@ async function explainLocal(error: ToolError, port: number, serial: string | und
   const missed = serial === undefined ? undefined : missedByAdb(serial, port, hosts);
   if (!missed) return error;
   return new ToolError(code, `${message}, as ${missed.reason}`, { hint: missed.hint, retryable, details });
+}
+
+function selectorOf(body: Body): string | undefined {
+  return read(body, 'target', isText, 'the id or the alias of a target, or the serial number of a device');
 }
 
 /** Whether a command asks for the tab that the browser shows, and not for the page of "open". */

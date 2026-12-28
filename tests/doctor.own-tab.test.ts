@@ -83,7 +83,7 @@ test('on a phone, which always shows a new tab, the one that the user was readin
   const user = await tabsOfUser(t);
   if (!user) return;
   const { base, ids, seen, show, areAlone } = user;
-  const { port, opened, asked } = await browserOfPhone(t, base, ids);
+  const { port, opened, asked } = await browserOfPhone(t, base, ids, { hasSpare: true });
   // Not the last one opened, which the browser would show by itself.
   await show(0);
   const tab = await openOwnTab(targetAt(port), timeoutMs);

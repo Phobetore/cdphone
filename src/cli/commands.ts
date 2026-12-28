@@ -143,7 +143,7 @@ type Place = { file: string; serve?: Config['serve'] } | { url: string };
 
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
   const { note, ...answer } = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
-  if (note) out.note(note);
+  for (const line of note?.split('\n') ?? []) out.note(line);
   // In a terminal, the result tells it well enough.
   if (answer.ok && (answer.data.status ?? 0) >= 400 && !out.style) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
@@ -236,19 +236,21 @@ async function readScript(path: string): Promise<string> {
 }
 
 async function shot({ out, source }: Flags, ask: Ask): Promise<Envelope<unknown>> {
-  const answer = await ask<{ pngBase64: string; width: number; height: number }>({ source });
+  const answer = await ask<{ pngBase64: string; width: number; height: number; name?: string }>({ source });
   if (!answer.ok) return answer;
-  const { data: { pngBase64, width, height }, target = 'page' } = answer;
+  // A service that has run since an earlier version does not give the name.
+  const { data: { pngBase64, width, height, name }, target = 'page' } = answer;
   const image = Buffer.from(pngBase64, 'base64');
-  const path = await saveImage(image, target, out);
+  const path = await saveImage(image, name ?? target, out);
   return { ...answer, data: { path, width, height, bytes: image.length } };
 }
 
-async function saveImage(image: Buffer, target: string, out: string | undefined): Promise<string> {
+async function saveImage(image: Buffer, subject: string, out: string | undefined): Promise<string> {
   const now = new Date();
   const localTime = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const time = localTime.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
-  const name = join('cdphone-out', `shot-${target.replace(/[^\w.-]+/g, '-')}-${time}`);
+  const words = subject.toLowerCase().split(/[^\p{L}\p{N}_.]+/u).filter(Boolean);
+  const name = join('cdphone-out', ['shot', ...words, time].join('-'));
   let path = resolve(out ?? `${name}.png`);
   try {
     await mkdir(dirname(path), { recursive: true });

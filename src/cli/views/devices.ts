@@ -104,12 +104,18 @@ function nextStep(targets: ListedTarget[], devices: DeviceStatus[], style: Style
     return paragraph(text, columns, 2).map(dim);
   }
   const selector = neededSelector(targets, devices);
-  return selector === undefined ? [] : suggestion(`cdphone open https://example.com -t ${selector}`, style, 2);
+  if (selector === undefined && !devices.some(canOpenBrowser)) return [];
+  return suggestion(`cdphone open https://example.com${selector === undefined ? '' : ` -t ${selector}`}`, style, 2);
 }
+
+/** Whether "open" would open a browser there. */
+const canOpenBrowser = ({ driver, state }: DeviceStatus) => driver !== 'local' && state === 'no_browser';
 
 /** What to give to -t for a command to know where to go. Undefined when it knows without it, or has nowhere to go. */
 export function neededSelector(targets: ListedTarget[], devices: DeviceStatus[]): string | undefined {
   const onPhones = targets.filter(isOnPhone);
+  const [closed, ...others] = onPhones.length > 0 ? [] : devices.filter(canOpenBrowser);
+  if (closed) return others.length > 0 ? onOneLine(closed.serial) : undefined;
   const [target] = onPhones.length > 0 ? onPhones : targets;
   if (!target || onPhones.length === 1) return undefined;
   return selectorOf(target, targets, devices.find(({ serial }) => serial === target.serial));

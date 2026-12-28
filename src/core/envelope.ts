@@ -3,7 +3,7 @@ import { toToolError, type ErrorBody } from './errors.js';
 interface Common {
   target?: string;
   durationMs: number;
-  /** What the service has to tell the user besides the result. The command line writes it on the error output. */
+  /** What the service has to tell the user besides the result, in lines that go to the error output. */
   note?: string;
 }
 

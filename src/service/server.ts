@@ -3,13 +3,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, findAdb, realExec, type Exec } from '../adb/adb.js';
+import { serverAddress, type ServerAddress } from '../adb/server.js';
 import type { Config } from '../core/config.js';
 import { fail, ok, type Ok } from '../core/envelope.js';
 import { hintFor, LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { listenOnLocalhost } from '../core/ports.js';
 import {
-  clearState, readForwards, readPorts, readReverses, readScreenSettings, readState, stateDir, writeForwards, writePorts,
-  writeReverses, writeScreenSettings, writeState,
+  clearState, readForwards, readPorts, readReverses, readScreenSettings, readState, readTabs, stateDir, writeForwards,
+  writePorts, writeReverses, writeScreenSettings, writeState, writeTabs, type KnownTab,
 } from '../core/state.js';
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
@@ -54,6 +55,8 @@ interface ServiceOptions {
   drivers?: Driver[];
   /** Runs the commands of adb. By default, with the adb of the configuration, or the one found on this PC. */
   adbExec?: Exec;
+  /** Where the server of adb listens. By default, the one that this adb uses, and none with an "adbExec". */
+  adbServer?: ServerAddress;
   log: (line: string) => void;
 }
 
@@ -77,8 +80,8 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
   const { config } = opts;
   const { dir, ...how } = config.serve;
   const files = dir === null ? undefined : await startStaticServer({ root: dir, ...how });
-  const drivers = opts.drivers ?? createDrivers(config, files ? [files.port] : [], opts.adbExec);
-  const service = new Service({ ...opts, drivers }, files, await readPorts());
+  const drivers = opts.drivers ?? createDrivers(opts, files ? [files.port] : []);
+  const service = new Service({ ...opts, drivers }, files, await readPorts(), await readTabs());
   try {
     await service.start();
   } catch (e) {
@@ -88,14 +91,16 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
   return service;
 }
 
-function createDrivers({ local, android, timeouts }: Config, reversePorts: number[], adbExec?: Exec): Driver[] {
+function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reversePorts: number[]): Driver[] {
+  const { local, android, timeouts } = config;
   const drivers: Driver[] = [];
   if (local.enabled) drivers.push(createLocalDriver(local, { profileRoot: join(stateDir(), 'profiles') }));
   if (android.enabled) {
     const adbPath = findAdb(android.adbPath);
     const exec = adbExec ?? (adbPath === null ? undefined : realExec(adbPath));
+    const server = adbExec ? adbServer : serverAddress();
     drivers.push(!exec ? withoutAdb(android.adbPath) : createAndroidDriver({
-      adb: new Adb(exec, timeouts.adbMs),
+      adb: new Adb(exec, timeouts.adbMs, { server, log }),
       reversePorts,
       savedSettings: { read: readScreenSettings, write: writeScreenSettings },
       savedForwards: { read: readForwards, write: writeForwards },
@@ -138,6 +143,7 @@ class Service implements RunningService {
   readonly #ending = new AbortController();
   #files: StaticServer | undefined;
   #serving: Promise<unknown> = Promise.resolve();
+  #savingTabs: Promise<void> = Promise.resolve();
   #reconciling: Promise<void> = Promise.resolve();
   #release: Promise<string[]> | undefined;
   #closing: Promise<void> | undefined;
@@ -147,6 +153,8 @@ class Service implements RunningService {
     private readonly opts: ServiceOptions & { drivers: Driver[] },
     files: StaticServer | undefined,
     ports: Record<string, number>,
+    /** The tabs of the phones that cdphone has opened, by target id. */
+    private readonly tabs: Record<string, KnownTab>,
   ) {
     const { config, cwd, drivers, log } = opts;
     this.#files = files;
@@ -313,9 +321,23 @@ class Service implements RunningService {
   }
 
   #pageOf(id: string): CurrentPage {
-    const page = this.#pages.get(id) ?? new CurrentPage((line) => this.opts.log(`${id}: ${line}`));
+    const known = this.#pages.get(id);
+    if (known) return known;
+    const log = (line: string) => this.opts.log(`${id}: ${line}`);
+    // The browser of this PC ends with the service, and its tabs with it.
+    const memory = { last: this.tabs[id], save: (tab: KnownTab) => this.#saveTab(id, tab) };
+    const page = new CurrentPage(log, id.startsWith('local:') ? undefined : memory);
     this.#pages.set(id, page);
     return page;
+  }
+
+  /** One write at a time, so that the last one holds every tab. The page can be used even if it fails. */
+  #saveTab(id: string, tab: KnownTab): void {
+    if (this.tabs[id]?.id === tab.id && this.tabs[id].digest === tab.digest) return;
+    this.tabs[id] = tab;
+    this.#savingTabs = this.#savingTabs.then(() => writeTabs(this.tabs)).catch((e: unknown) => {
+      this.opts.log(`${id}: the next service will not find its tab again: ${toToolError(e).message}`);
+    });
   }
 
   /** Lets go of everything, except the server of the commands. Gives what the user has to be told. */
@@ -339,7 +361,10 @@ class Service implements RunningService {
     };
     this.#ending.abort();
     await this.#reconciling;
+    // Their pages can have changed address by themselves since they were opened.
+    await Promise.all([...this.#pages.values()].map((page) => page.remember()));
     await Promise.all([...this.#pages.values()].map((page) => page.release()));
+    await this.#savingTabs;
     await Promise.all([...this.#gateways.values()].map((gateway) => gateway.close()));
     await this.#serving;
     await this.#files?.close();
@@ -392,7 +417,7 @@ class Service implements RunningService {
       const data = await command(body, {
         signal: client.signal,
         noteTarget: (id) => { target = id; },
-        note: (message) => { note = message; },
+        note: (message) => { note = note === undefined ? message : `${note}\n${message}`; },
       });
       return { status: 200, body: toText(ok(data, { target, startedAt, note })) };
     } catch (e) {

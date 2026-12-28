@@ -8,7 +8,8 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ToolError } from '../src/core/errors.js';
 import {
-  clearState, readPorts, readScreenSettings, readState, stateDir, writePorts, writeScreenSettings, writeState,
+  clearState, readPorts, readScreenSettings, readState, readTabs, stateDir, writePorts, writeScreenSettings, writeState,
+  writeTabs,
   type State,
 } from '../src/core/state.js';
 import { failsWith } from './helpers/errors.js';
@@ -97,6 +98,15 @@ test('ports book round-trips and survives clearState', async () => {
 test('clearState succeeds when there is nothing to clear', async () => {
   await clearState();
   assert.equal(existsSync(home), false);
+});
+
+test('readTabs ignores what is not a tab', async () => {
+  assert.deepEqual(await readTabs(), {});
+  const tabs = { 'A:chrome': { id: '12', digest: 'ab' } };
+  writeRaw('tabs.json', JSON.stringify({ ...tabs, b: null, c: '12', d: { id: 12, digest: 'ab' }, e: { id: '12' } }));
+  assert.deepEqual(await readTabs(), tabs);
+  await writeTabs({});
+  assert.deepEqual(await readTabs(), {});
 });
 
 test('readPorts ignores what is not a port', async () => {

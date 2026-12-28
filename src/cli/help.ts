@@ -22,7 +22,8 @@ interface Guide {
 export const GUIDES: Record<CommandName, Guide> = {
   open: {
     summary: 'Open an address, or a file of this computer',
-    more: 'The page stays open, and the next commands act on it. Before localhost:<port>, http:// can be left out.',
+    more: 'The page stays open, and the next commands act on it. On a phone, this also opens the browser if needed. '
+      + 'Before localhost:<port>, http:// can be left out.',
     examples: ['open https://example.com', 'open site/index.html -t local'],
   },
   eval: {
@@ -81,8 +82,8 @@ type Meaning = [form: string, meaning: string];
 const OPTIONS: Record<KnownOption, Meaning> = {
   target: [
     '-t, --target <browser>',
-    'The browser to use, as "cdphone devices" names it: local is this computer. Not needed when a single browser is '
-      + 'ready on the phones.',
+    'The browser to use, as "cdphone devices" names it, or a part of the name of its phone. local is this computer. '
+      + 'Not needed when a single browser is ready on the phones.',
   ],
   'current-tab': [
     '--current-tab',

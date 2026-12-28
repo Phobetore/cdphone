@@ -14,10 +14,10 @@ Add `-t local` if you use the browser of the computer and no phone.
 | `cdphone devices` says | What to do |
 |---|---|
 | nothing | Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
-| `unauthorized` | Unlock the phone and accept "Allow USB debugging". If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
+| `unauthorized` | Unlock the phone and accept "Allow USB debugging". If you have and nothing changes, plug the phone in again, or run `adb kill-server`. If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
 | `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
 | `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
-| `no_browser` | Open Chrome, or another browser, on the phone. Android closes the debugging port of a browser that is not running. |
+| `no_browser` | Run `cdphone open <address>`, which opens the browser of the phone too. If it says that there is none, install Chrome or Brave, or enable it in the settings of Android. |
 | `unavailable` | The message gives the reason, such as `adb` that is missing. |
 
 On Linux, `no permissions` means that your account cannot use the USB device. On Debian and Ubuntu, install
@@ -35,7 +35,7 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 
 - The page may be blocked by a script that never ends. `cdphone open` always gets out of it, with a new tab.
 - `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
-- Android slows down a browser in the background. Bring it to the front.
+- Another application may cover the browser of the phone, or ask you something. Look at its screen.
 
 ## `This browser has no WebGL2`
 
@@ -62,7 +62,8 @@ service was killed, run any command, then `cdphone down`, with the phone connect
 cdphone down
 ```
 
-Then delete `~/.cdphone`. It only holds the state of the service, its log, and the port given to each browser.
+Then delete `~/.cdphone`. It only holds the state of the service, its log, the port given to each browser, and which tab
+cdphone has opened there.
 
 If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
 `cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that

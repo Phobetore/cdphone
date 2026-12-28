@@ -50,7 +50,7 @@ export function infoLines({ target, device, page }: Info, style: Style): string[
     ['Screen', [
       ['Pixels', device.size ? `${text(device.size).replace('x', ' x ')}, ${text(device.density)} dpi` : ''],
       ['Page', `${sizeOf(page.viewport)} in CSS pixels, on a screen of ${sizeOf(page.screen)}`],
-      ['Pixel ratio', text(page.devicePixelRatio)],
+      ['Pixel ratio', ratioText(page.devicePixelRatio)],
     ]],
     ['Graphics', aboutGraphics(page, device, style)],
   ];
@@ -70,8 +70,9 @@ export function infoLines({ target, device, page }: Info, style: Style): string[
 }
 
 function aboutPhone({ serial }: ListedTarget, device: Info['device']): Fact[] {
-  const { manufacturer, model, androidVersion, sdk, soc } = device;
+  const { name, manufacturer, model, androidVersion, sdk, soc } = device;
   return [
+    ['Name', name === model ? '' : text(name)],
     ['Model', [text(manufacturer), text(model)].join(' ').trim()],
     ['Android', androidVersion ? `${text(androidVersion)}, API level ${text(sdk)}` : ''],
     ['Chip', text(soc)],
@@ -110,6 +111,11 @@ function aboutGraphics({ webgl2, webgl1 }: Info['page'], { gles }: Info['device'
     ['Precision', high && medium ? `highp ${high} bits, mediump ${medium} bits, in fragment shaders` : ''],
     ['Extensions', Array.isArray(extensions) ? `${extensions.length} extensions, --json lists them` : ''],
   ];
+}
+
+/** Chrome gives 1.7000000476837158 for a ratio of 1.7. */
+function ratioText(ratio: unknown): string {
+  return text(typeof ratio === 'number' ? Number(ratio.toFixed(3)) : ratio);
 }
 
 const sizeOf = ({ width, height }: Size) => `${text(width) || '?'} x ${text(height) || '?'}`;

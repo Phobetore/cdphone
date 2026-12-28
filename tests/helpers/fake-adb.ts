@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { join } from 'node:path';
 import type { Exec } from '../../src/adb/adb.js';
+import type { ServerAddress } from '../../src/adb/server.js';
+import { cleanUp, type Cleanable } from './cleanup.js';
 
 export const adbFixture = (name: string) =>
   readFileSync(join(import.meta.dirname, '..', 'fixtures', 'adb', name), 'utf8');
@@ -9,11 +12,15 @@ const UNLOCKED = adbFixture('dumpsys-window-unlocked.txt');
 const OTHER_SOCKETS = adbFixture('proc-net-unix.txt').replace(/^.*_devtools_remote.*\n/gm, '');
 
 const STAY_ON = 'global stay_on_while_plugged_in';
+const RESOLVE_LAUNCHER = 'cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ';
+const MAIN_ACTIVITY = 'com.google.android.apps.chrome.Main';
 
 export interface FakePhone {
   /** As listed by "adb devices". */
   state: string;
   model: string;
+  /** What "getprop" gives. The model by default, as the phone writes it. */
+  properties: Record<string, string>;
   /** The identifier that Android gives to the phone, however it is connected. Its serial number by default. */
   androidId: string;
   locked: boolean;
@@ -21,6 +28,12 @@ export interface FakePhone {
   stayOn: string;
   /** The DevTools sockets open on the phone, each with the port of this PC where a browser answers for it. */
   sockets: Record<string, number>;
+  /** The browsers installed on the phone and not disabled, by package, with what happens when each one is opened. */
+  browsers: Record<string, () => void>;
+  /** The package of the one that opens the links. Without it, Android asks the user. */
+  defaultBrowser: string | undefined;
+  /** The package of the application that was brought to the front last. */
+  front: string | undefined;
   /** Ports that an application of the phone already uses: "adb reverse" cannot open them. */
   takenPorts: number[];
   /** Answers to shell commands, before those that the fake knows. An Error makes the command fail with its message. */
@@ -39,6 +52,8 @@ export class FakeAdb {
   /** The ports open at this moment, as "<serial> tcp:<port> <destination>". */
   readonly forwards = new Set<string>();
   readonly reverses = new Set<string>();
+  /** Those of the ports of the phones that only the phone itself can reach, written in the same way. */
+  readonly onLocalhost = new Set<string>();
   /** Makes "adb devices" fail with this message. The phones and their ports stay as they are. */
   devicesProblem: string | undefined;
   readonly #unplugged = new Map<string, FakePhone>();
@@ -48,10 +63,14 @@ export class FakeAdb {
       this.phones[serial] = {
         state: 'device',
         model: 'SM_S901U',
+        properties: { 'ro.product.model': 'SM-S901U' },
         androidId: serial,
         locked: false,
         stayOn: '0',
         sockets: {},
+        browsers: {},
+        defaultBrowser: undefined,
+        front: undefined,
         takenPorts: [],
         shell: {},
         screen: Buffer.alloc(0),
@@ -78,7 +97,7 @@ export class FakeAdb {
 
   /** What is left of a connection lost and found again between two commands. */
   dropPorts(serial: string): void {
-    for (const ports of [this.forwards, this.reverses]) {
+    for (const ports of [this.forwards, this.reverses, this.onLocalhost]) {
       for (const entry of ports) if (entry.startsWith(`${serial} `)) ports.delete(entry);
     }
   }
@@ -134,21 +153,42 @@ export class FakeAdb {
   }
 
   /** The ports belong to the phone: each of its connections lists and removes those of the others too. */
+  #reversesOf({ androidId }: FakePhone): string[] {
+    const serials = Object.keys(this.phones).filter((serial) => this.phones[serial]!.androidId === androidId);
+    return [...this.reverses].filter((entry) => serials.some((serial) => entry.startsWith(`${serial} `)));
+  }
+
   #reverse(serial: string, phone: FakePhone, args: string[]): string {
-    const serials = Object.keys(this.phones).filter((other) => this.phones[other]!.androidId === phone.androidId);
-    const open = [...this.reverses].filter((entry) => serials.some((other) => entry.startsWith(`${other} `)));
+    const open = this.#reversesOf(phone);
     if (args[0] === '--list') return open.map((entry) => entry.replace(/^.* (?=tcp:\d+ )/, 'UsbFfs ')).join('\n');
-    const canReplace = args[0]?.startsWith('tcp:');
+    const canReplace = args[0]?.startsWith('tcp:') === true;
     const [from = '', to = ''] = canReplace ? args : args.slice(1);
-    const entry = open.find((known) => known.includes(` ${from} `));
-    if (args[0] === '--remove') return this.#remove(this.reverses, entry, from);
-    if (entry && !canReplace) throw new Error('adb: error: cannot rebind existing socket');
+    if (args[0] === '--remove') {
+      const entry = open.find((known) => known.includes(` ${from} `));
+      if (entry) this.onLocalhost.delete(entry);
+      return this.#remove(this.reverses, entry, from);
+    }
+    if (!/^tcp:\d+$/.test(from)) throw new Error(`adb: error: Invalid source port: '${from.slice(4)}'`);
+    try {
+      this.openReverse(serial, from, to, canReplace);
+    } catch (e) {
+      throw new Error(`adb: error: ${(e as Error).message}`);
+    }
+    return '';
+  }
+
+  /** What the phone does for the program adb and for its server. Gives how the port is written in the lists. */
+  openReverse(serial: string, from: string, to: string, canReplace = false): string {
+    const phone = this.phones[serial];
+    if (!phone) throw new Error(`device '${serial}' not found`);
+    const entry = this.#reversesOf(phone).find((known) => known.includes(` ${from} `));
+    if (entry && !canReplace) throw new Error('cannot rebind existing socket');
     const port = Number(from.replace('tcp:', ''));
-    if (port < 1024) throw new Error('adb: error: cannot bind listener: Permission denied');
-    if (phone.takenPorts.includes(port)) throw new Error('adb: error: cannot bind listener: Address already in use');
+    if (port < 1024) throw new Error('cannot bind listener: Permission denied');
+    if (phone.takenPorts.includes(port)) throw new Error('cannot bind listener: Address already in use');
     if (entry) this.reverses.delete(entry);
     this.reverses.add(`${serial} ${from} ${to}`);
-    return '';
+    return `${serial} ${from} ${to}`;
   }
 
   #forward(serial: string, { sockets }: FakePhone, [from = '', to = '']: string[]): string {
@@ -192,6 +232,8 @@ export class FakeAdb {
       case 'svc power stayon usb':
         phone.stayOn = '2';
         return '';
+      case 'getprop':
+        return Object.entries(phone.properties).map(([name, value]) => `[${name}]: [${value}]\n`).join('');
       case 'settings get secure android_id':
         return `${phone.androidId}\n`;
       case 'dumpsys window':
@@ -203,11 +245,35 @@ export class FakeAdb {
           .join('');
       case 'input keyevent KEYCODE_WAKEUP':
         return '';
+      case 'cmd package resolve-activity --brief -a android.intent.action.VIEW -d https://example.com':
+        return activityLines(phone.defaultBrowser
+          ? `${phone.defaultBrowser}/com.google.android.apps.chrome.IntentDispatcher`
+          : 'android/com.android.internal.app.ResolverActivity');
       default:
-        if (command.startsWith('am start ')) return 'Starting: Intent { act=android.intent.action.VIEW }\n';
+        if (command.startsWith(RESOLVE_LAUNCHER)) {
+          const pkg = command.slice(RESOLVE_LAUNCHER.length);
+          return pkg in phone.browsers ? activityLines(`${pkg}/${MAIN_ACTIVITY}`) : 'No activity found\n';
+        }
+        if (command.startsWith('am start ')) return this.#startActivity(phone, command);
         throw new Error(`/system/bin/sh: ${command}: inaccessible or not found`);
     }
   }
+
+  #startActivity(phone: FakePhone, command: string): string {
+    const [, pkg, activity] = / -n '?([\w.]+)\/([\w.$]+)'?$/.exec(command) ?? [];
+    if (!pkg) return 'Starting: Intent { act=android.intent.action.VIEW }\n';
+    if (!(pkg in phone.browsers) || activity !== MAIN_ACTIVITY) {
+      return `Starting: Intent { cmp=${pkg}/${activity} }\nError type 3\nError: Activity class does not exist.\n`;
+    }
+    phone.front = pkg;
+    phone.browsers[pkg]!();
+    return `Starting: Intent { cmp=${pkg}/${activity} }\n`;
+  }
+}
+
+/** As "resolve-activity --brief" gives an activity. */
+function activityLines(activity: string): string {
+  return `priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true\n${activity}\n`;
 }
 
 /** Passes the commands to a fake adb, and keeps back the answers to some of them for as long as the test wants. */
@@ -233,4 +299,55 @@ export function slowAdb(fake: FakeAdb) {
       release();
     },
   };
+}
+
+/**
+ * The server of a fake adb, on a port of its own. Gives what it was asked, as "<serial> <service>". With "answer", the
+ * test chooses what comes after the request of a port, and nothing is opened.
+ */
+export async function fakeAdbServer(
+  t: Cleanable,
+  fake: FakeAdb,
+  { answer }: { answer?: (socket: Socket) => void } = {},
+): Promise<{ address: ServerAddress; asked: string[] }> {
+  const asked: string[] = [];
+  const withLength = (text: string) => text.length.toString(16).padStart(4, '0') + text;
+  const open = (serial: string, service: string): string => {
+    const [, port, to = ''] = /^reverse:forward:norebind:tcp:localhost:(\d+);(tcp:\d+)$/.exec(service) ?? [];
+    if (!port) return `FAIL${withLength(`unknown service: ${service}`)}`;
+    try {
+      fake.onLocalhost.add(fake.openReverse(serial, `tcp:${port}`, to));
+      return `OKAYOKAY${withLength(port)}`;
+    } catch (e) {
+      return `OKAYFAIL${withLength((e as Error).message)}`;
+    }
+  };
+  const server = createServer((socket) => {
+    cleanUp(t, () => socket.destroy());
+    let received = '';
+    let serial: string | undefined;
+    socket.on('error', () => {});
+    socket.on('data', (data) => {
+      received += String(data);
+      for (;;) {
+        const length = Number.parseInt(received.slice(0, 4), 16);
+        if (!(received.length >= 4 + length)) return;
+        const service = received.slice(4, 4 + length);
+        received = received.slice(4 + length);
+        if (serial === undefined) {
+          serial = service.replace('host:transport:', '');
+          const isThere = serial in fake.phones;
+          socket.write(isThere ? 'OKAY' : `FAIL${withLength(`device '${serial}' not found`)}`);
+          if (!isThere) socket.end();
+          continue;
+        }
+        asked.push(`${serial} ${service}`);
+        if (answer) answer(socket);
+        else socket.end(open(serial, service));
+      }
+    });
+  });
+  cleanUp(t, () => server.close());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { address: { host: '127.0.0.1', port: (server.address() as AddressInfo).port }, asked };
 }

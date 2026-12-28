@@ -1,0 +1,38 @@
+import { ToolError } from '../core/errors.js';
+
+interface Named { serial: string; label: string }
+
+/**
+ * Puts the serial number in a selector that names a phone otherwise, such as "redmi" or "redmi:brave": by the beginning
+ * of its serial number, or by a part of its name. Any other selector stays as it is. The phones that are no longer
+ * connected, if they are given, only count when no other one has this name.
+ */
+export function withSerial(selector: string, phones: readonly Named[], gone: readonly Named[] = []): string {
+  const isExact = ({ serial }: Named) => selector === serial || selector.startsWith(`${serial}:`);
+  if (/^local(?::|$)/.test(selector) || [...phones, ...gone].some(isExact)) return selector;
+  const [, name = '', browser] = /^([^:]+):(.+)$/s.exec(selector) ?? [];
+  for (const known of [phones, gone]) {
+    const whole = onlyPhoneNamed(selector, known);
+    if (whole) return whole.serial;
+    const phone = onlyPhoneNamed(name, known);
+    if (phone) return `${phone.serial}:${browser}`;
+  }
+  return selector;
+}
+
+/** Throws when there are several. */
+function onlyPhoneNamed(text: string, phones: readonly Named[]): Named | undefined {
+  const wanted = text.trim().toLowerCase();
+  if (!wanted) return undefined;
+  // A "Pixel 8" is not the only phone whose name contains its own.
+  const same = phones.filter(({ label }) => label.toLowerCase() === wanted);
+  const found = same.length > 0 ? same : phones.filter(({ serial, label }) => (
+    serial.toLowerCase().startsWith(wanted) || label.toLowerCase().includes(wanted)
+  ));
+  if (found.length < 2) return found[0];
+  const names = found.map(({ serial, label }) => (label === serial ? serial : `${label} (${serial})`));
+  throw new ToolError('target_ambiguous', `"${text}" stands for several phones: ${names.join(', ')}`, {
+    hint: 'Give more of the name, or the serial number of the phone.',
+    details: { candidates: found.map(({ serial }) => serial) },
+  });
+}

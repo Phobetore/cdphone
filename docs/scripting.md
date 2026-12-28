@@ -95,10 +95,13 @@ $ node examples/witness-bench.mjs 9222 http://localhost:4780/scene.html
 
 ### What differs on a phone
 
-- When the browser does not open a tab for `/json/new`, cdphone asks Android to open the address.
+- When the browser does not open a tab for `/json/new`, cdphone uses `Target.createTarget`, or else asks Android to open
+  the address.
 - `Emulation.setDeviceMetricsOverride` succeeds but does nothing, so that the page keeps the size of the real screen.
   Set [`gateway.metricsOverride`](configuration.md) to change this.
 - The phone is woken before a message that follows 10 seconds of silence.
+- When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
+  click or a touch. Its pages draw nothing until then.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

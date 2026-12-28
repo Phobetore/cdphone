@@ -3,6 +3,7 @@ import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { PageSession, type ConsoleEntry } from '../pages/page-session.js';
+import { bringAppToFront } from './front.js';
 import { findShownTab, waitForTabs } from './tabs.js';
 
 /** How long the console of a tab is followed after the last look at it. */
@@ -33,10 +34,12 @@ export class ShownTab {
   /** Each tab has numbers of its own, by its place here: a number then leads to the tab that has given it. */
   readonly #readings: Reading[] = [];
 
-  constructor(private readonly stayMs = STAY_MS) {}
+  constructor(private readonly log: (line: string) => void = () => {}, private readonly stayMs = STAY_MS) {}
 
+  /** The browser is brought in front of the other applications if needed, so that it shows its tab again. */
   async use<T>(handle: TargetHandle, budget: Budget, work: (page: PageSession) => Promise<T>): Promise<T> {
-    const session = await attach(handle, await findShownTab(handle, budget), budget);
+    const tab = await findShownTab(handle, budget, () => bringAppToFront(handle, budget, this.log));
+    const session = await attach(handle, tab, budget);
     try {
       return await work(session);
     } finally {

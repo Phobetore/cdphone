@@ -29,9 +29,10 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
 - Any program of the computer, any app of the phone, and any page that you open from there can read the served files. Do
   not serve a directory that holds secrets. When nothing is served yet, `open` with a file serves the whole directory of
   this file, with [a few exceptions](docs/commands.md#files-and-the-served-directory).
-- On recent versions of Android, `adb` opens the ports that lead to the computer on every network of the phone. While
-  the service runs, the devices of the same Wi-Fi can then reach the served files, and the server whose address you have
-  opened. On a network that you do not trust, turn off the Wi-Fi of the phone.
+- The ports of the phone that lead to the computer only answer the apps of the phone. If the server of `adb` refuses to
+  open them that way, `adb` opens them on every network of the phone, and `~/.cdphone/service.log` says so. The devices
+  of the same Wi-Fi can then reach the served files, and the server whose address you have opened, while the service
+  runs.
 - `cdphone.config.json` can choose the programs that cdphone runs, with `android.adbPath` and `local.chromePath`. Do not
   run cdphone in a directory that you do not trust.
 - With `gateway.raw`, only the checks of the browser itself apply to web pages.

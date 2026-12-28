@@ -62,7 +62,8 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
   device_unauthorized: {
     exitCode: 4,
-    hint: 'Unlock the phone and accept the USB debugging request.',
+    hint: 'Unlock the phone and accept the USB debugging request. If you have accepted it and nothing changes, unplug '
+      + 'the phone and plug it back in, or run "adb kill-server".',
   },
   device_offline: {
     exitCode: 4,
@@ -78,7 +79,7 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
   browser_not_running: {
     exitCode: 4,
-    hint: 'Open Chrome on the phone, then run the command again.',
+    hint: 'Run "cdphone open <url>", which also opens the browser of the phone.',
   },
   target_not_found: {
     exitCode: 4,

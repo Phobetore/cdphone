@@ -19,10 +19,10 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 |---|---|
 | `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
 | `down` | Stops the service, and gives the phones their settings back. |
-| `doctor` | Looks for what prevents cdphone from working. A service that is not started yet is no problem. While it runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
+| `doctor` | Looks for what prevents cdphone from working. A service or a browser that is not started yet is no problem, as `open` starts them. While the service runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
-| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
 | `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, unless you add `--no-await` to start something long and get the answer at once. |
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. In a terminal, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. |
@@ -36,7 +36,7 @@ All commands take these options:
 - `--json` prints JSON even in a terminal.
 
 `doctor` and the commands from `open` to `touch` also take `--target` or `-t`, which chooses the browser by its id, its
-alias, or the serial number of its device. Those from `eval` to `touch` also take `--current-tab`, for
+alias, or the serial number or the name of its device. Those from `eval` to `touch` also take `--current-tab`, for
 [the tab that the browser shows](#the-page-in-use).
 
 ## Targets
@@ -49,8 +49,15 @@ opens a DevTools socket, and the WebViews that their application allows to debug
 Without `--target`, a command uses the only browser found on the phones. If there are several, it fails and lists them.
 It never uses the browser of the PC instead: a script that means to test a phone should not pass somewhere else.
 
+When no browser is open on the phone, `open` opens the one that the phone uses for its links, or else the first of
+Chrome, Brave, Samsung Internet and Edge that is there, and says which one on the error output. `open -t R5CT1234:brave`
+opens this one, even next to another. The other commands fail with `browser_not_running`.
+
 The serial number of a device is enough when it has only one browser: `-t R5CT1234`, or `-t local` for the PC. If it
 has several, the command fails and lists them. A WebView is only used when you give its id.
+
+For a phone, a part of its name does too, or the beginning of its serial number, as long as no other phone has the same:
+`-t pixel`, or `-t pixel:brave` for one of its browsers.
 
 ## Files and the served directory
 
@@ -67,9 +74,9 @@ If you did not choose the directory yourself:
 
 ## The page in use
 
-`cdphone open` loads the page in a tab of its own, which the next `open` uses again, and which stays there after
-`cdphone down`. The other commands act on this page and on no other: once it has crashed, or its tab was closed, they
-fail until the next `open`.
+`cdphone open` loads the page in a tab of its own, which the next `open` uses again. The tab stays there after
+`cdphone down`, and a later `open` takes it back, unless you have gone to another page in it since. The other commands
+act on this page and on no other: once it has crashed, or its tab was closed, they fail until the next `open`.
 
 On a phone, the other tabs are yours. Before any `open`, the commands fail with `bad_usage` rather than use one of them.
 The browser of the PC has a profile of its own, so they use its most recent tab.
@@ -78,14 +85,14 @@ The browser of the PC has a profile of its own, so they use its most recent tab.
 you were reading. If you have just opened another one in the background, they can come back to this one instead.
 
 `--current-tab` makes a command act on the tab that the browser shows, whatever `open` has done. A tab that you have
-opened in the background is not used, and the command fails when no tab is shown, for example because another
-application is in front. cdphone leaves the tab when the command ends, or 10 seconds after the last look at its console,
-and keeps nothing of what it said. On a phone, its dialog boxes wait for you, while cdphone accepts those of the page
-that it has opened. `--since` and `--follow` stay with the tab where they have begun, even when you show another one.
+opened in the background is not used, and the command fails when no tab is shown. cdphone leaves the tab when the
+command ends, or 10 seconds after the last look at its console, and keeps nothing of what it said. On a phone, its
+dialog boxes wait for you, while cdphone accepts those of the page that it has opened. `--since` and `--follow` stay
+with the tab where they have begun, even when you show another one.
 
-A page hidden by another tab draws nothing and takes no touch, so each command brings its page to the front, except
-`console` and `shot --source screen`, which shows the screen as it is. If a script of yours works
-[through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
+A page hidden by another tab, or by another application of the phone, draws nothing and takes no touch. So each command
+brings its page to the front, except `console` and `shot --source screen`, which shows the screen as it is. If a script
+of yours works [through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
 
 A WebView opens no tab: the commands use the page that the application shows, and `open` loads its address there.
 
@@ -186,8 +193,9 @@ $ cdphone console --since 2 -t local --json
 | `info` | `target`, `device` and `page`. |
 | `touch` | Nothing: `{}`. |
 
-- The `state` of a device is `ready`, `locked`, `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one
-  comes with an `error`, which looks like that of a command.
+- The `label` of a device is the name that a phone is sold under, or else its model. Its `state` is `ready`, `locked`,
+  `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one comes with an `error`, which looks like that of
+  a command.
 - In `targets`, `id` is what `--target` takes, and `gatewayPort` the port for your own scripts, or `null` as long as the
   target has none. `browser` gives the `name` and the `version`, `alias` the short name that you chose, if any, and
   `capabilities.screenshot` what `shot --source` accepts.
@@ -199,9 +207,10 @@ $ cdphone console --since 2 -t local --json
 - Give the `cursor` of the console to the next `--since`. The numbers go on when another page is opened, and start again
   from 1 each time the service starts. With `--current-tab`, each tab has numbers of its own, which are far from those
   of the others, and a number that no tab has given is refused.
-- In `info`, `device` has `manufacturer`, `model`, `androidVersion`, `sdk`, `soc`, `hardware`, `gles`, `density` and
-  `size` for a phone, and `os`, `release`, `arch` and `cpu` for the PC. `page` has `userAgent`, `devicePixelRatio`,
-  `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`, which comes [from the page itself](page-hooks.md).
-  `webgl2.supported` tells whether WebGL2 works. If so, `webgl2.unmaskedRenderer` names what draws the page, next to
-  its `version`, its `maxTextureSize`, its `extensions` and the `precision` of its shaders.
+- In `info`, `device` has `name`, `manufacturer`, `model`, `androidVersion`, `sdk`, `soc`, `hardware`, `gles`, `density`
+  and `size` for a phone, and `os`, `release`, `arch` and `cpu` for the PC. The name is the model when the phone has no
+  other. `page` has `userAgent`, `devicePixelRatio`, `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`, which
+  comes [from the page itself](page-hooks.md). `webgl2.supported` tells whether WebGL2 works. If so,
+  `webgl2.unmaskedRenderer` names what draws the page, next to its `version`, its `maxTextureSize`, its `extensions` and
+  the `precision` of its shaders.
 

@@ -22,6 +22,14 @@ export async function listTargets(base: string, timeoutMs: number, signal?: Abor
   return parse(base, await call(base, 'GET', '/json/list', timeoutMs, signal));
 }
 
+/**
+ * Whether this is not a tab, but an empty page that a browser of Android keeps ready for the next one. It lists it at
+ * times, and this page has no number, while the tabs have one.
+ */
+export function isSpare({ id, url }: CdpTargetInfo): boolean {
+  return url === '' && !/^\d+$/.test(id);
+}
+
 export async function newTarget(base: string, url: string, timeoutMs: number): Promise<CdpTargetInfo> {
   return parse(base, await call(base, 'PUT', `/json/new?${encode(url)}`, timeoutMs));
 }

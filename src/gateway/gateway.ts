@@ -6,8 +6,10 @@ import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
+import { createTab } from '../cdp/browser.js';
 import { MAX_PAYLOAD } from '../cdp/client.js';
 import { ask, listTargets, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
+import { VISIBILITY } from '../cdp/visibility.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import { listenOnLocalhost } from '../core/ports.js';
@@ -48,6 +50,17 @@ const WAITING_LIMIT = 4 * 1024 * 1024;
 /** What a message that waits takes in memory, besides its content. */
 const MESSAGE_COST = 512;
 const PRESENCE_CHECK_MS = 2000;
+/** What only works on a page that is shown. */
+const NEEDS_SHOWN = new RegExp('"(?:Page\\.(?:bringToFront|captureScreenshot|startScreencast)'
+  + '|Input\\.(?:dispatch(?:Touch|Mouse)Event|emulateTouchFromMouseEvent|synthesize\\w+Gesture))"');
+/** The types of the events that begin a gesture. The page is then shown for the next ones. */
+const BEGINNINGS = [undefined, 'touchStart', 'mousePressed'];
+/** Longer than any of these messages, which would take a while to look for in a long one. */
+const SHORT_LENGTH = 10_000;
+/** How long a page can take to say whether it is shown. */
+const VISIBILITY_LIMIT_MS = 1000;
+/** The questions of the gateway go from this number down, where no client goes. */
+const FIRST_QUESTION = -1_000_000_000;
 const REFUSAL_LOG_INTERVAL_MS = 60_000;
 /** How much of what a client has sent, or of an answer, goes in the log. */
 const LOG_LENGTH = 200;
@@ -168,13 +181,23 @@ function createProxy(
     const address = decode(query) || 'about:blank';
     if (direct.status === 200 || !URL.canParse(address)) return direct;
 
-    const reason = `${direct.status}, ${direct.body.trim().slice(0, LOG_LENGTH)}`;
+    const given = (page: CdpTargetInfo): HttpAnswer => (
+      { status: 200, type: 'application/json; charset=utf-8', body: JSON.stringify(page) }
+    );
+    let reason = `${direct.status}, ${direct.body.trim().slice(0, LOG_LENGTH)}`;
+    if (!isOutOfTime(direct) && !client.destroyed) {
+      try {
+        return given(await createTab(await handle.cdpBase(), address, answerTimeoutMs));
+      } catch (e) {
+        reason += `; ${toToolError(e).message}`;
+      }
+    }
     const problem = `the browser did not open a new page (${reason})`;
     try {
       const isWanted = () => !client.destroyed;
       const { page, outcome } = await openOnDevice(handle, address, { isWanted, searchTimeoutMs });
       log(`${problem}: ${outcome}`);
-      if (page) return { status: 200, type: 'application/json; charset=utf-8', body: JSON.stringify(page) };
+      if (page) return given(page);
     } catch (e) {
       log(forLog(`${problem}, and the device could not open it either: ${explain(e)}`));
     }
@@ -228,8 +251,36 @@ function createProxy(
     let turn: Promise<unknown> = Promise.resolve();
     const fromClient = holdBack(client);
     const fromBrowser = holdBack(upstream);
+    /** What the gateway itself has asked the browser, by number. The client must not see the answers. */
+    const questions = new Map<number, (answer: string) => void>();
+    let lastQuestion = FIRST_QUESTION;
+
+    /** Behind another application, a page draws nothing. It tells so itself, and the phone is only asked to then. */
+    const show = async (sessionId: string | undefined): Promise<void> => {
+      const id = --lastQuestion;
+      const answered = new Promise<string>((resolve) => { questions.set(id, resolve); });
+      const params = { expression: VISIBILITY, returnByValue: true };
+      upstream.send(JSON.stringify({ id, sessionId, method: 'Runtime.evaluate', params }));
+      const answer = await withTimeout(answered, VISIBILITY_LIMIT_MS, 'Looking at the page').catch(() => '');
+      if (!answer.includes('"hidden"')) return;
+      await handle.bringToFront?.().catch((e: unknown) => {
+        log(`the application could not be brought to the front: ${explain(e)}`);
+      });
+    };
+    /** Whether this message answers the gateway. */
+    const isForGateway = (data: RawData): boolean => {
+      if (questions.size === 0 || (data as Buffer).length > SHORT_LENGTH) return false;
+      const answer = String(data);
+      const [id, resolve] = [...questions].find(([question]) => answer.includes(`"id":${question}`)) ?? [];
+      if (id === undefined) return false;
+      questions.delete(id);
+      resolve?.(answer);
+      return true;
+    };
+
     client.on('message', (data, isBinary) => {
-      const verdict = interceptClientMessage(String(data), metricsOverride);
+      const text = String(data);
+      const verdict = interceptClientMessage(text, metricsOverride);
       if (!verdict.forward) {
         log(verdict.warn);
         client.send(verdict.reply);
@@ -238,6 +289,8 @@ function createProxy(
       const now = performance.now();
       if (now - lastMessageAt > SILENCE_LIMIT_MS) turn = turn.then(wake);
       lastMessageAt = now;
+      const shown = handle.bringToFront && pageToShow(text);
+      if (shown) turn = turn.then(() => show(shown.sessionId));
       const noteSent = fromClient(data);
       turn = turn.then(() => upstream.send(data, { binary: isBinary }, noteSent));
     });
@@ -251,7 +304,9 @@ function createProxy(
       turn = turn.then(() => upstream.close());
     });
 
-    upstream.on('message', (data, isBinary) => client.send(data, { binary: isBinary }, fromBrowser(data)));
+    upstream.on('message', (data, isBinary) => {
+      if (!isForGateway(data)) client.send(data, { binary: isBinary }, fromBrowser(data));
+    });
     upstream.on('error', (e) => log(`the connection to the browser failed: ${e.message}`));
     upstream.on('close', () => client.close(1011, 'the browser closed the connection'));
     upstream.resume();
@@ -433,6 +488,9 @@ function outOfReach(e: unknown): ToolError {
   });
 }
 
+/** Whether the browser gave no answer at all, in which case it would not answer another question either. */
+const isOutOfTime = ({ status }: HttpAnswer) => status === 504;
+
 function toAnswer(e: unknown): HttpAnswer {
   if (e instanceof Refusal) return e.answer;
   return { status: toToolError(e).code === 'timeout' ? 504 : 502, type: TEXT, body: explain(e) };
@@ -484,6 +542,19 @@ export function rewriteDebuggerUrls<T>(json: T, gatewayPort: number): T {
     if (key === 'devtoolsFrontendUrl') return value.replace(/([?&]wss?=)[^/&]*/, (_, name) => `${name}${host}`);
     return value;
   }) as T;
+}
+
+/** The session of the page that has to be shown for this message to be of any use, if there is one. */
+function pageToShow(raw: string): { sessionId?: string } | undefined {
+  if (raw.length > SHORT_LENGTH || !NEEDS_SHOWN.test(raw)) return undefined;
+  try {
+    const { method, params, sessionId } = JSON.parse(raw) as {
+      method: string; params?: { type?: string }; sessionId?: string;
+    };
+    return NEEDS_SHOWN.test(`"${method}"`) && BEGINNINGS.includes(params?.type) ? { sessionId } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function interceptClientMessage(

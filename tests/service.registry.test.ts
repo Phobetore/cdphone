@@ -167,6 +167,54 @@ test('the serial number of a device stands for its only browser', async () => {
   assert.equal(software.resolve('local').id, 'local:swiftshader');
 });
 
+test('a part of the name of a phone, or the beginning of its serial number, stands for this phone', async () => {
+  const android = fakeDriver('android');
+  const names = { 'f1e2d3c4b': 'Redmi Note 13', R5CT1: 'Pixel 8', '192.168.1.5:5555': 'Pixel 8 Pro' };
+  const devices = Object.entries(names).map(([serial, label]) => device(serial, 'ready', { label }));
+  const targets = ['f1e2d3c4b:brave', 'f1e2d3c4b:webview:com.example', 'R5CT1:chrome', '192.168.1.5:5555:chrome']
+    .map((id) => target(id));
+  android.scan = async () => ({ devices, targets });
+  const { reg } = await setUp([pc(), android], { aliases: { mine: 'redmi:brave' } });
+  for (const [selector, id] of [
+    ['redmi', targets[0]!.id], ['REDMI NOTE 13', targets[0]!.id], ['f1e2', targets[0]!.id],
+    ['F1E2:brave', targets[0]!.id], ['mine', targets[0]!.id], ['note:webview:com.example', targets[1]!.id],
+    ['r5', targets[2]!.id],
+    // This one is the whole name of a phone, and only a part of that of the other one.
+    ['pixel 8', targets[2]!.id], ['pixel 8:chrome', targets[2]!.id],
+    ['pro', targets[3]!.id], ['192.168', targets[3]!.id], ['192.168:chrome', targets[3]!.id],
+  ] as const) assert.equal(reg.resolve(selector).id, id, selector);
+
+  for (const selector of ['pixel', 'Pixel:chrome']) {
+    assert.throws(() => reg.resolve(selector), (e: ToolError) => {
+      assert.deepEqual(e.details, { candidates: ['R5CT1', '192.168.1.5:5555'] });
+      return failsWith('target_ambiguous', /^"pixel" .*: Pixel 8 \(R5CT1\), Pixel 8 Pro \(192\.168\.1\.5:5555\)$/i)(e);
+    });
+  }
+  // Neither the browser of this PC nor what stands for all the phones has such a name.
+  for (const selector of ['this', 'loc', 'galaxy', ' ', 'android']) {
+    assert.throws(() => reg.resolve(selector), failsWith('target_not_found'), selector);
+  }
+  assert.equal(reg.resolve('local').driver, 'local');
+});
+
+test('the name of a phone that is gone still says so, unless it is that of another one by now', async () => {
+  const android = fakeDriver('android');
+  const redmi = device('A', 'ready', { label: 'Redmi Note 13' });
+  android.scan = async () => ({ devices: [redmi], targets: [target('A:chrome')] });
+  const { reg } = await setUp([android]);
+  android.scan = async () => ({ devices: [], targets: [] });
+  await reg.refresh();
+  for (const selector of ['redmi', 'redmi:chrome']) {
+    assert.throws(() => reg.resolve(selector), (e: ToolError) => failsWith('device_offline')(e) && e.retryable);
+  }
+  // The serial number of the first one is also how that of this one starts.
+  const next = device('AB', 'ready', { label: 'Redmi 9' });
+  android.scan = async () => ({ devices: [next], targets: [target('AB:chrome')] });
+  await reg.refresh();
+  assert.equal(reg.resolve('redmi').id, 'AB:chrome');
+  assert.throws(() => reg.resolve('A'), failsWith('device_offline'));
+});
+
 test('the serial number of a device with several browsers → target_ambiguous listing what is on it', async () => {
   const both = fakeDriver('local', [target('local:default', 'local'), target('local:swiftshader', 'local')]);
   const { reg } = await setUp([both, phones('A:chrome', 'A:webview:com.example', 'A:brave', 'B:chrome')]);
@@ -208,7 +256,7 @@ test('no selector → never a WebView, which would load the address inside an ap
   ] as const) {
     const { reg } = await setUp([pc(), phones(...ids)]);
     assert.throws(() => reg.resolve(), (e: ToolError) => {
-      assert.match(e.hint, /^Open a browser there, .* run the command again\./);
+      assert.match(e.hint, /^Run "cdphone open <url>", which also opens the browser of the phone\./);
       for (const id of ids) assert.ok(e.hint.includes(`"--target ${id}"`), e.hint);
       assert.deepEqual(e.details, { candidates: ids });
       return failsWith('browser_not_running', new RegExp(`^No browser can be used on ${where}$`))(e);
@@ -304,13 +352,40 @@ test('a target seen before, then gone → device_offline, retryable', async () =
   assert.equal(reg.resolve().id, 'A:chrome');
 });
 
-test('a browser closed on a phone still connected → browser_not_running', async () => {
-  const android = phones('A:chrome', 'A:brave');
+test('a phone gone before any browser was open on it → device_offline too', async () => {
+  const android = fakeDriver('android', [], [device('A', 'no_browser')]);
   const { reg } = await setUp([android]);
-  android.find([target('A:chrome')]);
+  android.find([]);
   await reg.refresh();
-  assert.throws(() => reg.resolve('A:brave'), failsWith('browser_not_running', /A:brave/));
-  assert.throws(() => reg.resolve('A:edge'), failsWith('target_not_found'));
+  for (const selector of ['A:chrome', 'A']) {
+    assert.throws(() => reg.resolve(selector), failsWith('device_offline', /^The phone A is no longer connected$/));
+  }
+});
+
+test('a browser closed on a phone still connected → browser_not_running, even if it was never open', async () => {
+  const [shop, wifi] = ['A:webview:com.example.shop', '192.168.1.5:5555'];
+  const android = phones('A:chrome', 'A:brave', shop, `${wifi}:chrome`);
+  const { reg } = await setUp([pc(), android], { aliases: { mine: 'A:edge' } });
+  android.find([target('A:chrome'), target(`${wifi}:chrome`)]);
+  await reg.refresh();
+  for (const [selector, id] of [
+    ['A:brave', 'A:brave'], ['mine', 'A:edge'], [`${wifi}:brave`, `${wifi}:brave`],
+    ['A:org.example.browser', 'A:org.example.browser'], ['A:com.brave.browser', 'A:brave'],
+  ] as const) {
+    assert.throws(() => reg.resolve(selector), (e: ToolError) => {
+      assert.ok(e.hint.includes(`"cdphone open <url> -t ${id}"`), e.hint);
+      return failsWith('browser_not_running', new RegExp(`${id} is not open`))(e);
+    });
+  }
+  assert.equal(reg.resolve('A:com.android.chrome').id, 'A:chrome');
+  // Only its application can open this one.
+  assert.throws(() => reg.resolve(shop), (e: ToolError) => {
+    assert.doesNotMatch(e.hint, /cdphone open/);
+    return failsWith('browser_not_running', /com\.example\.shop is not open/)(e);
+  });
+  for (const selector of ['A:edg', 'A:webview:com.example.news', 'local:chrome']) {
+    assert.throws(() => reg.resolve(selector), failsWith('target_not_found'), selector);
+  }
 });
 
 test('a browser of this PC that could not start gives the reason', async () => {
@@ -325,6 +400,45 @@ test('a browser of this PC that could not start gives the reason', async () => {
   }]);
   assert.equal(reg.resolve('local:default').id, 'local:default');
   assert.throws(() => reg.resolve('local:gl'), failsWith('chrome_not_found', /it did not start/));
+});
+
+test('closedBrowser tells where "open" can open a browser, as long as the selector leaves no doubt', async () => {
+  const webView = target('W:webview:com.example');
+  const android = fakeDriver('android');
+  const find = async (targets: TargetDescriptor[], ...others: DeviceStatus[]) => {
+    android.find(targets, others);
+    await reg.refresh();
+  };
+  const { reg } = await setUp([pc(), android], { aliases: { mine: 'N:brave' } });
+  const closed = device('N', 'no_browser', { label: 'Pixel 8' });
+  const phone = { serial: 'N', label: 'Pixel 8' };
+
+  await find([], closed, device('L', 'locked'));
+  for (const selector of [undefined, 'N', 'pixel']) assert.deepEqual(reg.closedBrowser(selector), phone);
+  for (const selector of ['N:brave', 'pixel:brave', 'mine']) {
+    assert.deepEqual(reg.closedBrowser(selector), { ...phone, slug: 'brave' });
+  }
+  assert.equal(reg.closedBrowser('N:org.example.web')?.slug, 'org.example.web');
+  assert.throws(() => reg.closedBrowser('N:brav'), failsWith('target_not_found', /no browser called "brav"/));
+  // The page of an application, another phone, or this PC.
+  for (const selector of ['N:webview:com.example', 'L', 'L:chrome', 'Z9', 'local', 'local:gl']) {
+    assert.equal(reg.closedBrowser(selector), undefined, selector);
+  }
+
+  // The page of an application is no browser.
+  await find([webView]);
+  assert.deepEqual(reg.closedBrowser(), { serial: 'W', label: 'W' });
+  assert.deepEqual(reg.closedBrowser('W'), { serial: 'W', label: 'W' });
+  // One browser is open: it does for the phone, but not for another one that is asked for by its name.
+  await find([target('A:chrome')], closed);
+  assert.deepEqual([reg.closedBrowser(), reg.closedBrowser('A')], [undefined, undefined]);
+  assert.equal(reg.closedBrowser('A:brave')?.slug, 'brave');
+
+  await find([webView], closed);
+  assert.throws(() => reg.closedBrowser(), (e: ToolError) => {
+    assert.deepEqual(e.details, { candidates: ['W', 'N'] });
+    return failsWith('target_ambiguous', /: W, Pixel 8 \(N\)$/)(e);
+  });
 });
 
 test('a driver that fails as a whole is listed with its error, and does not hide the others', async () => {

@@ -1,11 +1,14 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../cdp/client.js';
-import { listTargets, type CdpTargetInfo } from '../cdp/http.js';
+import { isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
+import { isVisible } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { isWebView } from '../drivers/android.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 
+/** How long a browser can take to list its tabs before it seems to be frozen. */
+const SILENCE_LIMIT_MS = 2000;
 const FIRST_TAB_LIMIT_MS = 2000;
 /** How long none of the tabs can be shown, as when the screen comes on or the user goes from one to another. */
 const SHOW_LIMIT_MS = 2000;
@@ -13,6 +16,9 @@ const SHOW_LIMIT_MS = 2000;
 const LOOK_LIMIT_MS = 2000;
 const BROWSER_ANSWER_LIMIT_MS = 1000;
 const POLL_MS = 100;
+
+/** Brings to the front a browser that does not answer. */
+export type OnSilence = () => Promise<unknown>;
 
 export function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
   return withTimeout(handle.cdpBase(), budget.left, `Connecting to ${handle.descriptor.id}`, budget.signal);
@@ -22,33 +28,88 @@ export function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
  * The browser gives first the tab that was opened or shown last. This may not be the one that it shows: a tab opened in
  * the background comes first too.
  */
-export async function listTabs(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo[]> {
-  const targets = await listTargets(await baseOf(handle, budget), budget.left, budget.signal);
-  return targets.filter(({ type }) => type === 'page');
+export async function listTabs(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<CdpTargetInfo[]> {
+  const base = await baseOf(handle, budget);
+  const ask = async (signal = budget.signal) => listTargets(base, budget.left, signal);
+  const targets = await (onSilence ? askDespiteSilence(ask, budget, onSilence) : ask());
+  const isEmpty = hasTabsOfUser(handle.descriptor) ? isSpare : () => false;
+  return targets.filter((target) => target.type === 'page' && !isEmpty(target));
+}
+
+/**
+ * Android freezes a browser that stays behind the other applications: it then accepts connections, and never answers.
+ * So one that is silent is brought to the front, then asked again. As it may only be slow, the first request goes on
+ * meanwhile: to begin it again would lose the time that it has already taken.
+ */
+async function askDespiteSilence<T>(
+  ask: (signal: AbortSignal) => Promise<T>,
+  budget: Budget,
+  onSilence: OnSilence,
+): Promise<T> {
+  const over = new AbortController();
+  const signal = AbortSignal.any([over.signal, ...budget.signal ? [budget.signal] : []]);
+  try {
+    const first = ask(signal);
+    try {
+      return await withTimeout(first, Math.min(SILENCE_LIMIT_MS, budget.left / 3), 'The first request');
+    } catch (e) {
+      if (signal.aborted || toToolError(e).code !== 'timeout') throw e;
+    }
+    await onSilence();
+    const second = ask(signal);
+    return await Promise.any([first, second]).catch(() => second);
+  } finally {
+    // The other request may never end by itself.
+    over.abort();
+  }
+}
+
+/** The browser of this PC has a profile of its own, and a WebView only has the page of its application. */
+export function hasTabsOfUser({ id, driver }: TargetDescriptor): boolean {
+  return driver !== 'local' && !isWebView(id);
 }
 
 /** A browser that has just started has no tab for a moment. Never gives an empty list. */
-export async function waitForTabs(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo[]> {
-  const { left, signal } = budget;
-  const wait = new Budget('Waiting for the first tab', Math.min(FIRST_TAB_LIMIT_MS, left / 2));
+export async function waitForTabs(
+  handle: TargetHandle,
+  budget: Budget,
+  onSilence?: OnSilence,
+): Promise<CdpTargetInfo[]> {
+  const { signal } = budget;
+  let wait: Budget | undefined;
   for (;;) {
-    const tabs = await listTabs(handle, budget);
+    const tabs = await listTabs(handle, budget, onSilence);
     if (tabs.length > 0) return tabs;
+    // Only from its first answer, which can have taken a while.
+    wait ??= new Budget('Waiting for the first tab', Math.min(FIRST_TAB_LIMIT_MS, budget.left / 2));
     if (wait.isSpent) throw withoutTab(handle.descriptor.id);
     // If the signal ends it, the next request fails with the reason.
     await sleep(POLL_MS, undefined, { signal }).catch(() => {});
   }
 }
 
-/** The tab that the browser shows. Only the tabs say it, so those that the browser lists before it are asked too. */
-export async function findShownTab(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo> {
+/**
+ * The tab that the browser shows. Only the tabs say it, so those that the browser lists before it are asked too. When
+ * they are all hidden, or when the browser does not answer, "onHidden" can bring it to the front, once.
+ */
+export async function findShownTab(
+  handle: TargetHandle,
+  budget: Budget,
+  onHidden?: () => Promise<unknown>,
+): Promise<CdpTargetInfo> {
   const { signal } = budget;
-  const wait = new Budget('Waiting for a tab to be shown', Math.min(SHOW_LIMIT_MS, budget.left / 2));
+  const newWait = () => new Budget('Waiting for a tab to be shown', Math.min(SHOW_LIMIT_MS, budget.left / 2));
+  let wait = newWait();
+  let bringToFront: (() => Promise<void>) | undefined = onHidden && (async () => {
+    bringToFront = undefined;
+    await onHidden();
+    wait = newWait();
+  });
   for (;;) {
     let hasCrashed = false;
     // A tab that does not answer can be the one that is shown.
     let isBusy = false;
-    for (const [index, tab] of (await waitForTabs(handle, budget)).entries()) {
+    for (const [index, tab] of (await waitForTabs(handle, budget, bringToFront)).entries()) {
       const look = new Budget('Looking at a tab', Math.min(LOOK_LIMIT_MS, budget.left / 2), { signal });
       try {
         const state = await stateOf(tab, look);
@@ -65,7 +126,11 @@ export async function findShownTab(handle: TargetHandle, budget: Budget): Promis
         isBusy ||= toToolError(e).code === 'timeout';
       }
     }
-    if (!isBusy && wait.isSpent) throw withoutShownTab(handle.descriptor, hasCrashed);
+    if (bringToFront) {
+      await bringToFront();
+    } else if (!isBusy && wait.isSpent) {
+      throw withoutShownTab(handle.descriptor, hasCrashed);
+    }
     await sleep(POLL_MS, undefined, { signal }).catch(() => {});
   }
 }
@@ -92,15 +157,7 @@ async function stateOf(
       throw e;
     }
     if (hasCrashed) return 'crashed';
-    // A page can replace what its own scripts read, for example to look visible at all times.
-    const { frameTree: { frame } } = await send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
-    const { executionContextId } = await send<{ executionContextId: number }>('Page.createIsolatedWorld', {
-      frameId: frame.id,
-    });
-    const { result } = await send<{ result: { value: unknown } }>('Runtime.evaluate', {
-      expression: 'document.visibilityState', contextId: executionContextId,
-    });
-    return result.value === 'visible' ? 'visible' : 'hidden';
+    return await isVisible(send) ? 'visible' : 'hidden';
   } finally {
     await client.close();
   }

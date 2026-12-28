@@ -1313,6 +1313,30 @@ test('attach brings the page to the front', async (t) => {
   assert.equal(await behind.valueOf('document.visibilityState'), 'visible');
 });
 
+test('isShown tells whether the page is hidden, whatever its scripts say, and leaves little in it', async (t) => {
+  const behind = await openPage(t);
+  const inFront = await openPage(t);
+  if (!behind || !inFront) return;
+  const client = await CdpClient.connect(behind.wsUrl, { timeoutMs });
+  cleanUp(t, () => client.close());
+  const worlds: string[] = [];
+  client.on('Runtime.executionContextCreated', ({ context }) => { worlds.push(context.name); });
+  await client.send('Runtime.enable');
+  const lie = 'Object.defineProperty(document, "visibilityState", { get: () => "visible" }), document.visibilityState';
+  assert.equal(await behind.valueOf(lie), 'visible');
+  for (let i = 0; i < 3; i++) assert.equal(await behind.page.isShown({ timeoutMs }), false);
+  assert.equal(await inFront.page.isShown({ timeoutMs }), true);
+  assert.deepEqual(worlds, ['', 'cdphone']);
+
+  // While the page goes to another address, the frame or its world can be gone from one question to the next.
+  const site = await serve(t, { '/': '<title>next</title>' });
+  const answers = await Promise.all([
+    ...Array.from({ length: 20 }, async (_, i) => sleep(i * 5).then(() => inFront.page.isShown({ timeoutMs }))),
+    inFront.page.navigate(`${site}/`, { timeoutMs }),
+  ]);
+  assert.ok(answers.slice(0, -1).every((answer) => answer === true));
+});
+
 test('a session tells when its connection has ended', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;

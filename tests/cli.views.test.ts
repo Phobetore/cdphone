@@ -119,6 +119,10 @@ test('devices ends with what a command does without -t, or with a command to try
   const one = { devices: [phone('R5CT1234', 'Pixel 8')], targets: [pixel[0]!, local] };
   assert.match(show('devices', one), /\n  Without -t, the commands go to Chrome on Pixel 8\.\n$/);
   assert.match(show('devices', { devices: [computer], targets: [local] }), /\n  Try: cdphone open \S+ -t local\n$/);
+  const closed = [computer, phone('R5CT1234', 'Pixel 8', 'no_browser', 'Open one.')];
+  assert.match(show('devices', { devices: closed, targets: [local] }), /\n  Try: cdphone open https:\S+\n$/);
+  const locked = [computer, phone('R5CT1234', 'Pixel 8', 'locked', 'Unlock it.')];
+  assert.match(show('devices', { devices: locked, targets: [local] }), /\n  Try: cdphone open \S+ -t local\n$/);
 });
 
 test('a command to try gets -t when it would not know where to go without it', () => {
@@ -126,6 +130,11 @@ test('a command to try gets -t when it would not know where to go without it', (
   assert.equal(neededSelector([local, pixel[0]!], two), undefined);
   assert.equal(neededSelector([local, ...pixel], two), 'R5CT1234:chrome');
   assert.equal(neededSelector([local], [computer]), 'local');
+  // "open" opens the browser of a phone that has none open, rather than that of this computer.
+  const closed = [phone('R5CT1234', 'Pixel 8', 'no_browser'), phone('R58N30XX', 'Galaxy A54', 'no_browser')];
+  assert.equal(neededSelector([local], [computer, closed[0]!]), undefined);
+  assert.equal(neededSelector([local], [computer, ...closed]), 'R5CT1234');
+  assert.equal(neededSelector([local, browser('B:chrome', 'Chrome', 1)], [computer, ...closed]), undefined);
   assert.equal(neededSelector([], []), undefined);
 });
 
@@ -274,6 +283,21 @@ test('info groups what it knows of a phone, and counts the extensions', () => {
   assert.match(own, /\n  Diagnostics given by the page\n    \{ quality: 'low' \}\n$/);
 });
 
+test('info gives the name of a phone next to its model when they differ, and a pixel ratio that can be read', () => {
+  const factsOf = (more: object, devicePixelRatio: unknown) => (
+    show('info', { target: pixel[0], device: { ...device, ...more }, page: { ...page, devicePixelRatio } }).split('\n')
+      .filter((line) => /^    (Name|Model|Pixel ratio) /.test(line))
+  );
+  const redmi = { name: 'Redmi Note 13', manufacturer: 'Xiaomi', model: '23129RAA4G' };
+  assert.deepEqual(factsOf(redmi, 1.7000000476837158), [
+    '    Name          Redmi Note 13', '    Model         Xiaomi 23129RAA4G', '    Pixel ratio   1.7',
+  ]);
+  assert.deepEqual(factsOf({ name: 'Pixel 8' }, 2.625), [
+    '    Model         Google Pixel 8', '    Pixel ratio   2.625',
+  ]);
+  assert.deepEqual(factsOf({}, 'odd').at(-1), '    Pixel ratio   odd');
+});
+
 test('info says clearly that WebGL2 is missing, and leaves out what it does not know', () => {
   const old = { ...page, webgl2: { supported: false } };
   const text = show('info', { target: local, device: { os: 'Windows' }, page: old });
@@ -375,6 +399,10 @@ test('doctor keeps its two columns when a path is long, and leaves out what only
   assert.equal(lines(check('browsers', { skipped: true, detail: blocked }), { columns }), (
     '– Browser of the phone             Not checked, because of the problem above'
   ));
+  const closed = `No browser is open yet. "cdphone open" opens Brave on Pixel 8${BROWSER_HERE}${path}`;
+  assert.equal(lines(check('browsers', { skipped: true, detail: closed }), { columns: 120 }), (
+    '– Browser of the phone             No browser is open yet. "cdphone open" opens Brave on Pixel 8'
+  ));
   // A problem is told in full.
   assert.match(lines(check('browsers', { detail })), /chrome_devtools_remote[^]*On this computer, cdphone uses/);
 });
@@ -387,7 +415,7 @@ test('doctor ends with the number of problems, or with a command to try', () => 
   assert.equal(verdict([green, grey]), '\nEverything works. Try: cdphone open https://example.com');
   assert.equal(verdict([green], 'local'), '\nEverything works. Try: cdphone open https://example.com -t local');
   // Nothing has run in a page yet.
-  const notStarted = check('service', { skipped: true });
+  const notStarted = check('page_eval', { skipped: true });
   assert.equal(verdict([green, notStarted]), '\nEverything is ready. Try: cdphone open https://example.com');
   assert.equal(verdict([red, notStarted]), '\n1 problem to fix');
   const command = 'cdphone open https://example.com -t 3A021JEHN04512:chrome';

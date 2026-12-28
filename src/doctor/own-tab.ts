@@ -1,13 +1,11 @@
-import { CdpClient } from '../cdp/client.js';
-import { activateTarget, closeTarget, getVersion, listTargets, type CdpTargetInfo } from '../cdp/http.js';
+import { connectToBrowser, LATE_LIMIT_MS } from '../cdp/browser.js';
+import { activateTarget, closeTarget, isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { PageSession } from '../pages/page-session.js';
 import type { ListedTarget } from '../service/registry.js';
 
 const CLEAN_UP_LIMIT_MS = 2000;
-/** How long a tab can still come, and be closed, after the time allowed to open it. */
-const LATE_LIMIT_MS = 5000;
 
 /** A tab that the checks have opened for themselves: those that are already there can be the user's. */
 export interface OwnTab {
@@ -30,8 +28,7 @@ export async function openOwnTab(
   const budget = new Budget('Opening a tab', timeoutMs);
   try {
     const known = await listTabs(base, budget.left);
-    const { webSocketDebuggerUrl = socketAt(base, 'browser') } = await getVersion(base, budget.left);
-    const browser = await CdpClient.connect(webSocketDebuggerUrl, { timeoutMs: budget.left });
+    const browser = await connectToBrowser(base, budget.left);
     // A recent browser keeps a hidden tab out of those of the user, and ends it with this connection. Another one can
     // leave it in the background. Chrome for Android has long done neither, and shows it.
     const params = { url: 'about:blank', hidden: true, background: true };
@@ -91,7 +88,7 @@ function frontOf([first, ...others]: CdpTargetInfo[]): CdpTargetInfo | undefined
 }
 
 async function listTabs(base: string, timeoutMs: number): Promise<CdpTargetInfo[]> {
-  return (await listTargets(base, timeoutMs)).filter(({ type }) => type === 'page');
+  return (await listTargets(base, timeoutMs)).filter((target) => target.type === 'page' && !isSpare(target));
 }
 
 function socketAt(base: string, path: string): string {

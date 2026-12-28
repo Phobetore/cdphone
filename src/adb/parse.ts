@@ -65,18 +65,25 @@ export function parseProperties(getprop: string): Map<string, string> {
   return new Map([...getprop.matchAll(/^\[(.+?)\]: \[(.*)\]\r?$/gm)].map(([, name = '', value = '']) => [name, value]));
 }
 
+/** Where the makers write the name that a phone is sold under. Its model can be as obscure as "23129RAA4G". */
+const NAME_PROPERTIES = [
+  // Xiaomi, then OPPO, OnePlus and realme, then Huawei and Honor, vivo, Motorola and Sony.
+  'ro.product.marketname', 'ro.vendor.oplus.market.name', 'ro.oppo.market.name', 'ro.config.marketing_name',
+  'ro.vivo.market.name', 'ro.vendor.product.display', 'ro.semc.product.name',
+];
+
+/** The name of a phone, or else its model. */
+export function parseDeviceName(properties: Map<string, string>): string | undefined {
+  return [...NAME_PROPERTIES, 'ro.product.model'].map((name) => properties.get(name)?.trim()).find(Boolean);
+}
+
+/** Reads the answer of "cmd package resolve-activity --brief", where the activity, if there is one, comes last. */
+export function parseActivity(output: string): { package: string; activity: string } | undefined {
+  const [activity, pkg] = /^([\w.]+)\/[\w.$]+$/.exec(output.trim().split(/\r?\n/).at(-1) ?? '') ?? [];
+  return activity && pkg ? { package: pkg, activity } : undefined;
+}
+
 /** Protects one argument of a command given to "adb shell". */
 export function quoteForDeviceShell(s: string): string {
   return `'${s.replaceAll("'", "'\\''")}'`;
-}
-
-const SLUGS = new Map([
-  ['com.android.chrome', 'chrome'],
-  ['com.brave.browser', 'brave'],
-  ['com.sec.android.app.sbrowser', 'samsung'],
-  ['com.microsoft.emmx', 'edge'],
-]);
-
-export function slugForPackage(pkg: string): string {
-  return SLUGS.get(pkg) ?? pkg;
 }

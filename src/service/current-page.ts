@@ -1,22 +1,29 @@
+import { createHash } from 'node:crypto';
+import { createTab } from '../cdp/browser.js';
 import { closeTarget, newTarget, type CdpTargetInfo } from '../cdp/http.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
+import type { KnownTab } from '../core/state.js';
 import { isWebView } from '../drivers/android.js';
-import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
+import type { TargetHandle } from '../drivers/types.js';
 import { openOnDevice } from '../gateway/gateway.js';
 import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
+import { bringAppToFront, showPage } from './front.js';
 import { ShownTab } from './shown-tab.js';
-import { baseOf, listTabs, waitForTabs } from './tabs.js';
+import { baseOf, hasTabsOfUser, listTabs, waitForTabs, type OnSilence } from './tabs.js';
 
 /** How long one tab can keep the others from being tried. */
 const ATTACH_LIMIT_MS = 5000;
 const PROBE_LIMIT_MS = 3000;
+/** Enough for an entry-level phone to bring to the front a browser that was frozen, and for this one to answer. */
+const TAKE_BACK_LIMIT_MS = 10_000;
 const NEW_TAB_LIMIT_MS = 5000;
 const CLOSE_LIMIT_MS = 2000;
 /** How long the first "open" waits for the commands in progress, which lose their page with it. */
 const LEAVE_LIMIT_MS = 3000;
 const STATUS_LIMIT_MS = 2000;
+const NOTE_LIMIT_MS = 1000;
 const WAIT_HINT = 'Another command is still opening a page on this target. Wait for it to end, or stop it. '
   + 'You can also allow more time with --timeout.';
 /** The hint of a command whose page is gone, although its browser has just answered. */
@@ -34,15 +41,23 @@ interface NewTab {
   isLoading: boolean;
 }
 
+/** What outlives the service: its tab stays open, and the next service goes on with it. */
+interface TabMemory {
+  /** The tab of the last service, if any. */
+  last?: KnownTab;
+  save(tab: KnownTab): void;
+}
+
 /**
  * The page that the commands given to one target work on. When "open" brings another one, the console starts again with
  * it, but its numbers go on.
  */
 export class CurrentPage {
   /** For the commands that ask for the tab that the browser shows, whatever "open" has done. */
-  readonly shown = new ShownTab();
+  readonly shown: ShownTab;
   /** The last session, even once it has ended. */
   #session: PageSession | undefined;
+  /** With the last address that its session, or else its browser, has given. */
   #tab: CdpTargetInfo | undefined;
   /**
    * Whether "open" has chosen this tab. The commands then use no other one, even once it is gone: on a phone, the
@@ -51,6 +66,8 @@ export class CurrentPage {
   #isOpened = false;
   /** Whether this tab was made by "open", which can then close it. */
   #isOwn = false;
+  /** The browser that "open" has used. */
+  #handle: TargetHandle | undefined;
   /** What was said during the sessions before this one. */
   #past: ConsoleEntry[] = [];
   /** The number of the last entry before "open" went to this tab. */
@@ -68,7 +85,9 @@ export class CurrentPage {
   #isLeaving = false;
   #releases = 0;
 
-  constructor(private readonly log: (line: string) => void) {}
+  constructor(private readonly log: (line: string) => void, private readonly memory?: TabMemory) {
+    this.shown = new ShownTab(log);
+  }
 
   /** Whether the console can be read without attaching to a page: after a crash, it still tells what happened. */
   get hasConsole(): boolean {
@@ -94,21 +113,28 @@ export class CurrentPage {
   }
 
   /**
-   * Does the work of a command on the page of the last "open", which is brought to the front. Before any "open", this
-   * is the first tab that accepts a session, except in the browser of a phone, whose tabs belong to the user.
+   * Does the work of a command on the page of the last "open", which is shown first, unless it can stay behind. Before
+   * any "open", this is the first tab that accepts a session, except in the browser of a phone, whose tabs belong to
+   * the user.
    */
-  async use<T>(handle: TargetHandle, budget: Budget, work: (page: PageSession) => Promise<T>): Promise<T> {
+  async use<T>(
+    handle: TargetHandle,
+    budget: Budget,
+    work: (page: PageSession) => Promise<T>,
+    { canStayBehind = false } = {},
+  ): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
     const { page, end } = live ? this.#begin(live) : await this.#inTurn(budget, async () => {
+      const onSilence = canStayBehind ? undefined : this.#bringerOf(handle, budget);
       const find = () => {
-        if (this.#isOpened) return this.#returnToOpened(handle, budget);
+        if (this.#isOpened) return this.#returnToOpened(handle, budget, onSilence);
         if (hasTabsOfUser(handle.descriptor)) throw notOpened(handle.descriptor.id);
-        return this.#attachToFirst(handle, budget);
+        return this.#attachToFirst(handle, budget, onSilence);
       };
       return this.#begin(this.#live() ?? await find());
     });
     try {
-      if (live) await live.bringToFront({ timeoutMs: budget.left, signal: budget.signal });
+      if (!canStayBehind) await showPage(page, handle, budget, this.log);
       return await work(page);
     } catch (e) {
       throw await this.#explain(e, page, handle, budget);
@@ -125,21 +151,56 @@ export class CurrentPage {
     budget: Budget,
   ): Promise<{ url: string; status: number | null }> {
     return this.#inTurn(budget, async () => {
+      this.#handle = handle;
       const { page, isLoading } = await this.#pageToLoad(handle, url, budget);
       const limits = () => ({ waitFor, timeoutMs: budget.left, signal: budget.signal });
       try {
+        await showPage(page, handle, budget, this.log);
         const arrival = (isLoading && await page.awaitLoad(url, limits())) || await page.navigate(url, limits());
+        // The session does not tell it when the tab was already on this page, and only goes to another part of it.
+        this.#tab!.url = arrival.url;
         return { ...arrival, status: await statusOf(page, budget) };
       } catch (e) {
-        throw await this.#explain(e, page, handle, budget);
+        throw await this.#explain(e, page, handle, budget, closedOnTheWay);
+      } finally {
+        void this.remember();
       }
     });
+  }
+
+  /** Notes the tab made by "open" and its address, for the next service. Never rejects. */
+  async remember(): Promise<void> {
+    const { memory } = this;
+    const tab = this.#tab;
+    if (!memory || !this.#isOwn || !tab || !this.#handle) return;
+    const { url } = tab;
+    const note = () => memory.save({ id: tab.id, digest: digestOf(tab) });
+    // A browser that is slow or frozen does not answer in time.
+    note();
+    try {
+      // It can write this address in another way, and only it knows where the page has gone without any session.
+      const tabs = await listTabs(this.#handle, new Budget('Looking at the tab', NOTE_LIMIT_MS));
+      const listed = tabs.find(({ id }) => id === tab.id);
+      if (listed && tab.url === url) tab.url = listed.url;
+    } catch (e) {
+      if (!this.#live()) {
+        const { message } = toToolError(e);
+        this.log(`the next service may not find the tab again, as the browser did not give its address: ${message}`);
+      }
+    }
+    // The page can have moved in the meantime.
+    if (tab === this.#tab) note();
   }
 
   /** Ends the session, for example because the phone is no longer there. */
   async release(): Promise<void> {
     this.#releases++;
     await Promise.all([this.#session?.close(), this.shown.release()]);
+  }
+
+  /** What to do of a browser that does not answer. */
+  #bringerOf(handle: TargetHandle, budget: Budget): OnSilence {
+    return () => bringAppToFront(handle, budget, this.log);
   }
 
   #live(): PageSession | undefined {
@@ -178,7 +239,8 @@ export class CurrentPage {
   ): Promise<{ page: PageSession; isLoading: boolean }> {
     // A WebView opens no tab: there is only the page that its application shows.
     const isInApp = isWebView(handle.descriptor.id);
-    const known = this.#isOpened || isInApp ? await this.#responding(handle, budget) : undefined;
+    const last = !this.#tab && !isInApp ? await this.#takeBack(handle, budget) : undefined;
+    const known = this.#isOpened || isInApp ? await this.#responding(handle, budget, last) : undefined;
     if (!known && !isInApp) {
       this.#isLeaving = true;
       try {
@@ -187,22 +249,56 @@ export class CurrentPage {
         this.#isLeaving = false;
       }
     }
-    const page = known ?? await this.#attachToFirst(handle, budget);
+    const page = known ?? await this.#attachToFirst(handle, budget, this.#bringerOf(handle, budget));
     this.#isOpened = true;
     return { page, isLoading: false };
   }
 
   /**
-   * The page in use if it still answers, or undefined. A script that never ends blocks its tab for good, even for a
-   * navigation.
+   * Goes back to the tab of the last service, or each service would leave one more in the browser of the user. Once it
+   * has another address, the user has gone on with it: it is no longer ours.
    */
-  async #responding(handle: TargetHandle, budget: Budget): Promise<PageSession | undefined> {
+  async #takeBack(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo | undefined> {
+    if (!this.memory) return undefined;
+    const { last } = this.memory;
+    const { left, signal } = budget;
+    const look = new Budget('Looking for the last tab', Math.min(TAKE_BACK_LIMIT_MS, left / 2), { signal });
+    // Even without such a tab: a browser that is frozen would only open the new one long after it was asked to.
+    const tabs = await listTabs(handle, look, this.#bringerOf(handle, look)).catch((e: unknown) => {
+      signal?.throwIfAborted();
+      if (last) this.log(`the tab of the last service is left behind, as it was not found: ${toToolError(e).message}`);
+      return [];
+    });
+    const tab = tabs.find(({ id }) => id === last?.id);
+    if (!tab) return undefined;
+    if (digestOf(tab) !== last?.digest) {
+      this.log('the tab of the last service is left as it is: its address has changed');
+      return undefined;
+    }
+    this.#tab = tab;
+    this.#isOpened = true;
+    this.#isOwn = true;
+    this.#hasPast = true;
+    return tab;
+  }
+
+  /**
+   * The page in use if it still answers, or undefined. A script that never ends blocks its tab for good, even for a
+   * navigation. "listed" is its tab, when the browser has just given it.
+   */
+  async #responding(
+    handle: TargetHandle,
+    budget: Budget,
+    listed?: CdpTargetInfo,
+  ): Promise<PageSession | undefined> {
     const { left, signal } = budget;
     const probe = new Budget('Looking at the page in use', Math.min(PROBE_LIMIT_MS, left / 3), { signal });
     try {
-      const page = this.#live() ?? await this.#returnToTab(handle, probe);
-      await page?.bringToFront({ timeoutMs: probe.left, signal });
-      await page?.evaluate('0', { userGesture: false, timeoutMs: probe.left, signal });
+      const page = this.#live() ?? await (listed ? this.#attach(listed, probe)
+        : this.#returnToTab(handle, probe, this.#bringerOf(handle, probe)));
+      if (!page) return undefined;
+      await showPage(page, handle, probe, this.log);
+      await page.evaluate('0', { userGesture: false, timeoutMs: probe.left, signal });
       return page;
     } catch (e) {
       // The page is on its way to another address, which is an answer too.
@@ -211,49 +307,55 @@ export class CurrentPage {
   }
 
   /** A connection lost for a moment leaves the tab where it was. */
-  async #returnToTab(handle: TargetHandle, budget: Budget): Promise<PageSession | undefined> {
+  async #returnToTab(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession | undefined> {
     if (!this.#tab || this.#session?.crashed) return undefined;
-    const tab = await this.#findTab(handle, budget);
+    const tab = await this.#findTab(handle, budget, onSilence);
     return tab && this.#attach(tab, budget);
   }
 
   /** The tab in use, as the browser lists it now, or undefined when it is no longer there. */
-  async #findTab(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo | undefined> {
-    return (await listTabs(handle, budget)).find(({ id }) => id === this.#tab?.id);
+  async #findTab(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<CdpTargetInfo | undefined> {
+    return (await listTabs(handle, budget, onSilence)).find(({ id }) => id === this.#tab?.id);
   }
 
   /**
    * What to say of a command that has failed. When the opened page is closed meanwhile, it only fails with a lost
    * connection, where the next command would say that the page, or its browser, is gone.
    */
-  async #explain(failure: unknown, page: PageSession, handle: TargetHandle, budget: Budget): Promise<unknown> {
+  async #explain(
+    failure: unknown,
+    page: PageSession,
+    handle: TargetHandle,
+    budget: Budget,
+    whenGone = goneFrom,
+  ): Promise<unknown> {
     const isLost = toToolError(failure).code === 'browser_not_running';
     if (!isLost || !this.#isOpened || page !== this.#session) return failure;
     try {
       const { left, signal } = budget;
       const look = new Budget('Looking for the page', Math.min(PROBE_LIMIT_MS, left), { signal });
-      return await this.#findTab(handle, look) ? failure : goneFrom(handle.descriptor.id);
+      return await this.#findTab(handle, look) ? failure : whenGone(handle.descriptor.id);
     } catch (e) {
       return toToolError(e).code === 'browser_not_running' ? e : failure;
     }
   }
 
-  async #returnToOpened(handle: TargetHandle, budget: Budget): Promise<PageSession> {
+  async #returnToOpened(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession> {
     const { id } = handle.descriptor;
     if (this.#session?.crashed) {
       // Fails when the browser is gone too, which is then what to tell.
-      await listTabs(handle, budget);
+      await listTabs(handle, budget, onSilence);
       throw crashedOn(id);
     }
-    const page = await this.#returnToTab(handle, budget);
+    const page = await this.#returnToTab(handle, budget, onSilence);
     if (page) return page;
     throw goneFrom(id);
   }
 
-  async #attachToFirst(handle: TargetHandle, budget: Budget): Promise<PageSession> {
+  async #attachToFirst(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession> {
     const { id } = handle.descriptor;
     const isLast = (tab: CdpTargetInfo) => tab.id === this.#tab?.id;
-    let tabs = await waitForTabs(handle, budget);
+    let tabs = await waitForTabs(handle, budget, onSilence);
     if (this.#session?.crashed) {
       // It stays in the list, but may never answer a new session.
       tabs = tabs.filter((tab) => !isLast(tab));
@@ -304,31 +406,42 @@ export class CurrentPage {
     this.#pastEnd = -Infinity;
     this.#isOpened = true;
     this.#isOwn = isOwn || previous?.id === tab.id;
-    return { page: await this.#attach(tab, budget), isLoading };
+    try {
+      return { page: await this.#attach(tab, budget), isLoading };
+    } catch (e) {
+      const { code, message } = toToolError(e);
+      throw code === 'target_not_found' ? withoutItsTab(handle.descriptor.id, message) : e;
+    }
   }
 
   /** The address is only loaded afterwards: nobody could close a dialog box that opens before the session. */
   async #createTab(handle: TargetHandle, url: string, budget: Budget): Promise<NewTab> {
-    // Without the signal: the browser may open the tab all the same, and nobody would know which one it is.
-    const share = new Budget('Opening a tab', Math.min(NEW_TAB_LIMIT_MS, budget.left / 2));
-    try {
-      const tab = await newTarget(await baseOf(handle, share), 'about:blank', share.left);
-      return { tab, isOwn: true, isLoading: false };
-    } catch (e) {
-      const problem = `the browser did not open a new tab: ${toToolError(e).message}`;
-      const { left, signal } = budget;
+    const failures: ToolError[] = [];
+    for (const create of [newTarget, createTab]) {
+      // Without the signal: the browser may open the tab all the same, and nobody would know which one it is.
+      const share = new Budget('Opening a tab', Math.min(NEW_TAB_LIMIT_MS, budget.left / 2));
       try {
-        const isWanted = () => !budget.isSpent && !signal?.aborted;
-        const opening = openOnDevice(handle, url, { isWanted });
-        const { page, isNew = false, outcome } = await withTimeout(opening, left, 'Opening it on the device', signal);
-        this.log(`${problem}. ${outcome}`);
-        if (page) return { tab: page, isOwn: isNew, isLoading: isNew && url !== 'about:blank' };
-      } catch (other) {
-        signal?.throwIfAborted();
-        this.log(forLog(`${problem}. The device could not open it either: ${toToolError(other).message}`));
+        const tab = await create(await baseOf(handle, share), 'about:blank', share.left);
+        return { tab, isOwn: true, isLoading: false };
+      } catch (e) {
+        failures.push(toToolError(e));
+        // It would not answer the other way either.
+        if (toToolError(e).code === 'timeout') break;
       }
-      throw e;
     }
+    const problem = `the browser did not open a new tab: ${failures.map(({ message }) => message).join('; ')}`;
+    const { left, signal } = budget;
+    try {
+      const isWanted = () => !budget.isSpent && !signal?.aborted;
+      const opening = openOnDevice(handle, url, { isWanted });
+      const { page, isNew = false, outcome } = await withTimeout(opening, left, 'Opening it on the device', signal);
+      this.log(`${problem}. ${outcome}`);
+      if (page) return { tab: page, isOwn: isNew, isLoading: isNew && url !== 'about:blank' };
+    } catch (e) {
+      signal?.throwIfAborted();
+      this.log(forLog(`${problem}. The device could not open it either: ${toToolError(e).message}`));
+    }
+    throw withoutNewTab(handle, failures[0]!);
   }
 
   async #attach(tab: CdpTargetInfo, { left, signal }: Budget, timeoutMs = left): Promise<PageSession> {
@@ -336,7 +449,11 @@ export class CurrentPage {
     await this.#session?.close();
     const { entries = [], cursor = 0 } = this.#session ? this.console() : {};
     const session = await PageSession.attach(tab.webSocketDebuggerUrl, {
-      timeoutMs, signal, firstSeq: cursor + 1, onCrash: () => this.log('the page has crashed'),
+      timeoutMs,
+      signal,
+      firstSeq: cursor + 1,
+      onCrash: () => this.log('the page has crashed'),
+      onMove: (url) => { tab.url = url; },
     });
     if (releases !== this.#releases) {
       await session.close();
@@ -354,15 +471,41 @@ export class CurrentPage {
   }
 }
 
-/** The browser of this PC has a profile of its own, and a WebView only has the page of its application. */
-function hasTabsOfUser({ id, driver }: TargetDescriptor): boolean {
-  return driver !== 'local' && !isWebView(id);
+/** Enough to recognize an address, which can hold a password or a token and has no business in a file. */
+function digestOf({ url }: CdpTargetInfo): string {
+  return createHash('sha256').update(url).digest('hex');
 }
 
 function notOpened(id: string): ToolError {
   return new ToolError('bad_usage', `No page was opened on ${id} yet`, {
     hint: 'Open one with "cdphone open <url>". Or add --current-tab to use the tab that the browser shows now, which '
       + 'can be one of yours.',
+  });
+}
+
+/** What to say once Android has not opened the address either. The usual advice is to run this very command. */
+function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: ToolError): ToolError {
+  const { code, message } = failure;
+  if (driver === 'local' || (code !== 'browser_not_running' && code !== 'target_not_found')) return failure;
+  return new ToolError('browser_not_running', `${id} did not open a tab: ${message}`, {
+    hint: 'Look at the phone: the browser can be waiting for you to go through its first screens, or something can '
+      + 'cover it. Then run the command again.',
+    retryable: true,
+  });
+}
+
+/** The browser has given this tab, then refused a session on it. */
+function withoutItsTab(id: string, reason: string): ToolError {
+  return new ToolError('browser_not_running', `${id} did not keep its new tab: ${reason}`, {
+    hint: 'This tab may have been closed at once. Run the command again.', retryable: true,
+  });
+}
+
+/** What "open" says in place of "goneFrom", which advises to run it. */
+function closedOnTheWay(id: string): ToolError {
+  if (isWebView(id)) return goneFrom(id);
+  return new ToolError('browser_not_running', `The tab of ${id} closed while the page was opening`, {
+    hint: 'Run the command again.', retryable: true,
   });
 }
 
