@@ -5,11 +5,11 @@ import { listenOnLocalhost } from '../core/ports.js';
 
 export interface Relay { readonly port: number; close(): Promise<void> }
 
-/** In the order that a browser of this PC follows. */
+/** In the order that a browser of this computer follows. */
 const LOCALHOST = [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }];
 
 /**
- * A port of this PC that leads to the one given, whichever address of localhost the server behind it uses. Many
+ * A port of this computer that leads to the one given, whichever address of localhost the server behind it uses. Many
  * development servers only listen on ::1, which adb for Windows never tries.
  */
 export async function startRelay(target: number): Promise<Relay> {

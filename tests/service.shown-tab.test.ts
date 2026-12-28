@@ -234,7 +234,7 @@ test('those who follow two tabs at once each get all that their tab says, and no
   await b.leave();
 });
 
-test('a dialog box of the tab in front is left to whoever holds the phone, but accepted on this PC', async (t) => {
+test('a dialog box of the tab in front is left to whoever holds the phone, but accepted on a computer', async (t) => {
   const browser = await phoneBrowser(t);
   if (!browser) return;
   const { budget, handle, openTab, read, shown } = browser;
@@ -336,7 +336,7 @@ test('when the browser shows no tab, this is told, and no tab is used in its pla
   // A browser that is not in front lists the tabs that it has not loaded last, and they never answer.
   const { find } = await tabsOnPhone(t, () => ['hidden', 'hidden', ...Array<State>(30).fill('not loaded')]);
   const { outcome, elapsed } = await find(timeoutMs);
-  assert.ok(failsWith('browser_not_running', /^No tab is shown on A:chrome$/)(outcome));
+  assert.ok(failsWith('browser_not_running', /^No tab is shown in A:chrome$/)(outcome));
   assert.match((outcome as ToolError).hint, /to the front on the phone/);
   assert.ok(elapsed < 10_000, `${elapsed} ms`);
 

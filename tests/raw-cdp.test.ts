@@ -17,9 +17,9 @@ const EXAMPLES = join(import.meta.dirname, '..', 'examples');
 const RUN_LIMIT_MS = 60_000;
 
 /** Runs a copy of the script, in a directory where it can only import what comes with Node.js. */
-async function runWitness(t: Cleanable, port: number, address: string) {
-  const script = join(tempDir(t), 'witness-bench.mjs');
-  copyFileSync(join(EXAMPLES, 'witness-bench.mjs'), script);
+async function runExample(t: Cleanable, port: number, address: string) {
+  const script = join(tempDir(t), 'raw-cdp.mjs');
+  copyFileSync(join(EXAMPLES, 'raw-cdp.mjs'), script);
   const { code, stdout, stderr } = await new Promise<{ code: unknown; stdout: string; stderr: string }>((resolve) => {
     execFile(process.execPath, [script, String(port), address], { timeout: RUN_LIMIT_MS }, (e, stdout, stderr) => {
       resolve({ code: e ? e.code : 0, stdout, stderr });
@@ -42,7 +42,7 @@ async function assertTabs(base: string, expected: string[]): Promise<void> {
   assert.deepEqual(ids, expected);
 }
 
-test('the witness bench passes against the local gateway using raw CDP only', async (t) => {
+test('the example of the raw protocol passes against the local gateway using raw CDP only', async (t) => {
   if (!chromeOrSkip(t)) return;
   const { dir, call } = await newProject(t, { local: { backends: ['swiftshader'] } });
   cpSync(join(EXAMPLES, 'pages'), join(dir, 'pages'), { recursive: true });
@@ -51,7 +51,7 @@ test('the witness bench passes against the local gateway using raw CDP only', as
   const base = `http://127.0.0.1:${port}`;
   const before = idsOf(await firstTabs(base));
 
-  const { code, stderr, out } = await runWitness(t, port, `http://localhost:${serve.port}/scene.html`);
+  const { code, stderr, out } = await runExample(t, port, `http://localhost:${serve.port}/scene.html`);
   assert.deepEqual([code, stderr], [0, '']);
   assert.equal(out.ok, true);
   assert.match(out.renderer, /\w/);
@@ -62,14 +62,14 @@ test('the witness bench passes against the local gateway using raw CDP only', as
   await assertTabs(base, before);
 });
 
-test('the witness bench exits 1 when the page draws something else, stays silent, or gets no touch', async (t) => {
+test('the example of the raw protocol exits 1 when the page draws something else, stays silent, or gets no touch', async (t) => {
   const chrome = await webglChrome(t);
   if (!chrome) return;
   const root = tempDir(t);
   cpSync(join(EXAMPLES, 'pages'), root, { recursive: true });
   const files = await startStaticServer({ root, port: 0 });
   cleanUp(t, () => files.close());
-  const run = (page: string) => runWitness(t, chrome.port, `http://localhost:${files.port}/${page}`);
+  const run = (page: string) => runExample(t, chrome.port, `http://localhost:${files.port}/${page}`);
   const before = idsOf(await listTabs(chrome.base));
 
   // The browser itself, without cdphone in between, shows that only the page makes the difference.
@@ -101,11 +101,11 @@ test('the witness bench exits 1 when the page draws something else, stays silent
   await assertTabs(chrome.base, before);
 });
 
-test('the witness bench gives its result at once when the connection to the page is lost', async (t) => {
+test('the example of the raw protocol gives its result at once when the connection to the page is lost', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
   const address = html('<title>loaded</title><script>window.__cdphone = { ready: new Promise(() => {}) };</script>');
-  const running = runWitness(t, chrome.port, address);
+  const running = runExample(t, chrome.port, address);
   // A tab already has its address while it loads. Closing it then would only cancel this.
   const loaded = async () => (await listTabs(chrome.base)).find(({ title }) => title === 'loaded');
   let tab = await loaded();
@@ -119,9 +119,9 @@ test('the witness bench gives its result at once when the connection to the page
   assert.ok(Date.now() - startedAt < 10_000);
 });
 
-test('the witness bench exits 1 and says why when no browser answers on the port', async (t) => {
+test('the example of the raw protocol exits 1 and says why when no browser answers on the port', async (t) => {
   const port = await freePort();
-  const { code, stderr, out } = await runWitness(t, port, 'http://localhost/scene.html');
+  const { code, stderr, out } = await runExample(t, port, 'http://localhost/scene.html');
   assert.equal(code, 1);
   assert.match(stderr, new RegExp(`^GET http://127\\.0\\.0\\.1:${port}/json/version: .*ECONNREFUSED.*\n$`));
   assert.deepEqual(out, {

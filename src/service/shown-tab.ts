@@ -1,6 +1,7 @@
 import type { CdpTargetInfo } from '../cdp/http.js';
 import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
+import { placeOf } from '../drivers/names.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { PageSession, type ConsoleEntry } from '../pages/page-session.js';
 import { showAppOf, tryToShowApp, workOnShown, type UseOptions } from './front.js';
@@ -75,7 +76,7 @@ export class ShownTab {
     let reading = this.#readings.find(isSame);
     if (!reading?.session || reading.session.ended) {
       const session = await attach(handle, tab, budget).catch((e: unknown) => {
-        throw since > 0 && toToolError(e).code === 'page_crashed' ? crashedOn(handle.descriptor.id) : e;
+        throw since > 0 && toToolError(e).code === 'page_crashed' ? crashedOn(placeOf(handle)) : e;
       });
       const { entries } = session.console();
       // Another command may have come first.
@@ -149,29 +150,29 @@ export class ShownTab {
   }
 
   async #returnTo(since: number, handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo> {
-    const { id: target } = handle.descriptor;
+    const place = placeOf(handle);
     const reading = this.#readingOf(since);
     if (!reading) {
-      throw new ToolError('bad_usage', `No tab of ${target} has given the number ${since}`, {
+      throw new ToolError('bad_usage', `No tab of ${place} has given the number ${since}`, {
         hint: `The numbers of the consoles start again each time the service starts. ${READ_SHOWN}`,
       });
     }
     const tab = (await waitForTabs(handle, budget)).find(({ id }) => id === reading.tabId);
     if (tab) return tab;
-    throw new ToolError('browser_not_running', `The tab whose console was read on ${target} is closed`, {
+    throw new ToolError('browser_not_running', `The tab whose console was read in ${place} is closed`, {
       hint: READ_SHOWN,
     });
   }
 }
 
 function attach(handle: TargetHandle, tab: CdpTargetInfo, { left, signal }: Budget): Promise<PageSession> {
-  // Nobody is in front of the browser of this PC, which has a profile of its own.
+  // Nobody is in front of the browser of this computer, which has a profile of its own.
   const isGuest = handle.descriptor.driver !== 'local';
   return PageSession.attach(tab.webSocketDebuggerUrl, { isGuest, timeoutMs: left, signal });
 }
 
-function crashedOn(target: string): ToolError {
-  return new ToolError('page_crashed', `The page whose console was read on ${target} has crashed`, {
+function crashedOn(place: string): ToolError {
+  return new ToolError('page_crashed', `The page whose console was read in ${place} has crashed`, {
     hint: `Load this page again, then run the same command. ${READ_SHOWN}`,
     retryable: true,
   });

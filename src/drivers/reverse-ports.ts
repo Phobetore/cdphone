@@ -1,8 +1,9 @@
 import type { Adb } from '../adb/adb.js';
 import { ToolError, toToolError } from '../core/errors.js';
+import { shellArgument } from '../core/shell.js';
 
 const RETRY_DELAY_MS = 10_000;
-/** The addresses of localhost that adb tries, to reach a server of this PC. */
+/** The addresses of localhost that adb tries, to reach a server of this computer. */
 const ADB_HOSTS = process.platform === 'win32' ? ['127.0.0.1'] : ['127.0.0.1', '::1'];
 
 interface Options {
@@ -16,11 +17,11 @@ interface Options {
 }
 
 /**
- * The ports of the localhost of one phone that lead to this PC. Those that another tool has opened are used when they
- * lead to the same place, and are neither replaced nor closed.
+ * The ports of the localhost of one phone that lead to this computer. Those that another tool has opened are used when
+ * they lead to the same place, and are neither replaced nor closed.
  */
 export class ReversePorts {
-  /** Those that cdphone has opened, each with the port of this PC where it leads. */
+  /** Those that cdphone has opened, each with the port of this computer where it leads. */
   readonly #opened = new Map<number, number>();
   /** The same for a service that was killed. */
   readonly #leftovers = new Map<number, number>();
@@ -42,9 +43,10 @@ export class ReversePorts {
   }
 
   /**
-   * Makes each of these ports of the phone lead to the given port of this PC. Gives the port of this PC where each one
-   * leads, which is its own number when another tool has opened it, or the reason of the phone if it refuses. Such a
-   * port is only asked for again after a while, unless "insist" is set. Rejects when the phone cannot be reached.
+   * Makes each of these ports of the phone lead to the given port of this computer. Gives the port of this computer
+   * where each one leads, which is its own number when another tool has opened it, or the reason of the phone if it
+   * refuses. Such a port is only asked for again after a while, unless "insist" is set. Rejects when the phone cannot
+   * be reached.
    */
   open(wanted: ReadonlyMap<number, number>, { insist = false } = {}): Promise<Map<number, number | ToolError>> {
     return this.#inTurn(async () => {
@@ -56,7 +58,7 @@ export class ReversePorts {
       } catch (e) {
         const error = toToolError(e);
         if (isOutOfReach(error)) throw error;
-        // The phone can still open the pages that are not on this PC.
+        // The phone can still open the pages that are not on this computer.
         for (const [port, hostPort] of wanted) {
           outcomes.set(port, refused(port, this.#useAnother(port, hostPort), error));
         }
@@ -174,12 +176,13 @@ export class ReversePorts {
 
 /** The command that closes a port of the phone, for the user to type. */
 function removalOf(serial: string, port: number): string {
-  return `adb -s ${serial} reverse --remove tcp:${port}`;
+  return `adb -s ${shellArgument(serial)} reverse --remove tcp:${port}`;
 }
 
 /**
- * Why adb does not reach a server of this PC through a port that another tool has opened on the phone, and what to do.
- * Undefined when it does, or when there is no server. "hosts" are the addresses of localhost where the server answers.
+ * Why adb does not reach a server of this computer through a port that another tool has opened on the phone, and what
+ * to do. Undefined when it does, or when there is no server. "hosts" are the addresses of localhost where the server
+ * answers.
  */
 export function missedByAdb(
   serial: string,
@@ -188,8 +191,8 @@ export function missedByAdb(
 ): { reason: string; hint: string } | undefined {
   if (hosts.length === 0 || hosts.some((host) => ADB_HOSTS.includes(host))) return undefined;
   return {
-    reason: `the server on port ${port} of this PC only listens on ::1, which the "adb reverse" already set for this `
-      + 'port does not reach',
+    reason: `the server on port ${port} of this computer only listens on ::1, which the "adb reverse" already set for `
+      + 'this port does not reach',
     hint: `Run "${removalOf(serial, port)}", then this command again: cdphone then opens the port itself, and reaches `
       + '::1 too. Or start the server on 127.0.0.1.',
   };
@@ -200,7 +203,7 @@ function isOutOfReach({ code }: ToolError): boolean {
   return code === 'device_offline' || code === 'device_unauthorized' || code === 'timeout';
 }
 
-const problemWith = (port: number) => `The phone cannot reach port ${port} of this PC`;
+const problemWith = (port: number) => `The phone cannot reach port ${port} of this computer`;
 
 /** "useAnother" is the end of the advice, for a port that cannot be freed. */
 function refused(port: number, useAnother: string, error: ToolError): ToolError {

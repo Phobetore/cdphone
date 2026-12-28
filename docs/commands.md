@@ -17,17 +17,17 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 
 | Command | What it does |
 |---|---|
-| `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
-| `down` | Stops the service, and gives the phones their settings back. |
+| `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the computer, `--no-android` the phones. `--foreground` keeps the service in the terminal. While the service runs, the screen of each phone that is plugged in stays on. |
+| `down` | Stops the service, and gives each phone its own screen setting back. |
 | `doctor` | Looks for what prevents cdphone from working. A service or a browser that is not started yet is no problem, as `open` starts them. While the service runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
-| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
-| `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, unless you add `--no-await` to start something long and get the answer at once. |
-| `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. In a terminal, a small preview follows, which `--no-preview` leaves out. |
-| `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. |
+| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `http://` can be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, so leave out `await`, unless you add `--no-await` to start something long and get the answer at once. |
+| `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. Without it, the image goes in the directory `cdphone-out`, which you may want git to ignore. In a terminal with 24-bit colour, a small preview follows, which `--no-preview` leaves out. |
+| `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. Use `--timeout` when another program reads them: if it stops, cdphone only notices it with the next message. |
 | `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
-| `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. A pinch goes from one distance between the fingers to another. |
+| `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. The image that `shot` takes on a phone has more: divide a place in it by `devicePixelRatio`. A pinch goes from one distance between the fingers to another. Two gestures asked for at once are done one after the other. |
 
 All commands take these options:
 
@@ -42,29 +42,30 @@ alias, or the serial number or the name of its device. Those from `eval` to `tou
 ## Targets
 
 A target is one browser on one device, such as `R5CT1234:chrome` for a phone whose serial number is R5CT1234, or
-`local:default` for the PC. On phones, cdphone finds Chrome, Brave, Samsung Internet, Edge, any other browser that
+`local:default` for the computer. On phones, cdphone finds Chrome, Brave, Samsung Internet, Edge, any other browser that
 opens a DevTools socket, and the WebViews that their application allows to debug, as
 `R5CT1234:webview:com.example.app`.
 
 Without `--target`, a command uses the only browser found on the phones. If there are several, it fails and lists them.
-It never uses the browser of the PC instead: a script that means to test a phone should not pass somewhere else.
+It never uses the browser of the computer instead: a script that means to test a phone should not pass somewhere else.
 
-When no browser is open on the phone, `open` opens the one that the phone uses for its links, or else the first of
-Chrome, Brave, Samsung Internet and Edge that is there, and says which one on the error output. `open -t R5CT1234:brave`
-opens this one, even next to another. The other commands fail with `browser_not_running`.
+When no browser is open on the phone, `open` opens the one that the phone uses for its links if cdphone can drive it, or
+else the first one installed among Chrome, Brave, Samsung Internet, Edge and a few others, and says which one on the
+error output. `open -t R5CT1234:brave` opens this one, even next to another. The other commands fail with
+`browser_not_running`.
 
-The serial number of a device is enough when it has only one browser: `-t R5CT1234`, or `-t local` for the PC. If it
-has several, the command fails and lists them. A WebView is only used when you give its id.
+The serial number of a device is enough when it has only one browser: `-t R5CT1234`, or `-t local` for the computer. If
+it has several, the command fails and lists them. A WebView is only used when you give its id.
 
 For a phone, a part of its name does too, or the beginning of its serial number, as long as no other phone has the same:
 `-t pixel`, or `-t pixel:brave` for one of its browsers.
 
 ## Files and the served directory
 
-A phone cannot read the disk of the PC, so the service serves one directory, until `cdphone down`. It is the one given
-to `up --serve`, or the `serve.dir` of the [configuration](configuration.md). Without them, it is the directory of the
-first file that you open, and a line on the error output names it. A file that is somewhere else is then refused, with
-the commands to type to serve its directory instead.
+A phone cannot read the disk of the computer, so the service serves one directory, until `cdphone down`. It is the one
+given to `up --serve`, or the `serve.dir` of the [configuration](configuration.md). Without them, it is the directory of
+the first file that you open, and a line on the error output names it. A file that is somewhere else is then refused,
+with the commands to type to serve its directory instead.
 
 If you did not choose the directory yourself:
 
@@ -79,7 +80,7 @@ If you did not choose the directory yourself:
 act on this page and on no other: once it has crashed, or its tab was closed, they fail until the next `open`.
 
 On a phone, the other tabs are yours. Before any `open`, the commands fail with `bad_usage` rather than use one of them.
-The browser of the PC has a profile of its own, so they use its most recent tab.
+The browser of the computer has a profile of its own, so they use its most recent tab.
 
 `doctor` does not use them either. Some versions of Chrome for Android show its own tab for a moment, then the one that
 you were reading. If you have just opened another one in the background, they can come back to this one instead.
@@ -123,13 +124,14 @@ $ cdphone eval "Array.from([1, NaN, Infinity], String)" -t local --json
 ```
 
 Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
-single quotes, or use `--file`.
+single quotes, or use `--file`. Git Bash changes
+[what starts with a slash](troubleshooting.md#javascript-that-starts-with-a-slash-fails-in-git-bash).
 
 ## In a terminal
 
 Results are laid out for reading, with colours if the terminal has them, and a line tells what a long command is doing.
-A mistyped command or option gets a suggestion. `NO_COLOR=1` removes the colours, and `--json` gives what a script
-gets.
+A mistyped command or option gets a suggestion. `NO_COLOR=1` removes the colours, `FORCE_COLOR=3` asks for all of them
+if cdphone finds too few, and `--json` gives what a script gets.
 
 As soon as the output goes to a file, a pipe or a script, it is one line of JSON, without any colour.
 
@@ -137,11 +139,11 @@ As soon as the output goes to a file, a pipe or a script, it is one line of JSON
 
 The result is on the standard output, and the warnings are on the error output. The JSON is one line of ASCII: an accent
 is written as `\u00e9`, which any JSON parser turns back into the character. A result has `ok`, `durationMs`, the
-`target` when there is one, and either `data` or `error`:
+`target` when there is one, or the serial number of the phone that has a problem, and either `data` or `error`:
 
 ```console
 $ cdphone eval "missing.thing" -t local --json
-{"ok":false,"target":"local:default","durationMs":2,"error":{"code":"page_exception","message":"Uncaught ReferenceError: missing is not defined","hint":"Fix the script error reported by the page. \"cdphone console\" shows what the page logged.","retryable":false,"details":{"text":"Uncaught ReferenceError: missing is not defined\n    at <anonymous>:1:1","line":1}}}
+{"ok":false,"target":"local:default","durationMs":2,"error":{"code":"page_exception","message":"Uncaught ReferenceError: missing is not defined","hint":"Check the expression, and what it uses in the page. A shell can change the quotes, the slashes and the dollar signs: write the strings with single quotes, or put the code in a file and use --file.","retryable":false,"details":{"text":"Uncaught ReferenceError: missing is not defined\n    at <anonymous>:1:1","line":1}}}
 ```
 
 `hint` says what to do. `retryable` is true when the same command may succeed a little later.
@@ -149,17 +151,17 @@ $ cdphone eval "missing.thing" -t local --json
 | Exit code | Meaning | `error.code` |
 |---|---|---|
 | 0 | Success | |
-| 1 | A check ran to its end and failed. No command does this yet. | `trial_failed` |
 | 2 | Wrong command, option or configuration | `bad_usage`, `config_invalid` |
-| 3 | The PC is not ready | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
+| 3 | The computer is not ready | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
 | 4 | The device or its browser cannot be used | `no_device`, `device_unauthorized`, `device_offline`, `device_locked`, `device_port_unavailable`, `browser_not_running`, `target_not_found`, `target_ambiguous` |
 | 5 | Out of time | `timeout` |
-| 6 | Error in the page. No command gives `webgl_context_lost` yet. | `page_exception`, `page_crashed`, `navigation_failed`, `webgl_context_lost` |
+| 6 | Error in the page | `page_exception`, `page_crashed`, `navigation_failed` |
 | 7 | This target cannot do that | `unsupported_on_target` |
 | 70 | Bug in cdphone | `internal` |
 
-`doctor` gives its list of checks in `data.checks` and ends with 3 if the first problem is on the PC, 4 if it is on the
-phone or in the page, 0 if there is none. A check has found a problem when its `ok` and its `skipped` are both `false`.
+`doctor` gives its list of checks in `data.checks` and ends with 3 if the first problem is on the computer, 4 if it is
+on the phone or in the page, 0 if there is none. A check has found a problem when its `ok` and its `skipped` are both
+`false`.
 
 A page that the server answers with an error, such as 404, has loaded all the same: `open` succeeds, gives the number in
 `data.status`, and writes a warning.
@@ -171,7 +173,7 @@ the first message of the page had already been read, and the page had then writt
 
 ```console
 $ cdphone devices --json
-{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This PC","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic","thermal":false},"gatewayPort":9322}]}}
+{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This computer","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic"},"gatewayPort":9322}]}}
 
 $ cdphone open examples/pages/scene.html --wait -t local --json
 {"ok":true,"target":"local:default","durationMs":512,"data":{"url":"http://localhost:4780/scene.html","status":200}}
@@ -188,7 +190,7 @@ $ cdphone console --since 2 -t local --json
 
 | Command | Fields of `data` |
 |---|---|
-| `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the PC, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
+| `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the computer, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
 | `down` | `wasRunning`, and `warnings` if it was: a list of what could not be cleaned up, such as the settings of a phone that is gone. |
 | `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
 | `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Also `targets`. |
@@ -214,9 +216,9 @@ $ cdphone console --since 2 -t local --json
   from 1 each time the service starts. With `--current-tab`, each tab has numbers of its own, which are far from those
   of the others, and a number that no tab has given is refused.
 - In `info`, `device` has `name`, `manufacturer`, `model`, `androidVersion`, `sdk`, `soc`, `hardware`, `gles`, `density`
-  and `size` for a phone, and `os`, `release`, `arch` and `cpu` for the PC. The name is the model when the phone has no
-  other. `page` has `userAgent`, `devicePixelRatio`, `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`, which
-  comes [from the page itself](page-hooks.md). `webgl2.supported` tells whether WebGL2 works. If so,
+  and `size` for a phone, and `os`, `release`, `arch` and `cpu` for the computer. The name is the model when the phone
+  has no other. `page` has `userAgent`, `devicePixelRatio`, `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`,
+  which comes [from the page itself](page-hooks.md). `webgl2.supported` tells whether WebGL2 works. If so,
   `webgl2.unmaskedRenderer` names what draws the page, next to its `version`, its `maxTextureSize`, its `extensions` and
   the `precision` of its shaders.
 

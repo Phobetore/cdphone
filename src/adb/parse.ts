@@ -31,7 +31,9 @@ export function parseDevtoolsInodes(procNetUnix: string): Map<string, string> {
   return new Map([...procNetUnix.matchAll(DEVTOOLS_ROW)].map(([, inode = '', name = '']) => [name, inode]));
 }
 
-/** Where each port of the phone leads, such as "tcp:4780" for that port of this PC. Reads "adb reverse --list". */
+/**
+ * Where each port of the phone leads, such as "tcp:4780" for that port of this computer. Reads "adb reverse --list".
+ */
 export function parseReverses(list: string): Map<number, string> {
   // The first word stands for the connection, and depends on the version of Android.
   return new Map([...list.matchAll(/ tcp:(\d+) (\S+)\r?$/gm)].map(([, port, to = '']) => [Number(port), to]));

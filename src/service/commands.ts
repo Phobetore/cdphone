@@ -7,6 +7,7 @@ import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
 import { lockedScreen } from '../drivers/app.js';
 import { browserFor, notOpen } from '../drivers/browsers.js';
+import { placeOf } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import type { Gesture, Limits, PageSession } from '../pages/page-session.js';
@@ -14,7 +15,7 @@ import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
 import { whileShown, type UseOptions } from './front.js';
-import { disconnected, type ListedTarget, type Registry } from './registry.js';
+import type { ListedTarget, Registry } from './registry.js';
 import { waitForTabs } from './tabs.js';
 
 export type Body = Record<string, unknown>;
@@ -23,7 +24,7 @@ export type Body = Record<string, unknown>;
 export interface Call {
   /** Aborted once the client has gone. */
   signal: AbortSignal;
-  /** To be told the target of the command as soon as it is known. */
+  /** To be told the target of the command as soon as it is known, or until then the serial number of its phone. */
   noteTarget(id: string): void;
   /** To tell the user something besides the result, even when the command fails. */
   note(message: string): void;
@@ -42,7 +43,7 @@ export interface CommandContext {
   registry: Registry;
   /** Gives the file server. When there is none, starts it on the given directory, if any. */
   serve(wanted: ToServe | undefined, call: Call): Promise<StaticServer | undefined>;
-  /** Gives the port of this PC that adb has to lead a phone to, for it to reach the server of this one. */
+  /** Gives the port of this computer that adb has to lead a phone to, for it to reach the server of this one. */
   portForPhones(port: number): Promise<number>;
   listTargets(): ListedTarget[];
   pageOf(id: string): CurrentPage;
@@ -84,6 +85,7 @@ const isToServe = (v: unknown): v is ToServe => {
   const { dir, port } = v as Body;
   return isText(dir) && Number.isInteger(port) && Number(port) >= 0 && Number(port) <= LAST_PORT;
 };
+const isEnding = (v: unknown): v is string => isText(v) && /^[?#]/.test(v);
 const isSource = (v: unknown): v is 'page' | 'screen' => v === 'page' || v === 'screen';
 
 const GESTURES: { [K in Gesture['kind']]: Record<string, (v: unknown) => boolean> } = {
@@ -103,7 +105,7 @@ const isGesture = (v: unknown): v is Gesture => {
 
 /** The commands that act on one target. */
 export function createTargetCommands(ctx: CommandContext): Record<string, Command> {
-  const { config: { timeouts }, registry } = ctx;
+  const { config: { timeouts, serve }, registry } = ctx;
 
   return {
     open: async (body, call) => {
@@ -117,7 +119,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           return await page.open(handle, hostPort === undefined ? url : withoutIpv6(url), waitFor, budget);
         } catch (e) {
           const isRelayed = hostPort !== port;
-          throw await explainLocal(toToolError(e), port, isRelayed ? undefined : handle.descriptor.serial);
+          throw await explainLocal(toToolError(e), port, isRelayed ? undefined : handle.descriptor.serial, serve.port);
         }
       });
     },
@@ -190,9 +192,11 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async (work) => {
-        const { page: { gestures }, budget } = work;
-        const ms = 'ms' in gesture ? gesture.ms : 0;
-        await gestures.take(budget, () => onScreen(work, (page, limits) => page.touch(gesture, limits), ms));
+        const { gestures } = work.page;
+        await onScreen(work, (page, { timeoutMs, signal }) => {
+          const share = new Budget('The gesture', timeoutMs, { signal });
+          return gestures.take(share, () => page.touch(gesture, { timeoutMs: share.left, signal }));
+        }, 'ms' in gesture ? gesture.ms : 0);
         return {};
       });
     },
@@ -256,12 +260,13 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const closed = MAY_BE_CLOSED.includes(toToolError(e).code) && registry.closedBrowser(selectorOf(body));
       if (!closed) throw e;
       const { serial, label, slug } = closed;
+      call.noteTarget(slug === undefined ? serial : `${serial}:${slug}`);
       const opening = registry.openBrowser(serial, slug);
       const step = `Opening a browser on ${label}`;
       const { id, name } = await withTimeout(opening, budget.left, step, budget.signal);
+      call.noteTarget(id);
       call.note(`cdphone has opened ${name} on ${label}.`);
       const target = await waitForBrowser(id, `${name} is open on ${label}`, budget);
-      call.noteTarget(id);
       // Its tabs come a little after its port, and the one that cdphone had opened can be among them.
       await waitForTabs(await registry.handle(id), budget).catch(() => {});
       return target;
@@ -300,8 +305,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
   }
 
   /**
-   * On a phone, "localhost" is the phone itself: makes this port of it lead to this PC. Gives the port of this PC where
-   * it leads, or nothing for the browser of this PC.
+   * On a phone, "localhost" is the phone itself: makes this port of it lead to this computer. Gives the port of this
+   * computer where it leads, or nothing for the browser of this computer.
    */
   async function bringPort(handle: TargetHandle, port: number, budget: Budget): Promise<number | undefined> {
     if (!handle.reverse) return undefined;
@@ -335,13 +340,13 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     if (target.driver === 'local') {
       if (code !== 'browser_not_running' || hint !== hintFor(code)) return error;
       return new ToolError(code, message, {
-        hint: 'cdphone starts the browser of this PC again within a few seconds. Run the command again.',
+        hint: 'cdphone starts the browser of this computer again within a few seconds. Run the command again.',
         retryable: true,
       });
     }
     if (!MAY_BE_UNPLUGGED.includes(code)) return error;
     if (!budget.isSpent && await isUnplugged(target, Math.min(CHECK_LIMIT_MS, budget.left))) {
-      return disconnected(target);
+      return registry.disconnected(target.serial);
     }
     try {
       registry.resolve(target.id);
@@ -354,7 +359,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const advice = browserFor(slug)
         ? { hint: 'Run the command again: it also opens the browser of the phone.', retryable: true }
         : { hint: notOpen(serial, slug).hint };
-      return new ToolError(problem.code, `The browser of ${id} closed while the page was opening`, advice);
+      const place = placeOf({ descriptor: target, deviceName: registry.nameOf(serial) });
+      return new ToolError(problem.code, `${place} closed while the page was opening`, advice);
     }
     if (name !== 'open' || code !== 'browser_not_running' || hint !== hintFor(code)) return error;
     // The usual advice is to run this very command.
@@ -414,8 +420,9 @@ async function addressOf(body: Body, call: Call, { cwd, serve }: CommandContext)
   if (url !== undefined) return url;
   if (file === undefined) throw missing('url');
   const wanted = read(body, 'serve', isToServe, 'a directory and a port');
+  const ending = read(body, 'ending', isEnding, 'what follows a path in an address, from "?" or "#"') ?? '';
   const files = await serve(wanted && { ...wanted, dir: resolve(cwd, wanted.dir) }, call);
-  if (files) return files.urlFor(resolve(cwd, file));
+  if (files) return files.urlFor(resolve(cwd, file)) + ending;
   throw new ToolError('bad_usage', `No directory is served, so the target cannot load ${file}`, {
     hint: 'Run "cdphone down", then "cdphone up --serve <dir>" with a directory that contains this file.',
     details: { served: null },
@@ -441,15 +448,25 @@ function withoutIpv6(url: string): string {
 /**
  * The browser only tells that the connection has failed. Through adb, it even looks as if a server had accepted it.
  * "serial" is that of the phone when adb connects to the server itself, because another tool has opened the port.
+ * "filesPort" is where cdphone serves its files, once it has a directory to serve.
  */
-async function explainLocal(error: ToolError, port: number, serial: string | undefined): Promise<ToolError> {
+async function explainLocal(
+  error: ToolError,
+  port: number,
+  serial: string | undefined,
+  filesPort: number,
+): Promise<ToolError> {
   const { code, message, retryable, details } = error;
   if (code !== 'navigation_failed') return error;
   const hosts = await answeringHosts(port);
   if (hosts.length === 0) {
-    return new ToolError(code, `${message}, as nothing answers on port ${port} of this PC`, {
-      hint: 'Start the server that this page comes from, then run the command again. If it is already running, check '
-        + 'the port in the address.',
+    return new ToolError(code, `${message}, as nothing answers on port ${port} of this computer`, {
+      // The address can come from cdphone itself, before it was stopped.
+      hint: port === filesPort
+        ? 'cdphone serves its files on this port, but none yet. Open the file by its path, or run "cdphone down", then '
+          + '"cdphone up --serve <dir>".'
+        : 'Start the server that this page comes from, then run the command again. If it is already running, check '
+          + 'the port in the address.',
       retryable,
       details,
     });

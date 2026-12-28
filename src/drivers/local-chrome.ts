@@ -14,7 +14,9 @@ export interface LaunchedChrome {
   base: string;
   /** Of the browser itself, which the program that was run may only have started. */
   pid: number;
-  /** What the system says of its process. On a busy PC, Windows can leave its port open for a while after its end. */
+  /**
+   * What the system says of its process. On a busy computer, Windows can leave its port open for a while after its end.
+   */
   isRunning(): boolean;
   kill(): Promise<void>;
 }
@@ -51,8 +53,8 @@ const EXIT_LIMIT_MS = 3000;
 const LATE_LIMIT_MS = 5000;
 /** How long the end of a process can take to be known here, once its connections are closed. */
 const NEWS_LIMIT_MS = 1000;
-// Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy PC can
-// take longer than this: the profile then waits for the next sweep.
+// Windows only releases the files of a browser once each of its threads has had a processor to end on. A busy computer
+// can take longer than this: the profile then waits for the next sweep.
 const REMOVE_LIMIT_MS = 15_000;
 const REMOVE_RETRY_MS = 50;
 const SWEEP_LIMIT_MS = 10_000;
@@ -60,7 +62,7 @@ const LOG_LENGTH = 4000;
 const CORE_FILTER = '/proc/self/coredump_filter';
 /** What Chromium writes on Linux before it aborts. */
 const NO_SANDBOX = 'No usable sandbox!';
-const BUSY_HINT = 'if this PC was only busy, run the command again in a minute.';
+const BUSY_HINT = 'if this computer was only busy, run the command again in a minute.';
 const SANDBOX_HINT = 'Some versions of Linux, such as the recent ones of Ubuntu, only allow this to browsers that they '
   + 'know. Install Chrome from the package at https://www.google.com/chrome/, and remove CDPHONE_CHROME and '
   + 'local.chromePath if they name another browser. Or allow this one, as explained at '
@@ -70,18 +72,18 @@ export function findChrome(explicit?: string | null): string {
   if (explicit) {
     if (isFile(explicit)) return explicit;
     throw new ToolError('chrome_not_found', `There is no browser at ${explicit}`, {
-      hint: `Correct this path, or leave it out to use a browser installed on this PC. ${RESTART}`,
+      hint: `Correct this path, or leave it out to use a browser installed on this computer. ${RESTART}`,
     });
   }
   const fromEnv = process.env.CDPHONE_CHROME;
   if (fromEnv) {
     if (isFile(fromEnv)) return fromEnv;
     throw new ToolError('chrome_not_found', `CDPHONE_CHROME is set, but there is no browser at ${fromEnv}`, {
-      hint: `Correct CDPHONE_CHROME, or unset it to use a browser installed on this PC. ${RESTART}`,
+      hint: `Correct CDPHONE_CHROME, or unset it to use a browser installed on this computer. ${RESTART}`,
     });
   }
   const found = usualLocations().find(isFile);
-  if (!found) throw new ToolError('chrome_not_found', 'No Chrome, Edge, Brave or Chromium was found on this PC');
+  if (!found) throw new ToolError('chrome_not_found', 'No Chrome, Edge, Brave or Chromium was found on this computer');
   return found;
 }
 
@@ -204,7 +206,7 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
  * A browser loads its pages through another process, its network service, which it starts again when it ends. The pages
  * asked for in between fail with net::ERR_ABORTED. This can happen just after the port is open: Windows refuses to run
  * this process in its sandbox when the browser is installed in the directory of the user, as those of Playwright are,
- * and on a very busy PC, it can end before it has reached the browser.
+ * and on a very busy computer, it can end before it has reached the browser.
  *
  * Gives the process id of the browser, or undefined if it has not said it or is gone. Never fails: a browser that does
  * not answer in time may still load pages.
@@ -261,9 +263,9 @@ function spawnBrowser({ chromePath, headless, backend, switches = [] }: LaunchOp
 }
 
 /**
- * When a process crashes, Linux can hand its memory to a program such as systemd-coredump or Apport. For a page, this can
- * take more than a minute, and Chrome only learns of the crash afterwards. The program started here, and all those that
- * it starts, keep their memory: only the crash itself is reported.
+ * When a process crashes, Linux can hand its memory to a program such as systemd-coredump or Apport. For a page, this
+ * can take more than a minute, and Chrome only learns of the crash afterwards. The program started here, and all those
+ * that it starts, keep their memory: only the crash itself is reported.
  */
 function withoutCores<T>(start: () => T): T {
   let restore = () => {};
@@ -380,8 +382,8 @@ async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<Outcome> 
 }
 
 /**
- * Ends a browser and the processes that it has started. It gives its own process id over a connection still open, so the
- * id cannot belong to another program.
+ * Ends a browser and the processes that it has started. It gives its own process id over a connection still open, so
+ * the id cannot belong to another program.
  */
 async function killBrowser(client: CdpClient): Promise<void> {
   const pid = await askPid(client);
@@ -411,8 +413,8 @@ async function removeProfile(profile: string): Promise<void> {
 }
 
 /**
- * Tries to remove a profile. When a browser still runs there, Windows refuses from the first file, and the profile stays
- * whole. The address of the browser goes last, for the next sweep to find it.
+ * Tries to remove a profile. When a browser still runs there, Windows refuses from the first file, and the profile
+ * stays whole. The address of the browser goes last, for the next sweep to find it.
  */
 async function isRemoved(profile: string): Promise<boolean> {
   try {

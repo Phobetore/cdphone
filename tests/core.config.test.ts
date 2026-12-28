@@ -28,7 +28,6 @@ test('no file gives the defaults', async () => {
     local: { enabled: true, backends: ['default'], chromePath: null, headless: true },
     android: { enabled: true, adbPath: null, reversePorts: [] },
     aliases: {},
-    trials: { dir: null },
     timeouts: { commandMs: 30000, openMs: 30000, upMs: 20000, adbMs: 10000 },
   });
 });
@@ -67,13 +66,11 @@ test('relative paths resolve from cwd', async () => {
     serve: { dir: 'public/été 1' },
     local: { chromePath: 'browser/chrome' },
     android: { adbPath: '../adb' },
-    trials: { dir: './checks' },
   });
   const c = await loadConfig(tmp);
   assert.equal(c.serve.dir, join(tmp, 'public', 'été 1'));
   assert.equal(c.local.chromePath, join(tmp, 'browser', 'chrome'));
   assert.equal(c.android.adbPath, join(tmp, '..', 'adb'));
-  assert.equal(c.trials.dir, join(tmp, 'checks'));
   assert.equal((await loadConfig(tmp, { serve: { dir: 'other' } })).serve.dir, join(tmp, 'other'));
 });
 
@@ -156,7 +153,6 @@ test('every setting can be written in the file', async () => {
     local: { enabled: false, backends: ['vulkan'], chromePath: resolve(tmp, 'chrome'), headless: false },
     android: { enabled: false, adbPath: resolve(tmp, 'adb'), reversePorts: [3000, 8080] },
     aliases: { phone: 'R5CT1234:chrome' },
-    trials: { dir: resolve(tmp, 'checks') },
     timeouts: { commandMs: 1, openMs: 2, upMs: 3, adbMs: 4 },
   };
   write(full);

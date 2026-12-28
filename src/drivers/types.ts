@@ -3,9 +3,8 @@ import type { ErrorBody } from '../core/errors.js';
 export interface Capabilities {
   cdp: boolean;
   eval: boolean;
-  screenshot: Array<'page' | 'screen' | 'canvas'>;
+  screenshot: Array<'page' | 'screen'>;
   touch: 'real' | 'synthetic' | 'none';
-  thermal: boolean;
 }
 
 export interface DeviceStatus {
@@ -14,7 +13,9 @@ export interface DeviceStatus {
   driver: 'local' | 'android';
   state: 'ready' | 'unauthorized' | 'offline' | 'locked' | 'no_browser' | 'unavailable';
   hint?: string;
-  /** Set when the state is "unavailable", and on a PC that is ready when only some of its browsers could start. */
+  /**
+   * Set when the state is "unavailable", and on a computer that is ready when only some of its browsers could start.
+   */
   error?: ErrorBody;
 }
 
@@ -28,6 +29,8 @@ export interface TargetDescriptor {
 
 export interface TargetHandle {
   readonly descriptor: TargetDescriptor;
+  /** What its phone is called. Absent when the browser runs on this computer. */
+  readonly deviceName?: string;
   /**
    * "http://127.0.0.1:<port>", where the browser answers. Ask again before each connection: a phone that was unplugged
    * can come back on another port.
@@ -37,14 +40,15 @@ export interface TargetHandle {
   /** Whether the screen is locked or off at this moment. It then cannot be captured, and neither can the page. */
   isLocked(): Promise<boolean>;
   /**
-   * Makes a port of the localhost of the device lead to a port of this PC until the driver stops, even if the device is
-   * unplugged in the meantime. Gives the port of this PC where it leads: it has the same number as on the device when
-   * another tool has opened it already. Rejects when the device refuses. Absent when the browser runs on this PC.
+   * Makes a port of the localhost of the device lead to a port of this computer until the driver stops, even if the
+   * device is unplugged in the meantime. Gives the port of this computer where it leads: it has the same number as on
+   * the device when another tool has opened it already. Rejects when the device refuses. Absent when the browser runs
+   * on this computer.
    */
   reverse?(port: number, hostPort: number): Promise<number>;
   /**
    * Brings the application of the browser in front of the others, with the tab that it was showing. Absent when it has
-   * none, as on this PC.
+   * none, as on this computer.
    */
   bringToFront?(): Promise<void>;
   /** Whether this application can be seen on the screen, or undefined when the device does not say. */

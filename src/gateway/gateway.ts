@@ -89,7 +89,9 @@ class Refusal extends Error {
   }
 }
 
-/** Gives a browser a port of this PC that stays the same, where it answers like a Chrome started on this PC. */
+/**
+ * Gives a browser a port of this computer that stays the same, where it answers like a Chrome started on this computer.
+ */
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const webSockets = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
   const upstreams = new Set<WebSocket>();
@@ -443,8 +445,8 @@ function createProxy(
 }
 
 /**
- * Writes each reason to refuse a request once per minute, then how many times it came back. Any site open on this PC
- * can send such requests without end, and the log only starts again with the service.
+ * Writes each reason to refuse a request once per minute, then how many times it came back. Any site open on this
+ * computer can send such requests without end, and the log only starts again with the service.
  */
 function refusalLog(log: (line: string) => void): (what: string, refusal: HttpAnswer) => void {
   const counts = new Map<string, number>();
@@ -570,12 +572,12 @@ function pagesAt(tabs: CdpTargetInfo[], address: string): CdpTargetInfo[] {
 
 /**
  * Chrome refuses web pages by the headers of their requests, but here it only sees those of the gateway. Without the
- * same checks, any web site open on this PC could drive the phone.
+ * same checks, any web site open on this computer could drive the phone.
  */
 function checkOrigin({ headers }: IncomingMessage, port: number): void {
   const { host = '', origin, 'sec-fetch-site': site } = headers;
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  // A web site can make its own name lead to this PC.
+  // A web site can make its own name lead to this computer.
   if (!hosts.includes(host.toLowerCase())) forbid(`the Host header must be ${hosts.join(' or ')}`);
   if (origin !== undefined && !origin.startsWith('devtools://')) forbid('the Origin header shows a web page');
   if (site !== undefined && site !== 'none' && site !== 'same-origin') {

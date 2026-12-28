@@ -158,7 +158,7 @@ export async function runTrial(
   const expression = toExpression(trial.source, trial.file, validateParams(trial.meta, params));
   const { value } = await page.evaluate(expression, limits);
   if (value === null) {
-    throw new ToolError('trial_failed', `The trial "${trial.meta.name}" returned no result`, {
+    throw new ToolError('internal', `The trial "${trial.meta.name}" returned no result`, {
       hint: 'Its default function must return an object with a "result" property that holds JSON data.',
     });
   }

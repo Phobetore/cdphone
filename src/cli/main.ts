@@ -13,7 +13,7 @@ import { down, up } from './lifecycle.js';
 import { exitCodeOf, toJson } from './output.js';
 import { paragraph } from './ui/layout.js';
 import { createStyle, lookOf } from './ui/style.js';
-import { printable, screenWords } from './ui/text.js';
+import { printable } from './ui/text.js';
 import { createWait } from './ui/wait.js';
 
 const RESULT_LOST = 3;
@@ -99,7 +99,7 @@ function isOnBuildServer(ci = ''): boolean {
 /** Writes on the error output, which can be a terminal even when the result goes elsewhere. */
 function tell(message: string, kind?: 'warning' | 'error'): void {
   wait.stop();
-  const text = stderr.isTTY ? printable(screenWords(message)) : message;
+  const text = stderr.isTTY ? printable(message) : message;
   if (!canWait) {
     stderr.write(`${kind ? `${kind}: ` : ''}${text}\n`);
     return;

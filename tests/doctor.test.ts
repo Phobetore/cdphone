@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../src/adb/adb.js';
 import { activateTarget, closeTarget, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
@@ -59,7 +59,7 @@ interface Setting extends Partial<Omit<DoctorContext, 'config'>> { config?: Deep
 /** The ports of the targets of a test are often invented, and could be those of another browser of this computer. */
 const noTab = async (): Promise<never> => { throw new Error('this test has no browser'); };
 
-/** Runs the checks. Node stands for the browser of this PC, which only has to be a file here. */
+/** Runs the checks. Node stands for the browser of this computer, which only has to be a file here. */
 async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}, ...setting }: Setting = {}) {
   const { exec } = new FakeAdb(phones);
   const settings = {
@@ -78,9 +78,11 @@ async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}
 }
 
 const withoutService = (t: TestContext) => setEnv(t, { CDPHONE_HOME: tempDir(t) });
+// The checks make sure that this directory can be written, which must not be tried on that of the user.
+process.env.CDPHONE_HOME = tempDir({ after });
 
 const ready = (serial = SERIAL): DeviceStatus => ({ serial, label: serial, driver: 'android', state: 'ready' });
-const PC: DeviceStatus = { serial: 'local', label: 'This PC', driver: 'local', state: 'ready' };
+const PC: DeviceStatus = { serial: 'local', label: 'This computer', driver: 'local', state: 'ready' };
 const targetOf = (id: string, gatewayPort: number | null = 9222) => ({
   id, serial: id.slice(0, id.indexOf(':')), driver: id.startsWith('local:') ? 'local' : 'android', gatewayPort,
   browser: { slug: 'chrome', name: 'Chrome', version: '140.0' },
@@ -207,7 +209,7 @@ test('everything fine → all ok, exit 0', async (t) => {
     ['adb', '35.0.2'],
     ['devices', `${NAME} (${SERIAL})`],
     ['browsers', 'chrome_devtools_remote'],
-    // Several browsers can be installed on a PC, and which one is used is not obvious.
+    // Several browsers can be installed on a computer, and which one is used is not obvious.
     ['browsers', process.execPath],
     ['service', String(process.pid)],
     ['ports', `${PLACE} has port ${gatewayPort}`],
@@ -253,7 +255,7 @@ test('adb missing → adb red with the install command, later device checks skip
   const { red, skipped, exitCode, of } = await examine({}, { adb: null, call });
   assert.deepEqual([red, exitCode], [['adb'], 3]);
   assert.deepEqual(skipped, [...PHONE_IDS.slice(1), ...PAGE_IDS]);
-  assert.match(of('adb').hint ?? '', /(winget install|brew install|apt install).*--target local\./);
+  assert.match(of('adb').hint ?? '', /(winget install|brew install|apt install).*"cdphone doctor -t local"\./);
   assert.match(of('devices').detail, /adb/);
 
   const adbPath = join('tools', 'adb.exe');
@@ -267,10 +269,10 @@ test('no phone → devices red', async () => {
   assert.deepEqual(skipped, [...PHONE_IDS.slice(2), 'ports', ...PAGE_IDS]);
   assert.match(of('devices').hint ?? '', /data cable.*USB debugging/);
   assert.equal(/USB driver/.test(of('devices').hint ?? ''), process.platform === 'win32');
-  assert.match(of('devices').hint ?? '', /--target local\./);
+  assert.match(of('devices').hint ?? '', /-t local"\./);
   for (const [local, target] of [
-    [{ backends: ['swiftshader'] }, /--target local\./], [{ backends: [] }, /^(?!.*--target)/],
-    [{ enabled: false }, /^(?!.*--target)/],
+    [{ backends: ['swiftshader'] }, /-t local"\./], [{ backends: [] }, /^(?!.*-t local)/],
+    [{ enabled: false }, /^(?!.*-t local)/],
   ] as const) {
     const other = await examine({}, { ...fakeService({ devices: [[PC]] }), config: { local: { ...local } as {} } });
     assert.match(other.of('devices').hint ?? '', target);
@@ -375,13 +377,14 @@ test('no browser to open → browsers red', async () => {
 });
 
 test('a phone that is unplugged during the checks → red, whatever adb says', async () => {
-  for (const [id, shell] of [
-    ['screen', { 'dumpsys window': '' }],
-    ['browsers', { 'cat /proc/net/unix': '' }],
-    ['browsers', { 'cat /proc/net/unix': new Error(`adb: device '${SERIAL}' not found`) }],
+  for (const [id, shell, problem] of [
+    ['screen', { 'dumpsys window': '' }, `The phone ${NAME} did not say whether it is locked`],
+    ['browsers', { 'cat /proc/net/unix': '' }, `The phone ${NAME} is no longer connected`],
+    ['browsers', { 'cat /proc/net/unix': new Error(`adb: device '${SERIAL}' not found`) }, 'not found'],
   ] as const) {
     const { red, of } = await examine({ [SERIAL]: { ...FINE, shell } }, fakeService());
     assert.deepEqual(red, [id]);
+    assert.ok(of(id).detail.includes(problem), of(id).detail);
     assert.match(of(id).hint ?? '', /plug it back in/);
   }
 });
@@ -403,7 +406,7 @@ test('a service that is not started yet is no problem, and what needs it is not 
   assert.match(locked.of('page_eval').detail, /"screen"/);
 });
 
-test('without a service, a browser of this PC that is missing is red when it is needed', async (t) => {
+test('without a service, a browser of this computer that is missing is red when it is needed', async (t) => {
   withoutService(t);
   const config = { local: { enabled: true, chromePath: join(import.meta.dirname, 'no-browser-here') } };
   const pc = await examine({}, { config, target: 'local' });
@@ -411,6 +414,19 @@ test('without a service, a browser of this PC that is missing is red when it is 
   assert.match(pc.of('page_eval').hint ?? '', /Correct this path/);
   assert.deepEqual((await examine({ [SERIAL]: FINE }, { config })).red, []);
   assert.deepEqual((await examine({}, { target: 'local' })).red, []);
+});
+
+test('a service that could not write its state → service red, with the directory to correct', async (t) => {
+  const file = join(tempDir(t), 'file');
+  writeFileSync(file, '');
+  // The second one does not exist, and cannot be created.
+  for (const home of [file, join(file, 'home')]) {
+    setEnv(t, { CDPHONE_HOME: home });
+    const { red, exitCode, of } = await examine({ [SERIAL]: FINE });
+    assert.deepEqual([red, exitCode, of('service').code], [['service'], 3, 'config_invalid']);
+    assert.ok(of('service').detail.startsWith(`Cannot write to ${home}: `), of('service').detail);
+    assert.match(of('service').hint ?? '', /set CDPHONE_HOME to another directory/);
+  }
 });
 
 test('a service that does not answer → service red', async () => {
@@ -593,7 +609,7 @@ test('a WebView open next to the browser of a phone is only checked when it is n
       };
       const { ok: passed, exitCode, of } = await examine({}, setting);
       assert.deepEqual([passed, exitCode], [IDS, 0]);
-      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PLACE}\\. .*--target.*${WEBVIEW}`));
+      assert.match(of('page_eval').detail, new RegExp(`gave 2 in ${PLACE}\\. .*Use -t.*${WEBVIEW}`));
       assert.ok(!of('serve_reachable').detail.includes(WEBVIEW), of('serve_reachable').detail);
 
       const named = await examine({}, { ...setting, target: WEBVIEW });
@@ -685,7 +701,7 @@ test('a browser that never answers is told, even when a WebView of its phone can
 
 test('one browser that reaches the served directory is enough for its phone', async () => {
   const [brave, other] = [`${SERIAL}:brave`, `${OTHER}:chrome`];
-  const refusal = 'The phone cannot reach port 4780 of this PC: it is taken.';
+  const refusal = 'The phone cannot reach port 4780 of this computer: it is taken.';
   const examineWithout = async (...lost: string[]) => {
     const loaded: string[] = [];
     const service = fakeService({
@@ -715,7 +731,7 @@ test('one browser that reaches the served directory is enough for its phone', as
   assert.ok(none.hint?.startsWith(`${refusal} Unplug the phone`), none.hint);
 });
 
-test('without the phones, or for a target of this PC, the page checks use its browser', async () => {
+test('without the phones, or for a target of this computer, the page checks use its browser', async () => {
   const android = { enabled: false, adbPath: null };
   for (const [setting, evaluated] of [
     [{ config: { android, local: { enabled: true, backends: ['default', 'vulkan'] } } },
@@ -737,7 +753,7 @@ test('without the phones, or for a target of this PC, the page checks use its br
   }
 });
 
-test('every browser of this PC in the configuration is checked, even one that could not start', async () => {
+test('every browser of this computer in the configuration is checked, even one that could not start', async () => {
   const problem = new ToolError('timeout', 'vulkan did not open its port', { hint: 'Leave it out.' });
   const devices = [[{ ...PC, hint: problem.hint, error: problem.toBody() }]];
   const service = fakeService({
@@ -783,12 +799,12 @@ test('a port of android.reversePorts without any server is told, and nothing is 
   };
   const { ok: isOk, detail } = await portsWith([taken, silent[0]!]);
   assert.equal(isOk, true);
-  assert.ok(detail.startsWith(`${PLACE} has port 9222. Nothing answers on port ${silent[0]} of this PC`), detail);
+  assert.ok(detail.startsWith(`${PLACE} has port 9222. Nothing answers on port ${silent[0]} of this computer`), detail);
   assert.match(detail, /android\.reversePorts/);
   assert.match((await portsWith(silent)).detail, new RegExp(`Nothing answers on ports ${silent.join(', ')} of this`));
 
   assert.doesNotMatch((await portsWith([taken])).detail, /Nothing answers/);
-  // The browser of this PC does not need them.
+  // The browser of this computer does not need them.
   const pc = fakeService({ devices: [[PC]], targets: [targetOf('local:default')] });
   assert.doesNotMatch((await portsWith(silent, { ...pc, target: 'local' })).detail, /Nothing answers/);
 });
@@ -821,14 +837,14 @@ test('a server on ::1 only, behind an adb reverse set by hand: doctor says how t
   assert.deepEqual([isOk, hint], [true, undefined]);
   // Elsewhere, adb also tries ::1.
   if (process.platform !== 'win32') return assert.doesNotMatch(detail, /::1/);
-  const problem = `. On ${NAME} (${SERIAL}), the server on port ${port} of this PC only listens on ::1, `;
+  const problem = `. On ${NAME} (${SERIAL}), the server on port ${port} of this computer only listens on ::1, `;
   assert.ok(detail.includes(problem), detail);
   assert.ok(detail.includes(`Run "adb -s ${SERIAL} reverse --remove tcp:${port}"`), detail);
   assert.match(detail, /start the server on 127\.0\.0\.1/);
   assert.ok(!detail.includes(`-s ${OTHER}`), detail);
 });
 
-test('a browser of this PC that is missing is told, and is only red when it is needed', async () => {
+test('a browser of this computer that is missing is told, and is only red when it is needed', async () => {
   const chromePath = join(import.meta.dirname, 'no-browser-here');
   const problem = new ToolError('chrome_not_found', `There is no browser at ${chromePath}`);
   const devices = [[{ ...PC, state: 'unavailable', error: problem.toBody() }, ready()] as DeviceStatus[]];
@@ -839,7 +855,7 @@ test('a browser of this PC that is missing is told, and is only red when it is n
 
   const service = fakeService({ devices, targets: [], evaluate: () => { throw problem; } });
   const pc = await examine({}, { ...service, config, target: 'local:default' });
-  // Its problem is on the PC, as for any other command.
+  // Its problem is on the computer, as for any other command.
   assert.deepEqual([pc.red, pc.exitCode, pc.of('page_eval').code], [['page_eval'], 3, 'chrome_not_found']);
   assert.match(pc.of('page_eval').hint ?? '', /CDPHONE_CHROME/);
 
@@ -947,7 +963,7 @@ test('a phone that takes a second to be examined is waited for, even with a shor
 });
 
 test('a problem that will not go away by itself is told at once', async () => {
-  const error = new ToolError('adb_not_found', 'adb was not found on this PC');
+  const error = new ToolError('adb_not_found', 'adb was not found on this computer');
   const service = fakeService({
     devices: [[{ ...ready('android'), state: 'unavailable', error: error.toBody() }]],
     targets: [],
@@ -1010,7 +1026,7 @@ test('the served directory cannot be reached → serve_reachable red', async (t)
   if (!chrome) return;
   const { checkSame } = await openTabs(t, chrome.base);
   const stranger = await serve(t, { '/__cdphone/ping': 'something else' });
-  const refusal = `The phone cannot reach port 4780 of this PC: it is taken.`;
+  const refusal = `The phone cannot reach port 4780 of this computer: it is taken.`;
   for (const [port, message, hint] of [
     [await freePort(), /ERR_CONNECTION_REFUSED/, /plug it back in/],
     [Number(new URL(stranger).port), /[Aa]nother program/, /serve\.port/],
@@ -1097,7 +1113,7 @@ test('cli: doctor --json prints data.checks and exits with doctorExitCode', asyn
   if (!chromeOrSkip(t)) return;
   const early = await check('-t', 'local');
   assert.deepEqual([early.red, early.code], [[], 0]);
-  assert.equal(existsSync(home), false, 'doctor does not start the service');
+  assert.deepEqual(readdirSync(home), [], 'doctor does not start the service');
 
   mkdirSync(join(dir, 'site'));
   await call('up', '--serve', 'site');

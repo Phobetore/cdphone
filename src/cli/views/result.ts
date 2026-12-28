@@ -9,7 +9,7 @@ import type { ListedTarget } from '../../service/registry.js';
 import type { ServiceStatus } from '../../service/server.js';
 import { advice, headline, paragraph } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
-import { cutMiddle, onOneLine, printable, printableColours, screenWords, widthOf } from '../ui/text.js';
+import { cutMiddle, onOneLine, printable, printableColours, widthOf } from '../ui/text.js';
 import { entryLines } from './console.js';
 import { deviceLines } from './devices.js';
 import { infoLines, type Info } from './info.js';
@@ -80,9 +80,7 @@ export function resultText(command: string, env: Envelope<unknown>, details: Det
 
 function errorLines({ message, code, hint }: ErrorBody, style: Style): string[] {
   const { columns, red, dim, signs } = style;
-  // This message is that of the page.
-  const text = code === 'page_exception' ? message : screenWords(message);
-  const [first = '', ...others] = printable(text).trim().split('\n');
+  const [first = '', ...others] = printable(message).trim().split('\n');
   const lines = paragraph(first, columns, 2);
   const last = lines.length - 1;
   // Before the details that some messages have on other lines.
@@ -92,7 +90,7 @@ function errorLines({ message, code, hint }: ErrorBody, style: Style): string[] 
     `${red(signs.fail)} ${lines[0]!.trimStart()}`,
     ...lines.slice(1),
     ...others.flatMap((line) => paragraph(line, columns, 2)),
-    ...advice(printable(screenWords(hint)), style, 2),
+    ...advice(printable(hint), style, 2),
   ];
 }
 

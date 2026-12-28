@@ -48,7 +48,7 @@ async function start(t: TestContext, browser: string | TargetHandle['cdpBase'], 
       driver: 'android',
       serial: 'phone',
       browser: { slug: 'chrome', name: 'Chrome', version: '1' },
-      capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real', thermal: false },
+      capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real' },
     },
     cdpBase: typeof browser === 'string' ? async () => browser : browser,
     wake: async () => {},
@@ -710,7 +710,7 @@ test('a connection on which nothing is asked is closed without a word in the log
   assert.match(lines[0]!, /status 408/);
 });
 
-test('a web page open on this PC cannot use the gateway', async (t) => {
+test('a web page open on this computer cannot use the gateway', async (t) => {
   const page = await realPage(t);
   if (!page) return;
   let reached = 0;

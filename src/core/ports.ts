@@ -36,7 +36,7 @@ export async function firstFreePort(from: number): Promise<number> {
   throw new ToolError('port_in_use', `No port is free from ${from} to ${LAST_PORT}`);
 }
 
-/** Opens a server to this PC only, and returns its port. Port 0 lets the system choose a free one. */
+/** Opens a server to this computer only, and returns its port. Port 0 lets the system choose a free one. */
 export async function listenOnLocalhost(server: Server, port: number): Promise<number> {
   if (port !== 0 && await isTaken(port)) throw inUse(port);
   try {

@@ -291,7 +291,7 @@ test('an error in a trial gives its line, even when the exports take several lin
   }
 });
 
-test('a trial that returns no result property → trial_failed', async (t) => {
+test('a trial that returns no result property → internal', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;
   const run = async (returned: string) => {
@@ -303,7 +303,7 @@ test('a trial that returns no result property → trial_failed', async (t) => {
   ]) {
     await assert.rejects(
       run(returned),
-      (e) => failsWith('trial_failed', /"temporary"/)(e) && /"result"/.test((e as ToolError).hint),
+      (e) => failsWith('internal', /"temporary"/)(e) && /"result"/.test((e as ToolError).hint),
       returned,
     );
   }
@@ -393,7 +393,7 @@ test('core.page-info reports webgl2 with a renderer string and an extensions arr
 test('core.page-info asks for the precision of each shader type and of each float type', async (t) => {
   const opened = await openWebglPage(t);
   if (!opened) return;
-  // A graphics card of a PC gives the same answer to the four questions.
+  // A graphics card of a computer gives the same answer to the four questions.
   await opened.valueOf(`WebGL2RenderingContext.prototype.getShaderPrecisionFormat = (shader, float) => ({
     rangeMin: shader, rangeMax: float, precision: 10,
   }); 0`);

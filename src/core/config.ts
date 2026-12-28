@@ -13,7 +13,6 @@ export interface Config {
   local: { enabled: boolean; backends: string[]; chromePath: string | null; headless: boolean };
   android: { enabled: boolean; adbPath: string | null; reversePorts: number[] };
   aliases: Record<string, string>;
-  trials: { dir: string | null };
   timeouts: { commandMs: number; openMs: number; upMs: number; adbMs: number };
 }
 
@@ -28,7 +27,6 @@ export const DEFAULTS: Config = {
   local: { enabled: true, backends: ['default'], chromePath: null, headless: true },
   android: { enabled: true, adbPath: null, reversePorts: [] },
   aliases: {},
-  trials: { dir: null },
   timeouts: { commandMs: 30_000, openMs: 30_000, upMs: 20_000, adbMs: 10_000 },
 };
 
@@ -83,7 +81,6 @@ const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
       accepts: (v) => Array.isArray(v) && v.every(integerFrom(1, 65_535)),
     },
   },
-  trials: { dir: path },
   timeouts: { commandMs: milliseconds, openMs: milliseconds, upMs: milliseconds, adbMs: milliseconds },
 };
 
@@ -99,14 +96,12 @@ export async function loadConfig(cwd: string, overrides: DeepPartial<Config> = {
   const serve = pick('serve');
   const local = pick('local');
   const android = pick('android');
-  const trials = pick('trials');
   return {
     serve: { ...serve, dir: fromCwd(serve.dir) },
     gateway: pick('gateway'),
     local: { ...local, chromePath: fromCwd(local.chromePath) },
     android: { ...android, adbPath: fromCwd(android.adbPath) },
     aliases: pick('aliases'),
-    trials: { ...trials, dir: fromCwd(trials.dir) },
     timeouts: pick('timeouts'),
   };
 }

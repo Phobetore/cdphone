@@ -132,7 +132,7 @@ test('once the page has crashed, a browser that no longer answers is told in its
 
 test('a page that is closed during a command is told as such, and not as a lost connection', async (t) => {
   const evaluate = (session: PageSession) => session.evaluate('1', { timeoutMs: 5000 });
-  const gone = /^The page opened on E:\S+ is no longer there$/;
+  const gone = /^The page opened in E:\S+ is no longer there$/;
   const lost = /: the connection to the page is closed/;
   for (const [id, end, method, message, hint] of [
     ['E:chrome', 'closed', 'Page.bringToFront', gone, /^(?!.*application).*"cdphone open/],

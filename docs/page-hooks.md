@@ -1,20 +1,18 @@
 # Page hooks
 
 A page can expose an object named `window.__cdphone` to tell cdphone when it is ready and what state it is in. The
-object is optional, and so is each of its functions: cdphone works with any page, and uses the hooks it finds.
+object is optional, and so is each of its members: cdphone works with any page, and uses the hooks it finds.
 
 This is version 1 of the contract:
 
 ```ts
 window.__cdphone = {
-  ready: Promise<void>,
+  ready?: Promise<void>,
   diagnostics?(): Promise<object>,
-  renderState?(name: string, params: object): Promise<void>,
-  setShader?(scene: string, source: string): Promise<object>,
 };
 ```
 
-The functions are methods of the object, so they can use `this`.
+`diagnostics` is a method of the object, so it can use `this`.
 
 ## ready
 
@@ -35,19 +33,6 @@ page has no such function.
 
 If the function throws, or if its promise rejects, `cdphone info` fails with `page_exception` and the message of the
 error.
-
-## renderState
-
-Draws the state `name` of a scene with the given parameters, and resolves once the frame is complete. The page decides
-which names and parameters exist.
-
-cdphone does not call this function yet.
-
-## setShader
-
-Replaces the fragment shader of `scene` with `source`, and resolves with the outcome of the compilation.
-
-cdphone does not call this function yet.
 
 ## Example
 

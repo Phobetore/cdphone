@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, extname, join, parse, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
-import { ToolError, toToolError } from '../core/errors.js';
+import { hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
 import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
@@ -64,19 +64,22 @@ export async function runOnService(
   const ask = connect(command, flags, config, budget, out, activity);
   out.wait(activity);
   switch (command) {
-    case 'open':
-      return isFile(first)
-        ? openFile(resolve(first), config, flags, budget, argv, (place, limitMs) => (
+    case 'open': {
+      const page = fileIn(first);
+      return page
+        ? openFile(page, config, flags, budget, argv, (place, limitMs) => (
           open(place, flags, <T>(body?: object) => ask<T>(body, limitMs), out)
         ))
         : open({ url: checkAddress(first, out) }, flags, ask, out);
-    case 'eval':
-      return ask({
-        expression: flags.file === undefined ? first : await readScript(flags.file),
-        awaitPromise: !flags.noAwait,
-      });
+    }
+    case 'eval': {
+      const { file } = flags;
+      const expression = file === undefined ? first : await readScript(file);
+      const answer = await ask({ expression, awaitPromise: !flags.noAwait });
+      return answer.ok ? answer : { ...answer, error: aboutScript(answer.error, file !== undefined) };
+    }
     case 'shot':
-      return shot(flags, ask);
+      return shot(flags, ask, out);
     case 'console':
       return flags.follow ? follow(flags, ask, out) : ask({ since: flags.since });
     case 'touch':
@@ -138,8 +141,21 @@ function timeLeft(budget: Budget, { timeoutMs }: Flags): number {
   return budget.isSpent ? 1 : budget.left;
 }
 
+/** A file, with what follows its path in the address of its page, such as "?debug=1#top". */
+interface PageFile { file: string; ending?: string }
+
 /** With a file, "serve" is what to serve when nothing is yet. */
-type Place = { file: string; serve?: Config['serve'] } | { url: string };
+type Place = (PageFile & { serve?: Config['serve'] }) | { url: string };
+
+/** The file that somebody wants to open, if this is one. Its own name can hold these characters too. */
+function fileIn(text: string): PageFile | undefined {
+  if (isFile(text)) return { file: resolve(text) };
+  for (const { index } of text.matchAll(/[?#]/g)) {
+    const path = text.slice(0, index);
+    if (isFile(path)) return { file: resolve(path), ending: text.slice(index) };
+  }
+  return undefined;
+}
 
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
   const { note, ...answer } = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
@@ -156,7 +172,7 @@ async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Outpu
  * else that of the file, unless this would let other programs read far more than the user has in mind.
  */
 async function openFile(
-  file: string,
+  { file, ending }: PageFile,
   config: Config,
   flags: Flags,
   budget: Budget,
@@ -172,7 +188,8 @@ async function openFile(
       hint: adviseToServe(file, config, argv),
     });
   }
-  const answer = await send(serve.dir === null ? { file } : { file, serve }, timeLeft(budget, flags));
+  const page = { file, ending };
+  const answer = await send(serve.dir === null ? page : { ...page, serve }, timeLeft(budget, flags));
   if (answer.ok || !isNotServed(answer.error.details)) return answer;
   const look = new Budget('Looking at the service', Math.min(HINT_LIMIT_MS, timeLeft(budget, flags)));
   // It has just answered: when it does not say what it leaves out, only this is missing from the hint.
@@ -235,14 +252,46 @@ async function readScript(path: string): Promise<string> {
   }
 }
 
-async function shot({ out, source }: Flags, ask: Ask): Promise<Envelope<unknown>> {
+/** What to say of an error in the code that somebody has typed, instead of an advice about the script of the page. */
+function aboutScript(error: ErrorBody, isFromFile: boolean): ErrorBody {
+  if (error.code !== 'page_exception' || error.hint !== hintFor(error.code)) return error;
+  if (/\bawait is only valid\b/.test(error.message)) {
+    return {
+      ...error,
+      hint: 'Leave out "await": cdphone waits for the result of a promise. Or put the code in an async function: '
+        + '(async () => { ... })()',
+    };
+  }
+  const what = `Check the ${isFromFile ? 'script' : 'expression'}, and what it uses in the page.`;
+  if (isFromFile) return { ...error, hint: what };
+  return {
+    ...error,
+    hint: `${what} A shell can change the quotes, the slashes and the dollar signs: write the strings with single `
+      + 'quotes, or put the code in a file and use --file.',
+  };
+}
+
+async function shot({ out: file, source }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
+  if (file !== undefined && process.platform === 'win32' && hasStream(resolve(file))) {
+    throw new ToolError('bad_usage', `Windows allows no colon in the name of a file: ${file}`, {
+      hint: 'Give another name with --out.',
+    });
+  }
   const answer = await ask<{ pngBase64: string; width: number; height: number; name?: string }>({ source });
   if (!answer.ok) return answer;
   // A service that has run since an earlier version does not give the name.
   const { data: { pngBase64, width, height, name }, target = 'page' } = answer;
   const image = Buffer.from(pngBase64, 'base64');
-  const path = await saveImage(image, name ?? target, out);
+  const path = await saveImage(image, name ?? target, file);
+  if (file !== undefined && !['', '.png'].includes(extname(file).toLowerCase())) {
+    out.warn(`${file} is a PNG image, whatever its name`);
+  }
   return { ...answer, data: { path, width, height, bytes: image.length } };
+}
+
+/** Windows would write in a hidden part of the file named before the colon, and succeed. */
+function hasStream(path: string): boolean {
+  return path.slice(parse(path).root.length).includes(':');
 }
 
 async function saveImage(image: Buffer, subject: string, out: string | undefined): Promise<string> {

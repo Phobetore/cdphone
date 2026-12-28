@@ -301,8 +301,8 @@ test('findChrome looks for Chrome, then Edge, Brave and Chromium', {
 });
 
 /**
- * Checks that a launch fails like this, then waits for the end of the work that it leaves. Gives the time that the error
- * has taken.
+ * Checks that a launch fails like this, then waits for the end of the work that it leaves. Gives the time that the
+ * error has taken.
  */
 async function launchFails(
   opts: Pick<LaunchOptions, 'chromePath' | 'profileRoot'> & Partial<LaunchOptions>,
@@ -349,7 +349,7 @@ test('a program that ends well without any browser is only given up at the end o
   const elapsedMs = await launchFails(
     { chromePath: 'program', timeoutMs: 3000, profileRoot },
     (e) => failsWith('chrome_not_found', /exit code 0, and no browser answered .* 3000 ms$/)(e)
-      && /the browser itself.*this PC was only busy/.test((e as ToolError).hint),
+      && /the browser itself.*this computer was only busy/.test((e as ToolError).hint),
   );
   assert.ok(elapsedMs >= 3000 && elapsedMs < 7000, `${elapsedMs} ms`);
   assert.deepEqual(readdirSync(profileRoot), []);

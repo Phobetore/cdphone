@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { isFile } from '../core/files.js';
@@ -17,16 +18,22 @@ const SERVER_LIMIT_MS = 3000;
 /** It can still be busy for a moment, and what adb does without it opens the port to every network of the phone. */
 const SERVER_ATTEMPTS = 2;
 const COMMAND_LENGTH = 200;
+/** Where Android Studio installs the SDK, in the home directory. It sets no variable that tells it. */
+const SDK_AT_HOME: { [platform in NodeJS.Platform]?: string[] } = {
+  darwin: ['Library', 'Android', 'sdk'], linux: ['Android', 'Sdk'],
+};
 
 /** The path of adb, or null. A path given explicitly is never replaced by another adb. */
-export function findAdb(explicit?: string | null): string | null {
+export function findAdb(explicit?: string | null, platform: NodeJS.Platform = process.platform): string | null {
   if (explicit) return isFile(explicit) ? resolve(explicit) : null;
   const { ANDROID_HOME, ANDROID_SDK_ROOT, LOCALAPPDATA } = process.env;
+  const atHome = SDK_AT_HOME[platform];
   const directories = [
     ...pathEntries(),
     ...(ANDROID_HOME ? [join(ANDROID_HOME, 'platform-tools')] : []),
     ...(ANDROID_SDK_ROOT ? [join(ANDROID_SDK_ROOT, 'platform-tools')] : []),
     ...(LOCALAPPDATA ? [join(LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools')] : []),
+    ...(atHome ? [join(homedir(), ...atHome, 'platform-tools')] : []),
   ];
   return directories.map((dir) => resolve(dir, WINDOWS ? 'adb.exe' : 'adb')).find(isFile) ?? null;
 }

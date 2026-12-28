@@ -20,16 +20,21 @@ takes screenshots and touches the screen. Every command also speaks JSON, for sc
 
 ## Install
 
-With [Node.js](https://nodejs.org) 22 or later:
+You need [Node.js](https://nodejs.org) 22 or later, and
+[adb](https://developer.android.com/tools/releases/platform-tools), on Windows, macOS or Linux:
 
 ```sh
 npm install -g https://github.com/Phobetore/cdphone/releases/latest/download/cdphone.tgz
 ```
 
-Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
-`cdphone doctor`, which says what is missing.
+Run the same command again to update. cdphone is not in the npm registry.
 
-No phone at hand? Add `-t local` to any command to use a browser of your computer.
+Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
+`cdphone doctor`, which says what is missing. cdphone drives Chrome, Brave, Samsung Internet, Edge and other browsers
+made from Chromium, and the WebViews that their application allows to debug.
+
+No phone at hand? `cdphone open https://example.com -t local` uses a browser of your computer, without adb. The other
+commands about a page take `-t local` too.
 
 ## Use
 
@@ -40,11 +45,12 @@ cdphone shot --out page.png               # take a screenshot
 cdphone console --follow                  # follow the console and the errors
 cdphone touch swipe 200 600 200 100 --ms 250
 cdphone info                              # phone, browser, graphics chip, WebGL support
-cdphone down                              # stop, and give the phone its settings back
+cdphone down                              # stop, and let the screen of the phone turn off again
 ```
 
-Each browser also gets a port of your computer, for any tool that speaks the Chrome DevTools Protocol. The ports are open
-while cdphone runs, so run `cdphone up` first. `cdphone devices` shows which one is that of your phone, usually 9222:
+Each browser also gets a port of your computer, for any tool that speaks the Chrome DevTools Protocol. The ports are
+open while cdphone runs, so run `cdphone up` first. `cdphone devices` shows which one is that of your phone, usually
+9222:
 
 ```js
 const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222', defaultViewport: null });

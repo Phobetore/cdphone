@@ -71,7 +71,7 @@ test('forward on a port in use → port_in_use', async () => {
   await assert.rejects(adb.forward(SERIAL, 9300, 'chrome_devtools_remote'), failsWith('port_in_use', /tcp:9300/));
 });
 
-test('reverse maps a port of the phone to a port of this PC, but never replaces what is there', async () => {
+test('reverse maps a port of the phone to a port of this computer, but never replaces what is there', async () => {
   const { adb, calls } = scripted({ stdout: '4780\n' });
   await adb.reverse(SERIAL, 4780, 51000);
   await adb.removeReverse(SERIAL, 4780);
@@ -264,7 +264,7 @@ test('exec timeout → timeout', async (t) => {
     'start-server': 'setTimeout(() => {}, 1500);',
     version: "require('node:fs').writeFileSync('version.pid', String(process.pid)); setInterval(() => {}, 1000);",
   });
-  // On a busy PC, the first limit can be over before the command has begun.
+  // On a busy computer, the first limit can be over before the command has begun.
   for (const timeoutMs of [3000, 12_000, 40_000]) {
     const startedAt = Date.now();
     const message = new RegExp(`adb version .*${timeoutMs} ms`);
@@ -395,7 +395,10 @@ const PROGRAM = process.platform === 'win32' ? 'adb.exe' : 'adb';
 /** A directory where nothing finds adb, and a function that puts a file with its name there. */
 function withoutAdb(t: TestContext) {
   const root = tempDir(t);
-  setEnv(t, { PATH: '', ANDROID_HOME: undefined, ANDROID_SDK_ROOT: undefined, LOCALAPPDATA: undefined });
+  setEnv(t, {
+    PATH: '', ANDROID_HOME: undefined, ANDROID_SDK_ROOT: undefined, LOCALAPPDATA: undefined, HOME: root,
+    USERPROFILE: root,
+  });
   const install = (...path: string[]) => {
     const dir = join(root, ...path);
     mkdirSync(dir, { recursive: true });
@@ -426,6 +429,16 @@ test('findAdb looks at its argument, PATH, ANDROID_HOME, ANDROID_SDK_ROOT, then 
     rmSync(place);
   }
   assert.equal(findAdb(), null);
+});
+
+test('findAdb knows where Android Studio installs the SDK on macOS and on Linux, without any variable', (t) => {
+  const { install } = withoutAdb(t);
+  const places = {
+    darwin: install('Library', 'Android', 'sdk', 'platform-tools'), linux: install('Android', 'Sdk', 'platform-tools'),
+  };
+  assert.equal(findAdb(null, 'darwin'), places.darwin);
+  assert.equal(findAdb(null, 'linux'), places.linux);
+  assert.equal(findAdb(null, 'win32'), null);
 });
 
 test('findAdb does not replace a wrong path with another adb', (t) => {

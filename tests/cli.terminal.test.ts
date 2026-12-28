@@ -16,7 +16,7 @@ import { png } from './helpers/png.js';
 const HIDE_CURSOR = '\u001b[?25l';
 const SHOW_CURSOR = '\u001b[?25h';
 const ERASED = `\r\u001b[K${SHOW_CURSOR}`;
-/** What stays visible: on a busy PC, any command can last long enough to say what it does, even several times. */
+/** What stays visible: on a busy computer, any command can last long enough to say what it does, even several times. */
 const visible = (stderr: string) => stderr.replace(/\u001b\[\?25l[^]*?\r\u001b\[K\u001b\[\?25h/g, '');
 
 const id = 'R5CT1234:chrome';

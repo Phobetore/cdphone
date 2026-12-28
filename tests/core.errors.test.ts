@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import { exitCodeFor, toToolError, ToolError, withTimeout, type ErrorCode } from '../src/core/errors.js';
 
 const exitCodes: Record<ErrorCode, number> = {
-  trial_failed: 1, bad_usage: 2, config_invalid: 2,
+  bad_usage: 2, config_invalid: 2,
   adb_not_found: 3, chrome_not_found: 3, service_not_running: 3, port_in_use: 3,
   no_device: 4, device_unauthorized: 4, device_offline: 4, device_locked: 4,
   device_port_unavailable: 4, browser_not_running: 4, target_not_found: 4, target_ambiguous: 4,
   timeout: 5,
-  page_exception: 6, page_crashed: 6, navigation_failed: 6, webgl_context_lost: 6,
+  page_exception: 6, page_crashed: 6, navigation_failed: 6,
   unsupported_on_target: 7, internal: 70,
 };
 const codes = Object.keys(exitCodes) as ErrorCode[];

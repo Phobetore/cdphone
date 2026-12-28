@@ -105,9 +105,9 @@ const OTHER_NAMES: Record<string, string> = {
 const EXAMPLES = `Examples:
   cdphone open https://example.com            opens this page on the phone
   cdphone shot                                saves an image of it
-  cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
+  cdphone open https://example.com -t local   opens it in a browser of this computer instead`;
 
-const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.';
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".';
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
@@ -278,7 +278,8 @@ function usageText(usage?: string[]): string {
   if (!usage) {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
     lines.push('From "devices" to "touch", they start the service when it is not running.');
-    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
+    lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this '
+      + 'computer.');
     lines.push('From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');

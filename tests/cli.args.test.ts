@@ -286,7 +286,7 @@ test('commandLine quotes what a shell would change', () => {
 test('exitCodeOf gives the exit code of each error', () => {
   assert.equal(exitCodeOf(ok({}, meta)), 0);
   for (const [code, expected] of [
-    ['trial_failed', 1], ['bad_usage', 2], ['service_not_running', 3], ['no_device', 4], ['timeout', 5],
+    ['bad_usage', 2], ['service_not_running', 3], ['no_device', 4], ['timeout', 5],
     ['page_exception', 6], ['unsupported_on_target', 7], ['internal', 70],
   ] as [ErrorCode, number][]) {
     assert.equal(exitCodeOf(fail(new ToolError(code, 'x'), meta)), expected, code);

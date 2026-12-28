@@ -113,7 +113,7 @@ test('up returns ok and status lists local:default ; a second up is idempotent',
     assert.match(error.hint, /cdphone down/);
   };
   await refuses(['--serve', 'other'], /site/);
-  await refuses(['--no-local'], /the browser of this PC/);
+  await refuses(['--no-local'], /the browser of this computer/);
   assert.deepEqual((await call('status')).data, status);
 
   // Windows refuses this for a directory where a program runs.
@@ -132,7 +132,7 @@ test('a later up warns about what the running service leaves out, and refuses wh
   await call('up', '--no-local');
   assert.match((await failure('up', '--no-local', '--no-android')).message, /the phones/);
   assert.equal(await upAgain('--no-local'), '');
-  assert.match(await upAgain(), /^warning: .*without the browser of this PC\..*cdphone down.*cdphone up.*\n$/);
+  assert.match(await upAgain(), /^warning: .*without the browser of this computer\..*cdphone down.*cdphone up.*\n$/);
   assert.match((await runInTerminal({}, 'up')).stderr, /warning: .* without the browser of this computer\. Run/);
   await call('down');
 
@@ -191,6 +191,13 @@ test('up says at once why the service cannot start', async (t) => {
   assert.ok(message.includes(join(dir, 'missing')), message);
   assert.match(hint, /--serve/);
   assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
+
+  const { port } = new URL(await serve(t, {}));
+  writeConfig(dir, { serve: { port: Number(port) } });
+  const busy = await failure('up', '--no-local', '--serve', '.', '--timeout', '80s');
+  assert.deepEqual([busy.code, busy.exitCode], ['port_in_use', 3]);
+  assert.equal(busy.message, `The files cannot be served: port ${port} is already in use`);
+  assert.match(busy.hint, /set serve\.port to another port in cdphone\.config\.json: \{ "serve": \{ "port": \d+ \} \}/);
 
   const log = join(home, 'service.log');
   chmodSync(log, 0o444);
@@ -439,16 +446,19 @@ test('the commands from devices to touch start the service, with the configurati
 
 test('status, down, doctor and a command that is wrong do not start the service', async (t) => {
   const { home, dir, run } = await newProject(t);
-  for (const [args, code] of [
-    [['status'], 3], [['down'], 0], [['doctor'], 3],
-    [['open', 'missing.html'], 2], [['eval', '--file', 'missing.js'], 2],
+  const left = () => (existsSync(home) ? readdirSync(home) : undefined);
+  for (const [args, code, expected] of [
+    [['status'], 3, undefined], [['down'], 0, undefined],
+    [['open', 'missing.html'], 2, undefined], [['eval', '--file', 'missing.js'], 2, undefined],
+    // It makes sure that the directory of the service can be created, and leaves it empty.
+    [['doctor'], 3, []],
   ] as const) {
     const result = await run(...args);
-    assert.deepEqual([result.code, result.stderr], [code, ''], args[0]);
+    assert.deepEqual([result.code, result.stderr, left()], [code, '', expected], args[0]);
   }
   writeFileSync(join(dir, 'cdphone.config.json'), '{');
   assert.equal((await run('devices')).code, 2);
-  assert.equal(existsSync(home), false);
+  assert.deepEqual(left(), []);
 });
 
 test('commands run at the same time without a service all succeed, and one of them starts it', async (t) => {
@@ -861,6 +871,27 @@ test('eval of a throwing expression exits 6 with error.code page_exception', asy
   assert.match(message, /missing is not defined/);
 });
 
+test('eval says what to do about the code that it was given, and not about the page', async (t) => {
+  const project = await sharedProject(t);
+  if (!project) return;
+  const { dir, failure } = project;
+  const scripts = { 'broken.js': 'missing.thing', 'waits.js': 'const a = await fetch("/");\na.status;' };
+  for (const [name, script] of Object.entries(scripts)) writeFileSync(join(dir, name), script);
+  for (const [args, hint] of [
+    [['missing.thing'], /^Check the expression.* A shell can change .* use --file/],
+    [['--file', 'broken.js'], /^Check the script/],
+    [['await Promise.resolve(1)'], /^Leave out "await"/],
+    [['--file', 'waits.js'], /async function/],
+  ] as const) {
+    const error = await failure('eval', ...args, ...target);
+    assert.equal(error.code, 'page_exception');
+    assert.match(error.hint, hint);
+  }
+  // The advice works.
+  const { data } = await project.call('eval', '(async () => { return await Promise.resolve(1); })()', ...target);
+  assert.equal(data.value, 1);
+});
+
 test('eval --timeout 200 on a never-resolving promise exits 5', async (t) => {
   const project = await sharedProject(t);
   if (!project) return;
@@ -880,7 +911,7 @@ test('eval without --target and no phone exits 4 with no_device', async (t) => {
 test('shot writes a PNG and reports its size', async (t) => {
   const project = await sharedProject(t);
   if (!project) return;
-  const { dir, call, failure } = project;
+  const { dir, answer, call, failure } = project;
   const check = ({ path, width, height, bytes, ...rest }: Record<string, any>) => {
     const image = readFileSync(path);
     assert.deepEqual(pngSize(image), { width, height });
@@ -898,6 +929,17 @@ test('shot writes a PNG and reports its size', async (t) => {
     check(shot.data);
     assert.equal(dirname(shot.data.path), join(dir, 'cdphone-out'));
     assert.match(basename(shot.data.path), /^shot-local-default-\d{8}-\d{6}(-\d)?\.png$/);
+  }
+
+  const jpeg = await answer('shot', '--out', 'a.jpg', ...target);
+  assert.equal(jpeg.code, 0);
+  assert.equal(jpeg.stderr, 'warning: a.jpg is a PNG image, whatever its name\n');
+  if (process.platform === 'win32') {
+    // Windows would write the image in a hidden part of the file "localhost".
+    const { code, exitCode, message } = await failure('shot', '--out', join('new', 'localhost:5173.png'), ...target);
+    assert.deepEqual([code, exitCode], ['bad_usage', 2]);
+    assert.match(message, /localhost:5173\.png/);
+    assert.ok(!existsSync(join(dir, 'new')));
   }
 
   const error = await failure('shot', '--out', 'site', ...target);
@@ -979,6 +1021,37 @@ test('a file path with spaces and accents opens', async (t) => {
     assert.equal((await call('eval', 'document.title', ...target)).data.value, 'accents');
     await call('open', 'about:blank', ...target);
   }
+});
+
+test('a file opens with what follows its path in an address', async (t) => {
+  const project = await sharedProject(t);
+  if (!project) return;
+  const { dir, call, failure } = project;
+  writeFileSync(join(dir, 'site', 'sharp #1.html'), '<title>sharp</title>');
+  const page = join('site', 'page.html');
+  for (const [argument, path] of [
+    [`${page}?x=1&y=a b#low`, '/page.html?x=1&y=a%20b#low'], [`${page}#low`, '/page.html#low'],
+    // The whole name comes first.
+    [join('site', 'sharp #1.html'), '/sharp%20%231.html'],
+    [`${join('site', 'sharp #1.html')}?a#b`, '/sharp%20%231.html?a#b'],
+  ] as const) {
+    const { data: { url } } = await call('open', argument, ...target);
+    assert.equal(url.replace(/^http:\/\/localhost:\d+/, ''), path);
+  }
+  const missing = await failure('open', join('site', 'missing.html?x=1'), ...target);
+  assert.match(missing.message, /^File not found/);
+});
+
+test('an address where cdphone served its files says how to serve them again', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, call, failure } = await newProject(t);
+  writeConfig(dir, { serve: { port: await freePort() } });
+  const { data: { url } } = await call('open', writePage(dir, 'site'), '-t', 'local');
+  await call('down');
+  const { code, hint } = await failure('open', url, '-t', 'local');
+  assert.equal(code, 'navigation_failed');
+  assert.match(hint, /^cdphone serves its files on this port, but none yet\. Open the file by its path, or run/);
+  assert.match(hint, /"cdphone up --serve <dir>"/);
 });
 
 test('open a file without a service serves its directory, or that of the configuration', async (t) => {
@@ -1206,7 +1279,7 @@ test('open a file that the running service does not serve gives the commands to 
   await follow(/outside the served directory/, [['up', '--serve', join(dir, 'other')]]);
 });
 
-test('open takes an address of this PC without http://, unless a file has this name', async (t) => {
+test('open takes an address of this computer without http://, unless a file has this name', async (t) => {
   const { dir, call, pretend } = await newProject(t);
   let received: unknown;
   pretend(await serve(t, { '/v1/open': (req, res) => {

@@ -1,7 +1,8 @@
+import { shellArgument } from '../../core/shell.js';
 import { BROWSER_HERE, type CheckResult } from '../../doctor/checks.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
-import { onOneLine, screenWords, widthOf } from '../ui/text.js';
+import { onOneLine, widthOf } from '../ui/text.js';
 
 /** What a check has made sure of when it succeeds, what it is about otherwise, and what it does meanwhile. */
 type Names = readonly [success: string, subject: string, activity: string];
@@ -41,18 +42,13 @@ export function checkLines(result: CheckResult, style: Style): string[] {
 
   // What is as expected matters less.
   const paint = ok || skipped ? dim : (line: string) => line;
-  const [first = '', ...others] = paragraph(screenWords(detailOf(result)), columns, start);
+  const [first = '', ...others] = paragraph(detailOf(result), columns, start);
   const title = `${sign} ${name}`;
   return [
     ...(isBeside ? [title + ' '.repeat(start - widthOf(title)) + paint(first.trimStart())] : [title, paint(first)]),
     ...others.map(paint),
-    ...(hint ? advice(screenWords(withCommand(onOneLine(hint))), style, start) : []),
+    ...(hint ? advice(onOneLine(hint), style, start) : []),
   ];
-}
-
-/** A whole command is easier to copy than an option to add to the last one. */
-function withCommand(hint: string): string {
-  return hint.replace(/, use --target (\S+)\.$/, ': "cdphone doctor -t $1".');
 }
 
 function detailOf({ id, ok, skipped, detail }: CheckResult): string {
@@ -71,7 +67,8 @@ export function verdictLines(checks: CheckResult[], target: string | undefined, 
   const { columns, green, red } = style;
   const count = checks.filter(({ ok, skipped }) => !ok && !skipped).length;
   if (count > 0) return ['', red(`${count} ${count === 1 ? 'problem' : 'problems'} to fix`)];
-  const command = `cdphone open https://example.com${target === undefined ? '' : ` -t ${onOneLine(target)}`}`;
+  const option = target === undefined ? '' : ` -t ${shellArgument(onOneLine(target))}`;
+  const command = `cdphone open https://example.com${option}`;
   const lines = suggestion(command, style);
   // Without the service, or a browser, nothing has run in a page yet.
   const hasRun = !checks.some(({ id, skipped }) => id === 'page_eval' && skipped);

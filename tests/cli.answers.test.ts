@@ -8,11 +8,11 @@ import { freePort } from './helpers/network.js';
 import { serve } from './helpers/page.js';
 import { runService, testConfig } from './helpers/service.js';
 
-// Scripts compare these texts, or look for words in them. What only a screen should say is changed in src/cli.
+// Scripts compare these texts, or look for words in them.
 const HELP = `Examples:
   cdphone open https://example.com            opens this page on the phone
   cdphone shot                                saves an image of it
-  cdphone open https://example.com -t local   opens it in a browser of this PC instead
+  cdphone open https://example.com -t local   opens it in a browser of this computer instead
 
 Usage:
   cdphone up [--serve <dir>] [--foreground] [--no-local] [--no-android]
@@ -31,13 +31,13 @@ Usage:
   cdphone touch pinch <cx> <cy> <d0> <d1> --ms <n>
   All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.
   From "devices" to "touch", they start the service when it is not running.
-  From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.
+  From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this computer.
   From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".
 `;
-const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.\n';
+const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.\n';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".\n';
 
-const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this PC';
+const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this computer';
 const NOT_STARTED = '"ok":false,"skipped":true,"detail":"Not checked, because the service is not running"}';
 
 const failed = (code: string, message: string, hint: string, details = '') => (
@@ -99,7 +99,7 @@ test('without a service, a program gets these answers to the letter', async (t) 
     [['doctor', '-t', 'local'], `{"ok":true,"durationMs":0,"data":{"checks":[${[
       `{"id":"node","ok":true,"skipped":false,"detail":"Node.js ${process.versions.node}"}`,
       ...['adb', 'devices', 'authorization', 'screen'].map((id) => `{"id":"${id}",${NOT_NEEDED}"}`),
-      `{"id":"browsers",${NOT_NEEDED}. On this PC, cdphone uses <node>"}`,
+      `{"id":"browsers",${NOT_NEEDED}. On this computer, cdphone uses <node>"}`,
       '{"id":"service","ok":false,"skipped":true,"detail":"The service is not running. It starts with the first '
         + 'command"}',
       ...['ports', 'serve_reachable', 'page_eval'].map((id) => `{"id":"${id}",${NOT_STARTED}`),
@@ -110,16 +110,17 @@ test('without a service, a program gets these answers to the letter', async (t) 
 test('about the phones and this computer, a program gets these answers to the letter', async (t) => {
   const waiting = await projectWithPhones(t, { R58N30XX: { state: 'unauthorized' } });
   await checkAnswers(waiting, [
-    [['eval', '1'], failed('device_unauthorized', 'The phone R58N30XX has not authorized this PC',
+    [['eval', '1'], failed('device_unauthorized', 'The phone R58N30XX has not authorized this computer',
       'Unlock the phone and accept the USB debugging request. If you have accepted it and nothing changes, unplug the '
-        + 'phone and plug it back in, or run \\"adb kill-server\\".'), 4],
-    [['up', '--no-local'], misused('The service is already running, and uses the browser of this PC',
+        + 'phone and plug it back in, or run \\"adb kill-server\\".')
+      .replace('"durationMs"', '"target":"R58N30XX","durationMs"'), 4],
+    [['up', '--no-local'], misused('The service is already running, and uses the browser of this computer',
       'Run \\"cdphone down\\", then this command again.'), 2],
   ]);
   const none = await projectWithPhones(t, {});
   await checkAnswers(none, [
     [['eval', '1'], failed('no_device', 'No phone is connected', 'Connect a phone with a data cable and enable USB '
-      + 'debugging. Or pass \\"--target local\\" to use the browser of this PC.'), 4],
+      + 'debugging. Or pass \\"-t local\\" to use the browser of this computer.'), 4],
   ]);
   const [first, second] = [await browserPort(t), await browserPort(t)];
   const several = await projectWithPhones(t, {
@@ -127,16 +128,16 @@ test('about the phones and this computer, a program gets these answers to the le
   });
   await checkAnswers(several, [
     [['eval', '1'], failed('target_ambiguous', 'Several targets are ready: A:chrome, B:chrome',
-      'Choose one target with --target. \\"cdphone devices\\" lists them.',
+      'Choose one target with -t. \\"cdphone devices\\" lists them.',
       ',"details":{"candidates":["A:chrome","B:chrome"]}'), 4],
-    [['eval', '1', '-t', 'A'], failed('bad_usage', 'No page was opened on A:chrome yet', 'Open one with '
+    [['eval', '1', '-t', 'A'], failed('bad_usage', 'No page was opened in Chrome on SM-S901U (A) yet', 'Open one with '
       + '\\"cdphone open <url>\\". Or add --current-tab to use the tab that the browser shows now, which can be one of '
       + 'yours.')
       .replace('"durationMs"', '"target":"A:chrome","durationMs"'), 2],
   ]);
 });
 
-test('a screen always says "this computer" and "-t", even where a program gets other words', async (t) => {
+test('a screen and a program get the same words about this computer and its browser', async (t) => {
   /** On a single line, wherever the terminal cuts them. */
   const wordsOf = async ({ runInTerminal }: Awaited<ReturnType<typeof newProject>>, args: readonly string[]) => (
     (await runInTerminal({}, ...args)).stdout.replace(/\s+/g, ' ')
@@ -154,10 +155,8 @@ test('a screen always says "this computer" and "-t", even where a program gets o
     [['doctor'], /To check the browser of this computer only: "cdphone doctor -t local"\. /],
     [['doctor', '-t', 'local'], /– adb Not needed for the browser of this computer – /],
   ] as const) {
-    const words = await wordsOf(project, args);
-    assert.match(words, expected);
-    assert.doesNotMatch(words, /this PC|--target/i);
-    assert.doesNotMatch((await project.run(...args)).stdout, /this computer/i, args.join(' '));
+    assert.match(await wordsOf(project, args), expected);
+    if (args[0] !== 'status') assert.match((await project.run(...args)).stdout, /this computer/i, args.join(' '));
   }
   const words = await wordsOf(await projectWithPhones(t, {}), ['eval', '1']);
   assert.match(words, /Or pass "-t local" to use the browser of this computer\. $/);

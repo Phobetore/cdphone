@@ -69,7 +69,7 @@ export async function writeScreenSettings(settings: Record<string, string>): Pro
   await writeJson(SCREENS_FILE, settings);
 }
 
-/** The ports of this PC that adb leads to the browsers of the phones, by serial number and name of socket. */
+/** The ports of this computer that adb leads to the browsers of the phones, by serial number and name of socket. */
 export async function readForwards(): Promise<Record<string, number>> {
   return readRecord(FORWARDS_FILE, isPort);
 }
@@ -78,7 +78,10 @@ export async function writeForwards(ports: Record<string, number>): Promise<void
   await writeJson(FORWARDS_FILE, ports);
 }
 
-/** The ports that cdphone has opened on the phones, by serial number and port, with the port of this PC behind each. */
+/**
+ * The ports that cdphone has opened on the phones, by serial number and port, with the port of this computer behind
+ * each.
+ */
 export async function readReverses(): Promise<Record<string, number>> {
   return readRecord(REVERSES_FILE, isPort);
 }

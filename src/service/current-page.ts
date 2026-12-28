@@ -5,8 +5,8 @@ import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import type { KnownTab } from '../core/state.js';
-import { isWebView } from '../drivers/android.js';
 import { showApp } from '../drivers/app.js';
+import { isWebView, placeOf } from '../drivers/names.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { openOnDevice } from '../gateway/gateway.js';
 import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
@@ -28,8 +28,8 @@ const STATUS_LIMIT_MS = 2000;
 const NOTE_LIMIT_MS = 1000;
 const WAIT_HINT = 'Another command is still opening a page on this target. Wait for it to end, or stop it. '
   + 'You can also allow more time with --timeout.';
-const GESTURE_HINT = 'The gestures of a page are done one after the other. Allow more time with --timeout, or use a pinch '
-  + 'for two fingers at once.';
+const GESTURE_HINT = 'The gestures of a page are done one after the other. Allow more time with --timeout, or use a '
+  + 'pinch for two fingers at once.';
 /** The hint of a command whose page is gone, although its browser has just answered. */
 const PAGE_GONE = 'Its tab or its browser was closed. Open the page again with "cdphone open <url>".';
 /** The same for a WebView, where "open" needs a page to load the address in. */
@@ -135,7 +135,7 @@ export class CurrentPage {
       const onSilence = canStayBehind ? undefined : this.#bringerOf(handle, budget);
       const find = () => {
         if (this.#isOpened) return this.#returnToOpened(handle, budget, onSilence);
-        if (hasTabsOfUser(handle.descriptor)) throw notOpened(handle.descriptor.id);
+        if (hasTabsOfUser(handle.descriptor)) throw notOpened(handle);
         return this.#attachToFirst(handle, budget, onSilence);
       };
       return this.#begin(this.#live() ?? await find());
@@ -336,32 +336,30 @@ export class CurrentPage {
     try {
       const { left, signal } = budget;
       const look = new Budget('Looking for the page', Math.min(PROBE_LIMIT_MS, left), { signal });
-      return await this.#findTab(handle, look) ? failure : whenGone(handle.descriptor.id);
+      return await this.#findTab(handle, look) ? failure : whenGone(handle);
     } catch (e) {
       return toToolError(e).code === 'browser_not_running' ? e : failure;
     }
   }
 
   async #returnToOpened(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession> {
-    const { id } = handle.descriptor;
     if (this.#session?.crashed) {
       // Fails when the browser is gone too, which is then what to tell.
       await listTabs(handle, budget, onSilence);
-      throw crashedOn(id);
+      throw crashedOn(handle);
     }
     const page = await this.#returnToTab(handle, budget, onSilence);
     if (page) return page;
-    throw goneFrom(id);
+    throw goneFrom(handle);
   }
 
   async #attachToFirst(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession> {
-    const { id } = handle.descriptor;
     const isLast = (tab: CdpTargetInfo) => tab.id === this.#tab?.id;
     let tabs = await waitForTabs(handle, budget, onSilence);
     if (this.#session?.crashed) {
       // It stays in the list, but may never answer a new session.
       tabs = tabs.filter((tab) => !isLast(tab));
-      if (tabs.length === 0) throw crashedOn(id);
+      if (tabs.length === 0) throw crashedOn(handle);
     }
     // The browser gives the most recent tab first, but the one in use before comes back first of all.
     tabs.sort((a, b) => Number(isLast(b)) - Number(isLast(a)));
@@ -412,14 +410,14 @@ export class CurrentPage {
       return { page: await this.#attach(tab, budget), isLoading };
     } catch (e) {
       const { code, message } = toToolError(e);
-      throw code === 'target_not_found' ? withoutItsTab(handle.descriptor.id, message) : e;
+      throw code === 'target_not_found' ? withoutItsTab(handle, message) : e;
     }
   }
 
   /** The address is only loaded afterwards: nobody could close a dialog box that opens before the session. */
   async #createTab(handle: TargetHandle, url: string, budget: Budget): Promise<NewTab> {
     const failures: ToolError[] = [];
-    /** Whether the browser was late although this step had all the time that it can get, whatever that of the command. */
+    /** Whether the browser was late although this step had all the time that it can ever get. */
     let isSlow = false;
     for (const create of [requestTab, createTab]) {
       const limitMs = Math.min(NEW_TAB_LIMIT_MS, budget.left / 2);
@@ -482,16 +480,17 @@ function digestOf({ url }: CdpTargetInfo): string {
   return createHash('sha256').update(url).digest('hex');
 }
 
-function notOpened(id: string): ToolError {
-  return new ToolError('bad_usage', `No page was opened on ${id} yet`, {
+function notOpened(handle: TargetHandle): ToolError {
+  return new ToolError('bad_usage', `No page was opened in ${placeOf(handle)} yet`, {
     hint: 'Open one with "cdphone open <url>". Or add --current-tab to use the tab that the browser shows now, which '
       + 'can be one of yours.',
   });
 }
 
 /** What to say once Android has not opened the address either. The usual advice is to run this very command. */
-function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: ToolError, isSlow: boolean): ToolError {
+function withoutNewTab(handle: TargetHandle, failure: ToolError, isSlow: boolean): ToolError {
   const { code, message } = failure;
+  const { driver } = handle.descriptor;
   if (isSlow) {
     // More time for the command would not give more to this step.
     const hint = driver === 'local' ? 'The browser may be busy: run the command again in a few seconds.'
@@ -499,7 +498,7 @@ function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: To
     return new ToolError(code, message, { hint, retryable: true });
   }
   if (driver === 'local' || (code !== 'browser_not_running' && code !== 'target_not_found')) return failure;
-  return new ToolError('browser_not_running', `${id} did not open a tab: ${message}`, {
+  return new ToolError('browser_not_running', `${placeOf(handle)} did not open a tab: ${message}`, {
     hint: 'Look at the phone: the browser can be waiting for you to go through its first screens, or something can '
       + 'cover it. Then run the command again.',
     retryable: true,
@@ -507,29 +506,29 @@ function withoutNewTab({ descriptor: { id, driver } }: TargetHandle, failure: To
 }
 
 /** The browser has given this tab, then refused a session on it. */
-function withoutItsTab(id: string, reason: string): ToolError {
-  return new ToolError('browser_not_running', `${id} did not keep its new tab: ${reason}`, {
+function withoutItsTab(handle: TargetHandle, reason: string): ToolError {
+  return new ToolError('browser_not_running', `${placeOf(handle)} did not keep its new tab: ${reason}`, {
     hint: 'This tab may have been closed at once. Run the command again.', retryable: true,
   });
 }
 
 /** What "open" says in place of "goneFrom", which advises to run it. */
-function closedOnTheWay(id: string): ToolError {
-  if (isWebView(id)) return goneFrom(id);
-  return new ToolError('browser_not_running', `The tab of ${id} closed while the page was opening`, {
+function closedOnTheWay(handle: TargetHandle): ToolError {
+  if (isWebView(handle.descriptor.id)) return goneFrom(handle);
+  return new ToolError('browser_not_running', `The tab of ${placeOf(handle)} closed while the page was opening`, {
     hint: 'Run the command again.', retryable: true,
   });
 }
 
-function goneFrom(id: string): ToolError {
-  return new ToolError('browser_not_running', `The page opened on ${id} is no longer there`, {
-    hint: isWebView(id) ? WEBVIEW_PAGE_GONE : PAGE_GONE,
+function goneFrom(handle: TargetHandle): ToolError {
+  return new ToolError('browser_not_running', `The page opened in ${placeOf(handle)} is no longer there`, {
+    hint: isWebView(handle.descriptor.id) ? WEBVIEW_PAGE_GONE : PAGE_GONE,
   });
 }
 
-function crashedOn(id: string): ToolError {
-  const message = `The page open on ${id} has crashed`;
-  return new ToolError('page_crashed', message, isWebView(id) ? { hint: WEBVIEW_PAGE_GONE } : {});
+function crashedOn(handle: TargetHandle): ToolError {
+  const message = `The page open in ${placeOf(handle)} has crashed`;
+  return new ToolError('page_crashed', message, isWebView(handle.descriptor.id) ? { hint: WEBVIEW_PAGE_GONE } : {});
 }
 
 async function closeTab(handle: TargetHandle, id: string, budget: Budget): Promise<void> {

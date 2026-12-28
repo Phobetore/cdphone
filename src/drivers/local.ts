@@ -15,7 +15,7 @@ const RELAUNCH_DELAY_MS = 30_000;
 const ANSWER_LIMIT_MS = 5000;
 
 const CAPABILITIES: Capabilities = {
-  cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic', thermal: false,
+  cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic',
 };
 
 interface Slot {
@@ -34,7 +34,7 @@ interface LocalOptions {
   sweepTimeoutMs?: number;
 }
 
-/** Runs one browser of this PC for each graphics backend. */
+/** Runs one browser of this computer for each graphics backend. */
 export function createLocalDriver(cfg: Config['local'], opts: LocalOptions): Driver {
   return new LocalDriver(cfg, opts);
 }
@@ -68,7 +68,7 @@ class LocalDriver implements Driver {
 
   async acquire(id: string): Promise<TargetHandle> {
     const slot = this.#slots.find(({ backend }) => id === `${SERIAL}:${backend}`);
-    if (!slot) throw new ToolError('target_not_found', `There is no target ${id} on this PC`);
+    if (!slot) throw new ToolError('target_not_found', `There is no target ${id} on this computer`);
     const unsupported = (action: string) => async (): Promise<never> => {
       throw new ToolError('unsupported_on_target', `${id} cannot ${action}`);
     };
@@ -103,7 +103,7 @@ class LocalDriver implements Driver {
 
     const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? describe(backend, browser.version) : []));
     const status: DeviceStatus = {
-      serial: SERIAL, label: 'This PC', driver: 'local', state: targets.length > 0 ? 'ready' : 'unavailable',
+      serial: SERIAL, label: 'This computer', driver: 'local', state: targets.length > 0 ? 'ready' : 'unavailable',
     };
     const error = this.#slots.find(({ failure }) => failure)?.failure?.error;
     if (error) Object.assign(status, { hint: error.hint, error: error.toBody() });
@@ -141,7 +141,7 @@ class LocalDriver implements Driver {
       this.#finishLater(chrome.kill());
       if (toToolError(e).code !== 'timeout') throw e;
       throw new ToolError('timeout', `${chromePath} opened its debugging port, but did not answer in time`, {
-        hint: 'This PC may be too busy: run the command again in a minute.',
+        hint: 'This computer may be too busy: run the command again in a minute.',
       });
     }
   }

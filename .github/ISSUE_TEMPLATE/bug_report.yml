@@ -43,5 +43,7 @@ body:
     id: log
     attributes:
       label: Log of the service
-      description: The end of `~/.cdphone/service.log`, if it says something.
+      description: >-
+        The end of `~/.cdphone/service.log`, if it says something. Remove the serial number of your phone, and the paths
+        and the addresses that you do not want to share.
       render: text

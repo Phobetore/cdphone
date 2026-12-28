@@ -42,8 +42,8 @@ export const GUIDES: Record<CommandName, Guide> = {
   },
   touch: {
     summary: 'Tap, hold, swipe or pinch, like a finger',
-    more: 'The coordinates and the distances are in CSS pixels. The two fingers of a pinch go from a distance of d0 to '
-      + 'one of d1.',
+    more: 'The coordinates and the distances are in CSS pixels, and not in those of an image of the phone. The two '
+      + 'fingers of a pinch go from a distance of d0 to one of d1.',
     examples: ['touch tap 120 300', 'touch swipe 200 600 200 100 --ms 250'],
   },
   info: {

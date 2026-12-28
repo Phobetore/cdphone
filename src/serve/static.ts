@@ -3,7 +3,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { ToolError } from '../core/errors.js';
+import { ToolError, toToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
 import { listenOnLocalhost } from '../core/ports.js';
 
@@ -72,7 +72,7 @@ class Refusal extends Error {
   }
 }
 
-/** Serves the files of a directory to this PC only. */
+/** Serves the files of a directory to this computer only. */
 export async function startStaticServer({ isImplicit = false, ...opts }: StaticOptions): Promise<StaticServer> {
   const root = resolve(opts.root);
   const stats = await stat(root).catch(() => undefined);
@@ -88,7 +88,7 @@ export async function startStaticServer({ isImplicit = false, ...opts }: StaticO
   const server = createServer((req, res) => {
     answer(root, isSecret, req, res).catch((e: unknown) => fail(res, e));
   });
-  const port = await listenOnLocalhost(server, opts.port);
+  const port = await listenOnLocalhost(server, opts.port).catch((e: unknown) => { throw withoutPort(e); });
   return {
     port,
     root,
@@ -107,6 +107,17 @@ export async function startStaticServer({ isImplicit = false, ...opts }: StaticO
   };
 }
 
+/** What this port is for, and where to change it: whoever opens a file has chosen none. */
+function withoutPort(e: unknown): ToolError {
+  const error = toToolError(e);
+  const { code, message } = error;
+  if (code !== 'port_in_use') return error;
+  return new ToolError(code, `The files cannot be served: ${message.charAt(0).toLowerCase()}${message.slice(1)}`, {
+    hint: 'Stop the program that uses this port, or set serve.port to another port in cdphone.config.json: '
+      + '{ "serve": { "port": 4781 } }',
+  });
+}
+
 async function answer(
   root: string,
   isSecret: (path: string) => boolean,
@@ -116,7 +127,7 @@ async function answer(
   res.setHeader('cache-control', 'no-store');
   // Any page can otherwise load a script from here, and read what it holds. The pages of localhost are the same site.
   res.setHeader('cross-origin-resource-policy', 'same-site');
-  // A web site can make its own name lead to this PC. The browser would then let its pages read the files.
+  // A web site can make its own name lead to this computer. The browser would then let its pages read the files.
   if (!LOCAL_NAME.test(req.headers.host ?? '')) throw new Refusal(403);
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('allow', 'GET, HEAD');

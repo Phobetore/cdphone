@@ -6,8 +6,8 @@ export type ErrorCode =
   | 'no_device' | 'device_unauthorized' | 'device_offline' | 'device_locked'
   | 'device_port_unavailable' | 'browser_not_running' | 'target_not_found' | 'target_ambiguous'
   | 'timeout'
-  | 'page_exception' | 'page_crashed' | 'navigation_failed' | 'webgl_context_lost'
-  | 'unsupported_on_target' | 'trial_failed' | 'internal';
+  | 'page_exception' | 'page_crashed' | 'navigation_failed'
+  | 'unsupported_on_target' | 'internal';
 
 export interface ErrorBody {
   code: ErrorCode;
@@ -23,11 +23,6 @@ const INSTALL_ADB: { [platform in NodeJS.Platform]?: string } = {
 };
 
 const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
-  trial_failed: {
-    exitCode: 1,
-    hint: 'The check ran to the end and reported a failure. Read its results to see which assertion failed.',
-  },
-
   bad_usage: {
     exitCode: 2,
     hint: 'Check the command name, its arguments and its options.',
@@ -87,12 +82,13 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
   target_ambiguous: {
     exitCode: 4,
-    hint: 'Choose one target with --target. "cdphone devices" lists them.',
+    hint: 'Choose one target with -t. "cdphone devices" lists them.',
   },
 
   timeout: {
     exitCode: 5,
-    hint: 'Allow more time with --timeout, and check that the phone screen is on and the page still responds.',
+    hint: 'Allow more time with --timeout, and check that the page still responds. If it is on a phone, check that the '
+      + 'screen is on.',
   },
 
   page_exception: {
@@ -106,10 +102,6 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   navigation_failed: {
     exitCode: 6,
     hint: 'Check the address, and that the device can reach it.',
-  },
-  webgl_context_lost: {
-    exitCode: 6,
-    hint: 'Open the page again with "cdphone open". If the context is lost again, reduce GPU memory use.',
   },
 
   unsupported_on_target: {
@@ -130,17 +122,20 @@ export class ToolError extends Error {
   readonly hint: string;
   readonly retryable: boolean;
   readonly details?: unknown;
+  /** The phone or the browser that it is about, by its serial number or its id, when no target could be used. */
+  readonly target?: string;
 
   constructor(
     code: ErrorCode,
     message: string,
-    opts: { hint?: string; retryable?: boolean; details?: unknown } = {},
+    opts: { hint?: string; retryable?: boolean; details?: unknown; target?: string } = {},
   ) {
     super(message);
     this.code = code;
     this.hint = opts.hint || catalogue[code].hint;
     this.retryable = opts.retryable ?? false;
     this.details = opts.details;
+    this.target = opts.target;
   }
 
   toBody(): ErrorBody {

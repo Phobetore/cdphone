@@ -13,7 +13,7 @@ Add `-t local` if you use the browser of the computer and no phone.
 
 | `cdphone devices` says | What to do |
 |---|---|
-| nothing | Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
+| `No phone is connected` | Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
 | `unauthorized` | Unlock the phone and accept "Allow USB debugging". If you have and nothing changes, plug the phone in again, or run `adb kill-server`. If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
 | `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
 | `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
@@ -33,7 +33,8 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 
 ## A command waits, then ends with `timeout`
 
-- The page may be blocked by a script that never ends. `cdphone open` always gets out of it, with a new tab.
+- The page may be blocked by a script that never ends. `cdphone open` gets out of it, with a new tab. If the page shows
+  one dialog box after the other, run it a second time.
 - `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
 - Another application may cover the browser of the phone, or ask you something. Look at its screen.
 
@@ -47,10 +48,10 @@ If the message says that the browser does not show its page, another tab or anot
 settings, can cover it. Go back to the page. If you were on it, the page is only slow to draw: run the command again,
 with a longer `--timeout` for a script that takes time.
 
-## `This browser has no WebGL2`
+## WebGL does not work on a server or a virtual machine
 
-Chrome no longer draws WebGL without a graphics card unless it is told to. On a virtual machine or a server, write this
-in `cdphone.config.json`, then run `cdphone down`:
+`cdphone info -t local` then says that WebGL2 is not available. Chrome no longer draws WebGL without a graphics card
+unless it is told to. Write this in `cdphone.config.json`, then run `cdphone down`:
 
 ```json
 { "local": { "backends": ["swiftshader"] } }
@@ -61,6 +62,12 @@ in `cdphone.config.json`, then run `cdphone down`:
 Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
 single quotes, or put it in a file and use `cdphone eval --file script.js`.
 
+## JavaScript that starts with a slash fails in Git Bash
+
+Git Bash takes a slash at the beginning for a path, and changes it: `cdphone eval "/Home/.test(document.title)"` gives
+`Invalid regular expression flags`. Write a space before the slash, as in `" /Home/.test(document.title)"`, or use
+`--file`.
+
 ## The screen of the phone stays on after a crash
 
 cdphone keeps the screen on while it runs, and gives the setting its previous value back with `cdphone down`. If the
@@ -68,12 +75,16 @@ service was killed, run any command, then `cdphone down`, with the phone connect
 
 ## Start again from nothing
 
+Connect the phones that you have used, then run these commands:
+
 ```sh
+cdphone up
 cdphone down
 ```
 
-Then delete `~/.cdphone`. It only holds the state of the service, its log, the port given to each browser, and which tab
-cdphone has opened there.
+If it gave no warning, delete `~/.cdphone`. It holds the state of the service, its log, the port given to each browser,
+which tab cdphone has opened there, and the screen setting that each phone had before. A phone that did not get this
+setting back would keep its screen on.
 
 If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
 `cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that

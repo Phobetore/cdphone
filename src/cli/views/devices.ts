@@ -1,12 +1,13 @@
 import { hintFor } from '../../core/errors.js';
-import { isWebView } from '../../drivers/android.js';
+import { shellArgument } from '../../core/shell.js';
+import { isWebView } from '../../drivers/names.js';
 import type { DeviceStatus } from '../../drivers/types.js';
 import type { ListedTarget } from '../../service/registry.js';
 import type { ServiceStatus } from '../../service/server.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { alignColumns } from '../ui/table.js';
-import { cutMiddle, onOneLine, screenWords, widthOf } from '../ui/text.js';
+import { cutMiddle, onOneLine, widthOf } from '../ui/text.js';
 
 interface Found { devices: DeviceStatus[]; targets: ListedTarget[]; drivers?: ServiceStatus['drivers'] }
 
@@ -24,7 +25,7 @@ export function deviceLines({ devices: found, targets, drivers }: Found, style: 
   const text = devices.flatMap((device, i) => {
     const own = lines.splice(0, rows[i]!.length).flat().map((line) => `  ${line}`);
     const { error, hint } = device;
-    const problem = screenWords(onOneLine([error && `${error.message}.`, hint].filter(Boolean).join(' ')));
+    const problem = onOneLine([error && `${error.message}.`, hint].filter(Boolean).join(' '));
     return problem ? [...own, ...advice(problem, style, 4)] : own;
   });
   if (drivers?.includes('android') && !devices.some(({ driver }) => driver === 'android')) {
@@ -55,7 +56,7 @@ function rowsOf(device: DeviceStatus, targets: ListedTarget[], style: Style): Ro
       const isLast = i === browsers.length - 1;
       return {
         name: `  ${dim(isLast ? signs.last : signs.fork)} ${cut(browserName(target))}`,
-        selector: cyan(`-t ${onOneLine(selectorOf(target, targets, device))}`),
+        selector: cyan(`-t ${shellArgument(onOneLine(selectorOf(target, targets, device)))}`),
         port: target.gatewayPort ?? yellow('no port yet'),
         side: isLast ? ' ' : dim(signs.side),
       };
@@ -105,7 +106,8 @@ function nextStep(targets: ListedTarget[], devices: DeviceStatus[], style: Style
   }
   const selector = neededSelector(targets, devices);
   if (selector === undefined && !devices.some(canOpenBrowser)) return [];
-  return suggestion(`cdphone open https://example.com${selector === undefined ? '' : ` -t ${selector}`}`, style, 2);
+  const option = selector === undefined ? '' : ` -t ${shellArgument(selector)}`;
+  return suggestion(`cdphone open https://example.com${option}`, style, 2);
 }
 
 /** Whether "open" would open a browser there. */

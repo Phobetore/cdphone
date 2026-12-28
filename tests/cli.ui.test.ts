@@ -6,7 +6,7 @@ import { drawImage } from '../src/cli/ui/preview.js';
 import { createStyle, lookOf, type Look } from '../src/cli/ui/style.js';
 import { alignColumns } from '../src/cli/ui/table.js';
 import {
-  cutEnd, cutMiddle, onOneLine, printable, printableColours, screenWords, widthOf, wrap,
+  cutEnd, cutMiddle, onOneLine, printable, printableColours, widthOf, wrap,
 } from '../src/cli/ui/text.js';
 import { createWait } from '../src/cli/ui/wait.js';
 
@@ -42,21 +42,6 @@ test('printableColours keeps the colours, and nothing else that a terminal would
   assert.equal(printableColours(coloured), coloured);
   const others = '\u001b]52;c;cm0=\u0007\u001b[2J\u001b[?25l\u009b2J\r\u202eend';
   assert.equal(printableColours(others), ']52;c;cm0=[2J[?25l2Jend');
-});
-
-test('screenWords changes what a sentence says of this computer and of -t, but not what the user wrote', () => {
-  for (const [sentence, expected] of [
-    ['The phone has not authorized this PC', 'The phone has not authorized this computer'],
-    ['No browser. On this PC, cdphone uses /b', 'No browser. On this computer, cdphone uses /b'],
-    ['Choose one target with --target. Then', 'Choose one target with -t. Then'],
-    ['Use --target to check a WebView too', 'Use -t to check a WebView too'],
-    ['Pass "--target A:x" or "--target B:x".', 'Pass "-t A:x" or "-t B:x".'],
-  ] as const) assert.equal(screenWords(sentence), expected);
-  for (const sentence of [
-    "Option '-t, --target <value>' argument missing", '--target has an empty value', 'It has no option --target',
-    'Did you mean "--target"?', 'Unexpected argument "this PC"', 'Cannot read D:\\this PC\\a.js',
-    'Run these commands:\n  cdphone up --serve "D:\\Files from this PC"\n  cdphone open a.html --target local',
-  ]) assert.equal(screenWords(sentence), sentence);
 });
 
 test('cutMiddle keeps both ends of an address, and cutEnd its beginning', () => {

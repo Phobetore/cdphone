@@ -63,7 +63,7 @@ test('parseReverses gives where each port of the phone leads, whatever its versi
     'UsbFfs tcp:5173 tcp:5173',
     'host-19 tcp:8081 tcp:49152\r',
     '(reverse) tcp:3000 localabstract:other',
-    // The port is the one of this PC here, and no port of the phone leads there.
+    // The port is the one of this computer here, and no port of the phone leads there.
     'UsbFfs localabstract:scrcpy_1a2b tcp:27183',
     '',
   ].join('\n'))], [[5173, 'tcp:5173'], [8081, 'tcp:49152'], [3000, 'localabstract:other']]);

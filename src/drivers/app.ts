@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
-import { isWebView } from './android.js';
+import { isWebView, placeOf } from './names.js';
 import type { TargetHandle } from './types.js';
 
 /** How long the phone can take to say what is on its screen, which is about 200 ms when it has nothing else to do. */
@@ -28,7 +28,7 @@ interface ShowAppOptions {
   isWanted?: () => boolean;
 }
 
-/** What to say of a browser whose page is not on the screen: "The browser of <id> <problem>". */
+/** What to say of a browser whose page is not on the screen: "Chrome on Pixel 8 <problem>". */
 export interface Absence { problem: string; hint?: string }
 
 /**
@@ -109,17 +109,17 @@ export async function notShown(handle: TargetHandle, budget: Budget, absence?: A
 }
 
 export function absenceOf(
-  { descriptor: { id } }: TargetHandle,
+  handle: TargetHandle,
   { problem, hint }: Absence = { problem: 'stays behind another application of the phone' },
 ): ToolError {
-  const what = isWebView(id) ? 'application' : 'browser';
-  return new ToolError('browser_not_running', `The ${what} of ${id} ${problem}`, {
+  const what = isWebView(handle.descriptor.id) ? 'application' : 'browser';
+  return new ToolError('browser_not_running', `${placeOf(handle)} ${problem}`, {
     hint: hint ?? `Look at the phone: something can cover the ${what}, or ask you a question. Bring the ${what} to the `
       + 'front, then run the command again.',
     retryable: true,
   });
 }
 
-export function lockedScreen({ descriptor: { id } }: TargetHandle): ToolError {
-  return new ToolError('device_locked', `The screen of ${id} is locked or off: it gives no image`);
+export function lockedScreen({ descriptor: { serial }, deviceName = serial }: TargetHandle): ToolError {
+  return new ToolError('device_locked', `The screen of ${deviceName} is locked or off: it gives no image`);
 }

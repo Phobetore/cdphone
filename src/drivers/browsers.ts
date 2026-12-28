@@ -1,6 +1,8 @@
 import type { Adb } from '../adb/adb.js';
 import { parseActivity } from '../adb/parse.js';
 import { ToolError, toToolError } from '../core/errors.js';
+import { shellArgument } from '../core/shell.js';
+import { appIn } from './names.js';
 
 interface BrowserApp { package: string; slug: string; name: string }
 
@@ -74,11 +76,13 @@ async function resolveActivity(
 }
 
 /** What to say of a target that is not there, on a phone that can be used. "slug" is what follows the serial number. */
-export function notOpen(serial: string, slug: string): ToolError {
+export function notOpen(serial: string, slug: string, phone = serial): ToolError {
   const id = slug ? `${serial}:${slug}` : serial;
-  return new ToolError('browser_not_running', `The browser of ${id} is not open on the phone`, {
+  const what = slug ? browserFor(slug)?.name ?? appIn(slug) : 'The browser';
+  return new ToolError('browser_not_running', `${what} is not open on ${phone}`, {
+    target: id,
     hint: !slug || browserFor(slug)
-      ? `Run "cdphone open <url> -t ${id}", which also opens this browser.`
+      ? `Run "cdphone open <url> -t ${shellArgument(id)}", which also opens this browser.`
       : 'cdphone cannot open this one: show it on the phone yourself, then run the command again.',
   });
 }

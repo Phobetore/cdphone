@@ -57,7 +57,7 @@ test('scan lists local:default with a Chrome version, ready', async (t) => {
   const { driver } = setup;
   await driver.start();
   const { devices, targets } = await driver.scan();
-  assert.deepEqual(devices, [{ serial: 'local', label: 'This PC', driver: 'local', state: 'ready' }]);
+  assert.deepEqual(devices, [{ serial: 'local', label: 'This computer', driver: 'local', state: 'ready' }]);
   assert.equal(targets.length, 1);
   const [target] = targets;
   assert.match(target?.browser.name ?? '', /Chrome|Edg/);
@@ -67,7 +67,7 @@ test('scan lists local:default with a Chrome version, ready', async (t) => {
     driver: 'local',
     serial: 'local',
     browser: { slug: 'default', name: target?.browser.name, version: target?.browser.version },
-    capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic', thermal: false },
+    capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic' },
   });
 });
 
@@ -149,8 +149,8 @@ test('scan starts again a browser that has died, once', async (t) => {
 });
 
 /**
- * A driver whose browser can be made silent. On a busy PC, Windows can leave the port of a process that has ended open
- * for a while, without any answer.
+ * A driver whose browser can be made silent. On a busy computer, Windows can leave the port of a process that has ended
+ * open for a while, without any answer.
  */
 async function silenceable(t: TestContext) {
   const setup = localDriver(t);
@@ -336,7 +336,7 @@ test('a browser that opens its port and never answers is given up soon after the
   const { devices: [status] } = await driver.scan();
   assert.equal(status?.error?.code, 'timeout');
   assert.match(status?.error?.message ?? '', /opened its debugging port, but did not answer in time$/);
-  assert.match(status?.hint ?? '', /This PC may be too busy/);
+  assert.match(status?.hint ?? '', /This computer may be too busy/);
   // The browser is ended afterwards: with a port that does not answer, this takes 10 more seconds.
   assert.ok(elapsedMs < 10_000, `${elapsedMs} ms`);
   close();

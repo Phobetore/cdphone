@@ -4,7 +4,7 @@ import { isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
 import { isVisible } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
-import { isWebView } from '../drivers/android.js';
+import { isWebView, placeOf } from '../drivers/names.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 
 /** How long a browser can take to list its tabs before it seems to be frozen. */
@@ -21,7 +21,7 @@ const POLL_MS = 100;
 export type OnSilence = () => Promise<unknown>;
 
 export function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
-  return withTimeout(handle.cdpBase(), budget.left, `Connecting to ${handle.descriptor.id}`, budget.signal);
+  return withTimeout(handle.cdpBase(), budget.left, `Connecting to ${placeOf(handle)}`, budget.signal);
 }
 
 /**
@@ -64,7 +64,7 @@ async function askDespiteSilence<T>(
   }
 }
 
-/** The browser of this PC has a profile of its own, and a WebView only has the page of its application. */
+/** The browser of this computer has a profile of its own, and a WebView only has the page of its application. */
 export function hasTabsOfUser({ id, driver }: TargetDescriptor): boolean {
   return driver !== 'local' && !isWebView(id);
 }
@@ -82,7 +82,7 @@ export async function waitForTabs(
     if (tabs.length > 0) return tabs;
     // Only from its first answer, which can have taken a while.
     wait ??= new Budget('Waiting for the first tab', Math.min(FIRST_TAB_LIMIT_MS, budget.left / 2));
-    if (wait.isSpent) throw withoutTab(handle.descriptor.id);
+    if (wait.isSpent) throw withoutTab(handle);
     // If the signal ends it, the next request fails with the reason.
     await sleep(POLL_MS, undefined, { signal }).catch(() => {});
   }
@@ -129,7 +129,7 @@ export async function findShownTab(
     if (bringToFront) {
       await bringToFront();
     } else if (!isBusy && wait.isSpent) {
-      throw withoutShownTab(handle.descriptor, hasCrashed);
+      throw withoutShownTab(handle, hasCrashed);
     }
     await sleep(POLL_MS, undefined, { signal }).catch(() => {});
   }
@@ -163,18 +163,19 @@ async function stateOf(
   }
 }
 
-function withoutShownTab({ id, driver }: TargetDescriptor, hasCrashed: boolean): ToolError {
+function withoutShownTab(handle: TargetHandle, hasCrashed: boolean): ToolError {
+  const { id, driver } = handle.descriptor;
   const place = driver === 'local' ? 'Bring the window of this browser to the front'
     : `Bring ${isWebView(id) ? 'its application' : 'this browser'} to the front on the phone`;
   const [problem, remedy] = hasCrashed ? [', or its page has crashed', ', and load its page again'] : ['', ''];
-  return new ToolError('browser_not_running', `No tab is shown on ${id}${problem}`, {
+  return new ToolError('browser_not_running', `No tab is shown in ${placeOf(handle)}${problem}`, {
     hint: `${place}${remedy}. Then run the command again.`,
   });
 }
 
-function withoutTab(id: string): ToolError {
-  return new ToolError('browser_not_running', `No page is open on ${id}`, {
-    hint: isWebView(id)
+function withoutTab(handle: TargetHandle): ToolError {
+  return new ToolError('browser_not_running', `No page is open in ${placeOf(handle)}`, {
+    hint: isWebView(handle.descriptor.id)
       ? 'Only the application can open one: show a web page in it, then run the command again.'
       : 'Open one with "cdphone open <url>".',
   });

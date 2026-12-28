@@ -40,7 +40,7 @@ export function sweepTempDirs(): void {
 
 /**
  * Windows only ends a browser once each of its threads has had a processor, and keeps its files until then. On a busy
- * PC, no wait is long enough.
+ * computer, no wait is long enough.
  */
 function removeUnlessInUse(dir: string): void {
   try {

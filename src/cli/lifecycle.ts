@@ -39,7 +39,7 @@ const LOCK_FILE = 'starting.lock';
 const LOG_FILE = 'service.log';
 const LOG_LIMIT = 5_000_000;
 const POLL_MS = 50;
-// A phone that no longer answers can hold the service for 30 seconds, and a browser of this PC for 20 on Windows.
+// A phone that no longer answers can hold the service for 30 seconds, and a browser of this computer for 20 on Windows.
 const DOWN_LIMIT_MS = 60_000;
 /** Longer than any start. After that, the number in the lock is that of another program. */
 const LOCK_LIMIT_MS = 120_000;
@@ -193,7 +193,7 @@ function checkRequest(status: ServiceStatus, flags: Flags, config: Config): stri
     refuse(serve ? `serves ${serve.dir}` : 'serves no directory');
   }
   if (flags.serve !== undefined && serve?.isImplicit) refuse(`serves ${serve.dir} without what is hidden in it`);
-  if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this PC');
+  if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this computer');
   if (flags.noAndroid && drivers.includes('android')) refuse('uses the phones');
   return leftOut(status, config).map((name) => {
     const { message, hint } = startedWithout(name);

@@ -8,6 +8,7 @@ import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js'
 import {
   browserFor, findInstalled, launcherOf, nameForSlug, noneInstalled, notOpen, slugForPackage,
 } from './browsers.js';
+import { placeOf } from './names.js';
 import { ReversePorts } from './reverse-ports.js';
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
@@ -30,18 +31,18 @@ const FIRST_LOOK_LIMIT_MS = 10_000;
 const FAILURE_LIMIT = 3;
 
 const CAPABILITIES: Capabilities = {
-  cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real', thermal: true,
+  cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real',
 };
 
 interface AndroidOptions {
   adb: Adb;
-  /** Ports of this PC that every phone can reach at the same port of its own localhost. */
+  /** Ports of this computer that every phone can reach at the same port of its own localhost. */
   reversePorts: number[];
   /** Where the screen setting of each phone is kept while it is changed, by the identifier of the phone in Android. */
   savedSettings?: { read(): Promise<Record<string, string>>; write(v: Record<string, string>): Promise<void> };
   /** Where the ports that lead to the phones are kept while they are open, by "<serial> <name of the socket>". */
   savedForwards?: SavedPorts;
-  /** The same for the ports of the phones that lead to this PC, by "<serial> <port>". */
+  /** The same for the ports of the phones that lead to this computer, by "<serial> <port>". */
   savedReverses?: SavedPorts;
   /** A clock in milliseconds. */
   now?: () => number;
@@ -52,7 +53,7 @@ interface SavedPorts { read(): Promise<Record<string, number>>; write(ports: Rec
 interface Socket {
   readonly name: string;
   readonly inode: string;
-  /** The port of this PC that leads to it, or 0. */
+  /** The port of this computer that leads to it, or 0. */
   port: number;
   target?: TargetDescriptor;
   retryAt: number;
@@ -76,6 +77,8 @@ interface Phone {
   losses: number;
   /** What it is called, read once for each connection. Empty when it does not say. */
   name?: string;
+  /** What to call it in a sentence, even once it is gone: its last name, or else its model or its serial number. */
+  label: string;
   /** The activities that bring its applications to the front, by package. */
   readonly launchers: Map<string, string>;
   /** What the last look at it gave, since it was plugged in. Nothing until the first one ends. */
@@ -86,7 +89,7 @@ interface Phone {
   look?: Promise<void>;
   readonly sockets: Map<string, Socket>;
   readonly reversePorts: ReversePorts;
-  /** The ports that only this phone needs, each with the port of this PC where it leads. */
+  /** The ports that only this phone needs, each with the port of this computer where it leads. */
   readonly ownRoutes: Map<number, number>;
   /** Set when the phone does not respond at all, unless it was ready just before. It is then left alone for a while. */
   silence?: { error: ToolError; retryAt: number };
@@ -111,7 +114,7 @@ class AndroidDriver implements Driver {
   readonly #phones = new Map<string, Phone>();
   /** By the identifier of the phone in Android. */
   readonly #screens = new Map<string, Screen>();
-  /** The ports that every phone needs, each with the port of this PC where it leads. */
+  /** The ports that every phone needs, each with the port of this computer where it leads. */
   readonly #routes: Map<number, number>;
   #writing: Promise<void> = Promise.resolve();
   #savingForwards: Promise<void> = Promise.resolve();
@@ -158,18 +161,21 @@ class AndroidDriver implements Driver {
   }
 
   async acquire(id: string): Promise<TargetHandle> {
-    const { phone: { serial }, target } = this.#find(id);
+    const { phone, target } = this.#find(id);
+    const { serial } = phone;
+    const deviceName = this.#nameOf(phone);
     const shell = (command: string) => this.#adb.shell(serial, command);
     const { package: app } = target.browser;
     return {
       descriptor: target,
+      deviceName,
       cdpBase: async () => {
         const { phone, socket } = this.#find(id);
         return this.#openPort(phone, socket);
       },
       wake: async () => { await shell('input keyevent KEYCODE_WAKEUP'); },
       isLocked: async () => {
-        const answer = await readWindow(this.#adb, serial);
+        const answer = await readWindow(this.#adb, serial, deviceName);
         return parseKeyguard(answer) === true || parseAwake(answer) === false;
       },
       reverse: async (port, hostPort) => {
@@ -188,7 +194,9 @@ class AndroidDriver implements Driver {
       openUrl: async (url) => {
         const what = `-a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app ? ` -p ${app}` : ''}`;
         const problem = await this.#startActivity(serial, what);
-        if (problem) throw new ToolError('navigation_failed', `${id} did not open ${url.slice(0, 200)}: ${problem}`);
+        if (!problem) return;
+        const place = placeOf({ descriptor: target, deviceName });
+        throw new ToolError('navigation_failed', `${place} did not open ${url.slice(0, 200)}: ${problem}`);
       },
       deviceInfo: () => this.#deviceInfo(serial),
       screenCapture: () => this.#adb.screencap(serial),
@@ -197,9 +205,9 @@ class AndroidDriver implements Driver {
 
   async openBrowser(serial: string, slug?: string): Promise<{ id: string; name: string }> {
     const phone = this.#phones.get(serial);
-    if (!phone?.connected) throw unplugged(serial);
+    if (!phone?.connected) throw unplugged(serial, phone?.label);
     const wanted = slug === undefined ? undefined : browserFor(slug);
-    const label = phone.name || serial;
+    const { label } = phone;
     const found = await findInstalled(this.#adb, serial, wanted);
     if (!found) throw noneInstalled(label, wanted);
     const { browser, activity } = found;
@@ -261,17 +269,22 @@ class AndroidDriver implements Driver {
 
   async #scanAll(): Promise<ScanResult> {
     const listed = await this.#adb.devices();
-    const ready = listed.filter(({ state }) => state === 'device').map(({ serial }) => this.#phoneOf(serial));
+    const ready = listed.filter(({ state }) => state === 'device').map((device) => {
+      const phone = this.#phoneOf(device.serial);
+      if (phone.label === phone.serial) phone.label = labelOf(device);
+      return phone;
+    });
     for (const phone of this.#phones.values()) {
       if (ready.includes(phone)) phone.connected = true;
       else disconnect(phone);
     }
     await this.#lookAt(ready);
     const results = listed.map((device) => {
-      const { targets = [], ...outcome } = device.state === 'device'
-        ? this.#phoneOf(device.serial).known ?? failed(notAnswering(device.serial))
+      const phone = this.#phones.get(device.serial);
+      const { targets = [], ...outcome } = phone && device.state === 'device'
+        ? phone.known ?? failed(notAnswering(this.#nameOf(phone)))
         : notReady(device.state);
-      const label = labelOf(device, this.#phones.get(device.serial)?.name);
+      const label = labelOf(device, phone?.name);
       const status: DeviceStatus = { serial: device.serial, label, driver: 'android', ...outcome };
       return { status, targets };
     });
@@ -288,6 +301,12 @@ class AndroidDriver implements Driver {
     }));
     this.#phones.set(serial, phone);
     return phone;
+  }
+
+  /** What to call a phone in a sentence. Two phones can have the same name. */
+  #nameOf({ serial, label }: Phone): string {
+    const isShared = [...this.#phones.values()].some((other) => other.serial !== serial && other.label === label);
+    return isShared && label !== serial ? `${label} (${serial})` : label;
   }
 
   /** Updates what is known of these phones. A phone that is slow to answer goes on being looked at afterwards. */
@@ -364,6 +383,7 @@ class AndroidDriver implements Driver {
     if (phone.name !== undefined) return;
     try {
       phone.name = await readName(this.#adb, phone.serial) ?? '';
+      phone.label = phone.name || phone.label;
     } catch (e) {
       rethrowIfUnreachable(e);
       phone.name = '';
@@ -447,14 +467,14 @@ class AndroidDriver implements Driver {
     const now = this.#now();
     if (!phone.lockCheck || now >= phone.lockCheck.at + LOCK_CHECK_INTERVAL_MS) {
       phone.lockCheck = undefined;
-      phone.lockCheck = { at: now, isLocked: await this.#readLock(phone.serial) };
+      phone.lockCheck = { at: now, isLocked: await this.#readLock(phone) };
     }
     return phone.lockCheck.isLocked;
   }
 
-  async #readLock(serial: string): Promise<boolean> {
+  async #readLock(phone: Phone): Promise<boolean> {
     try {
-      return parseKeyguard(await readWindow(this.#adb, serial)) === true;
+      return parseKeyguard(await readWindow(this.#adb, phone.serial, this.#nameOf(phone))) === true;
     } catch (e) {
       const { code, message, hint } = toToolError(e);
       throw new ToolError(code, message, {
@@ -466,7 +486,7 @@ class AndroidDriver implements Driver {
 
   async #findTargets(phone: Phone): Promise<TargetDescriptor[]> {
     const { serial, sockets } = phone;
-    const inodes = await readSockets(this.#adb, serial);
+    const inodes = await readSockets(this.#adb, serial, this.#nameOf(phone));
     const closed = [...sockets.values()].filter(({ name, inode }) => inodes.get(name) !== inode);
     for (const { name } of closed) sockets.delete(name);
     await Promise.all(closed.map((socket) => this.#closePort(phone, socket).catch(() => {})));
@@ -549,19 +569,20 @@ class AndroidDriver implements Driver {
     for (const phone of this.#phones.values()) {
       const { serial, connected, known } = phone;
       if (!id.startsWith(`${serial}:`)) continue;
-      if (!connected || known?.state === 'offline') throw unplugged(serial, known?.hint);
-      if (!known) throw notAnswering(serial);
+      const name = this.#nameOf(phone);
+      if (!connected || known?.state === 'offline') throw unplugged(serial, name, known?.hint);
+      if (!known) throw notAnswering(name);
       const { state, hint, error } = known;
       if (state === 'unauthorized') {
-        throw new ToolError('device_unauthorized', `The phone ${serial} has not authorized this PC`, { hint });
+        throw new ToolError('device_unauthorized', `The phone ${name} has not authorized this computer`, { hint });
       }
-      if (state === 'locked') throw new ToolError('device_locked', `The phone ${serial} is locked`, { hint });
+      if (state === 'locked') throw new ToolError('device_locked', `The phone ${name} is locked`, { hint });
       for (const socket of phone.sockets.values()) {
         if (socket.target?.id === id) return { phone, socket, target: socket.target };
       }
       // Last, because a browser found by an earlier look can still answer.
       if (error) throw new ToolError(error.code, error.message, error);
-      throw notOpen(serial, id.slice(serial.length + 1));
+      throw notOpen(serial, id.slice(serial.length + 1), name);
     }
     throw new ToolError('target_not_found', `There is no target ${id}`);
   }
@@ -605,7 +626,8 @@ class AndroidDriver implements Driver {
       const command = original === 'null' ? `settings delete ${STAY_ON}` : `settings put ${STAY_ON} ${original}`;
       const problem = await this.#shellOnAny(serials, command);
       if (problem) {
-        const consequence = `The phone ${serials.join(', ')} may keep its screen on while it is plugged in`;
+        const names = serials.map((serial) => this.#nameOf(this.#phoneOf(serial)));
+        const consequence = `The phone ${names.join(', ')} may keep its screen on while it is plugged in`;
         throw new ToolError(problem.code, `${consequence}. Its setting was not restored: ${problem.message}`, {
           hint: 'Plug the phone in, run "cdphone up", then "cdphone down". If this fails again, change "Stay awake" in '
             + 'the developer options of the phone.',
@@ -650,13 +672,13 @@ export function labelOf({ serial, model }: AdbDevice, name?: string): string {
   return name || (model?.replaceAll('_', ' ') ?? serial);
 }
 
-/** The answer of "dumpsys window", for parseKeyguard and parseAwake. */
-export async function readWindow(adb: Adb, serial: string): Promise<string> {
+/** The answer of "dumpsys window", for parseKeyguard and parseAwake. "name" is what an error calls the phone. */
+export async function readWindow(adb: Adb, serial: string, name: string): Promise<string> {
   // Without its last word, the answer was cut short by the loss of the phone, which adb does not report. It is
   // empty while the phone is starting, and incomplete when dumpsys itself gives up, on a phone that is only busy.
   const answer = (await adb.shell(serial, `dumpsys window && echo ${END}`)).trim();
   if (!answer.endsWith(END) || answer === END || answer.includes(' DUMP TIMEOUT ')) {
-    throw new ToolError('timeout', `The phone ${serial} did not say whether it is locked`, {
+    throw new ToolError('timeout', `The phone ${name} did not say whether it is locked`, {
       hint: hintFor('device_offline'),
       retryable: true,
     });
@@ -675,22 +697,17 @@ async function readVisibleApps(adb: Adb, serial: string): Promise<string[] | und
   }
 }
 
-/** The DevTools sockets open on the phone: their inodes, by name. */
-export async function readSockets(adb: Adb, serial: string): Promise<Map<string, string>> {
+/** The DevTools sockets open on the phone: their inodes, by name. "name" is what an error calls the phone. */
+export async function readSockets(adb: Adb, serial: string, name: string): Promise<Map<string, string>> {
   const table = await adb.shell(serial, 'cat /proc/net/unix');
   // This file is never empty, but a command cut short by the loss of the phone can end without an error.
-  if (!table.trim()) throw unplugged(serial);
+  if (!table.trim()) throw unplugged(serial, name);
   return parseDevtoolsInodes(table);
 }
 
 /** Whether this DevTools socket is that of a page inside an application, and not of a browser. */
 export function isWebViewSocket(name: string): boolean {
   return name.startsWith('webview_devtools_remote');
-}
-
-/** The same, from the id of the target. A WebView shows the page that its application chose, and opens no tab. */
-export function isWebView(id: string): boolean {
-  return id.includes(':webview:');
 }
 
 /** What to do about a browser whose socket is open on this phone, and that gives no answer there. */
@@ -701,6 +718,7 @@ export function silentBrowserHint(phone: string): string {
 function newPhone(serial: string, reversePorts: ReversePorts): Phone {
   return {
     serial,
+    label: serial,
     connected: false,
     losses: 0,
     failures: 0,
@@ -734,12 +752,13 @@ function forget(phone: Phone): void {
   }
 }
 
-function unplugged(serial: string, hint?: string): ToolError {
-  return new ToolError('device_offline', `The phone ${serial} is no longer connected`, { hint, retryable: true });
+function unplugged(serial: string, name = serial, hint?: string): ToolError {
+  const message = `The phone ${name} is no longer connected`;
+  return new ToolError('device_offline', message, { hint, retryable: true, target: serial });
 }
 
-function notAnswering(serial: string): ToolError {
-  return new ToolError('timeout', `The phone ${serial} has not answered yet`, {
+function notAnswering(name: string): ToolError {
+  return new ToolError('timeout', `The phone ${name} has not answered yet`, {
     hint: 'Wait a few seconds, then run the command again. If this goes on, unplug the phone and plug it back in.',
     retryable: true,
   });

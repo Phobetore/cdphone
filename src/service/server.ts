@@ -53,7 +53,7 @@ interface ServiceOptions {
   cwd: string;
   /** Those of the configuration by default. */
   drivers?: Driver[];
-  /** Runs the commands of adb. By default, with the adb of the configuration, or the one found on this PC. */
+  /** Runs the commands of adb. By default, with the adb of the configuration, or the one found on this computer. */
   adbExec?: Exec;
   /** Where the server of adb listens. By default, the one that this adb uses, and none with an "adbExec". */
   adbServer?: ServerAddress;
@@ -62,7 +62,8 @@ interface ServiceOptions {
 
 const REFRESH_INTERVAL_MS = 2000;
 const REFRESH_LIMIT_MS = 3000;
-// The first command can come right after the first look, and has to be told why the browser of this PC did not start.
+// The first command can come right after the first look, and has to be told why the browser of this computer did not
+// start.
 const FIRST_REFRESH_LIMIT_MS = START_LIMIT_MS + 1000;
 const DRIVER_STOP_LIMIT_MS = 30_000;
 const CLOSE_LIMIT_MS = 1000;
@@ -110,10 +111,11 @@ function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reve
   return drivers;
 }
 
-/** Says that adb is missing in place of the phones. The browser of this PC does not need it. */
+/** Says that adb is missing in place of the phones. The browser of this computer does not need it. */
 function withoutAdb(adbPath: string | null): Driver {
   const failure = async (): Promise<never> => {
-    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
+    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
+    throw new ToolError('adb_not_found', message, {
       hint: `${hintFor('adb_not_found')} Then run "cdphone down" and "cdphone up".`,
     });
   };
@@ -138,7 +140,7 @@ class Service implements RunningService {
   readonly #problems = new Map<string, string>();
   /** Kept when a target goes away, for its console to go on when it comes back. */
   readonly #pages = new Map<string, CurrentPage>();
-  /** What leads the phones to the servers of this PC, by the port of the server. */
+  /** What leads the phones to the servers of this computer, by the port of the server. */
   readonly #relays = new Map<number, Promise<Relay>>();
   readonly #ending = new AbortController();
   #files: StaticServer | undefined;
@@ -324,7 +326,7 @@ class Service implements RunningService {
     const known = this.#pages.get(id);
     if (known) return known;
     const log = (line: string) => this.opts.log(`${id}: ${line}`);
-    // The browser of this PC ends with the service, and its tabs with it.
+    // The browser of this computer ends with the service, and its tabs with it.
     const memory = { last: this.tabs[id], save: (tab: KnownTab) => this.#saveTab(id, tab) };
     const page = new CurrentPage(log, id.startsWith('local:') ? undefined : memory);
     this.#pages.set(id, page);
@@ -422,13 +424,14 @@ class Service implements RunningService {
       return { status: 200, body: toText(ok(data, { target, startedAt, note })) };
     } catch (e) {
       const status = e instanceof Refusal ? e.status : 200;
+      target ??= toToolError(e).target;
       return { status, body: JSON.stringify(fail(e, { target, startedAt, note })) };
     }
   }
 
   #authorize({ headers: { host = '', origin, authorization = '' } }: IncomingMessage): void {
     const hosts = [`127.0.0.1:${this.controlPort}`, `localhost:${this.controlPort}`];
-    // A web site can make its own name lead to this PC.
+    // A web site can make its own name lead to this computer.
     if (!hosts.includes(host.toLowerCase())) {
       throw new Refusal(403, `The Host header must be ${hosts.join(' or ')}`);
     }

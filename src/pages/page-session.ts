@@ -9,7 +9,7 @@ import { cropPng, pngSize } from '../core/png.js';
 
 export interface ConsoleEntry {
   seq: number;
-  /** Milliseconds since the epoch, by the clock of the device, or of this PC for a dialog box. */
+  /** Milliseconds since the epoch, by the clock of the device, or of this computer for a dialog box. */
   ts: number;
   kind: 'log' | 'debug' | 'info' | 'warning' | 'error' | 'exception' | 'browser';
   text: string;
@@ -135,7 +135,7 @@ export class PageSession {
     { timeoutMs, signal, isGuest = false, ...options }: Limits & SessionOptions,
   ): Promise<PageSession> {
     const budget = new Budget('Attaching to the page', timeoutMs, {
-      hint: 'Check that the phone screen is on and that no dialog box is open on the page. '
+      hint: 'Check that no dialog box is open on the page and, if it is on a phone, that the screen is on. '
         + 'Allow more time with --timeout if the page is slow.',
       signal,
     });

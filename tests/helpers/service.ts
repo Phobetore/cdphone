@@ -20,7 +20,7 @@ import { setEnv, tempDir } from './system.js';
 export const SERIAL = 'R5CT1234';
 export const PHONE = `${SERIAL}:chrome`;
 
-/** A configuration that uses no fixed port. Without a browser to launch, the one of this PC is left out. */
+/** A configuration that uses no fixed port. Without a browser to launch, the one of this computer is left out. */
 export async function testConfig(chromePath: string | undefined, changes: DeepPartial<Config> = {}): Promise<Config> {
   const { serve, gateway, local, android, aliases } = changes;
   return {
@@ -84,7 +84,7 @@ function untilTrue(valueOf: (expression: string) => Promise<unknown>) {
   };
 }
 
-/** A service with the browser of this PC only. Its target is "local:default", unless the backend is changed. */
+/** A service with the browser of this computer only. Its target is "local:default", unless the backend is changed. */
 export async function localService(t: TestContext, changes: DeepPartial<Config> = {}) {
   const chromePath = chromeOrSkip(t);
   if (!chromePath) return undefined;

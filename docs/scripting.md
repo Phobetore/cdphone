@@ -14,9 +14,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
+const isWindows = process.platform === 'win32';
 
 async function cdphone(...args) {
-  const { stdout } = await run('cdphone', args, { shell: process.platform === 'win32' }).catch((e) => e);
+  const quoted = isWindows ? args.map((arg) => `"${arg}"`) : args;
+  const { stdout } = await run('cdphone', quoted, { shell: isWindows }).catch((e) => e);
   const { ok, data, error } = JSON.parse(stdout);
   if (!ok) throw new Error(`${error.message}. ${error.hint}`);
   return data;
@@ -29,8 +31,10 @@ console.log(errors.map(({ text }) => text).join('\n') || 'No error');
 process.exitCode = errors.length > 0 ? 1 : 0;
 ```
 
-On Windows, `shell` is needed because npm installs commands as `.cmd` files. It also means that the arguments go through
-a shell: for anything longer than a word, write the JavaScript in a file and use `cdphone eval --file check.js`.
+On Windows, `shell` is needed because npm installs commands as `.cmd` files. The arguments then go through a shell, even
+the addresses. Between double quotes, it leaves a space or a `&` alone, but neither a `"` nor something like `%PATH%`.
+So write your JavaScript in a file, for `cdphone eval --file check.js`, and never pass a text that comes from somewhere
+else, such as an address that a user gives: it could run another command.
 
 In a shell script, `jq` reads the same answers:
 
@@ -57,8 +61,8 @@ $ cdphone devices
   Without -t, the commands go to Chrome on Pixel 8.
 ```
 
-The first browser of a phone usually gets 9222, and that of this computer 9322, or the next free port. A target then
-keeps its port from one start of the service to the next, so a script can keep the address.
+The first browser of a phone usually gets 9222, that of this computer 9322, and the first WebView 9422, or the next free
+port. A target then keeps its port from one start of the service to the next, so a script can keep the address.
 
 With [Puppeteer](https://pptr.dev) (`npm install puppeteer-core`):
 
@@ -87,12 +91,12 @@ await page.close();
 await browser.close();
 ```
 
-[examples/witness-bench.mjs](../examples/witness-bench.mjs) does the same with nothing but Node.js: it opens a tab,
+[examples/raw-cdp.mjs](../examples/raw-cdp.mjs) does the same with nothing but Node.js: it opens a tab,
 loads a scene, touches it, takes a screenshot and closes the tab. Here in the browser of this computer:
 
 ```console
 $ cdphone up --serve examples/pages
-$ node examples/witness-bench.mjs 9322 http://localhost:4780/scene.html
+$ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
 {"ok":true,"renderer":"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)","pixel":[102,153,51,255],"screenshotBytes":3265,"consoleLines":1,"touchSeen":true}
 ```
 

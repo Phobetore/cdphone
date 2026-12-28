@@ -23,9 +23,9 @@ export function serverAddress(env: NodeJS.ProcessEnv = process.env): ServerAddre
 }
 
 /**
- * Makes a port of the phone lead to a port of this PC, for the programs of the phone only. The command "adb reverse"
- * opens it on every network of the phone, and refuses any address, but its server does not. Gives the port of the
- * phone that is open: a version of Android that does not know this form can choose another one. Fails with NoAnswer
+ * Makes a port of the phone lead to a port of this computer, for the programs of the phone only. The command "adb
+ * reverse" opens it on every network of the phone, and refuses any address, but its server does not. Gives the port of
+ * the phone that is open: a version of Android that does not know this form can choose another one. Fails with NoAnswer
  * when nothing tells whether a port is open.
  */
 export async function reverseOnLocalhost(

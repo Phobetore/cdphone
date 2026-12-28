@@ -6,12 +6,13 @@ import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { answeringHosts } from '../core/ports.js';
-import { readPorts, stateDir } from '../core/state.js';
+import { openStateDir, readPorts, stateDir } from '../core/state.js';
 import {
-  isWebView, isWebViewSocket, labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
+  isWebViewSocket, labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
 import { browserFor, findInstalled, noneInstalled } from '../drivers/browsers.js';
 import { findChrome } from '../drivers/local-chrome.js';
+import { isWebView } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { DeviceStatus } from '../drivers/types.js';
 import { NoService, STOPPING, type callService } from '../service/client.js';
@@ -39,7 +40,7 @@ export interface DoctorContext {
   openTab?: typeof openOwnTab;
   /**
    * The id or the alias of the only target to check, or what designates the only device. By default, every browser of
-   * the phones, or else of this PC. A WebView only counts when it is named, as for the other commands.
+   * the phones, or else of this computer. A WebView only counts when it is named, as for the other commands.
    */
   target?: string;
   /** To follow the checks: called when each one starts, then with its result. */
@@ -56,7 +57,7 @@ type CheckId = 'node' | 'adb' | 'devices' | 'authorization' | 'screen' | 'browse
 const PHONE_CHECKS: CheckId[] = ['adb', 'devices', 'authorization', 'screen', 'browsers'];
 
 /** Goes before the path of the browser that cdphone uses here, at the end of what is said of those of the phones. */
-export const BROWSER_HERE = '. On this PC, cdphone uses ';
+export const BROWSER_HERE = '. On this computer, cdphone uses ';
 
 /** The checks as they are given, each with those that it cannot do without. */
 const NEEDS: Record<CheckId, CheckId[]> = {
@@ -102,7 +103,7 @@ export function runDoctor(ctx: DoctorContext): Promise<CheckResult[]> {
 export function doctorExitCode(results: CheckResult[]): number {
   const first = results.find(isRed);
   if (!first) return 0;
-  // A check of the page can fail because something is missing on the PC, such as its browser.
+  // A check of the page can fail because something is missing on the computer, such as its browser.
   const isOnPc = ENVIRONMENT_CHECKS.includes(first.id) || (first.code !== undefined && exitCodeFor(first.code) === 3);
   return isOnPc ? 3 : 4;
 }
@@ -171,7 +172,7 @@ class Examination {
 
   async #resultOf(id: CheckId, work: () => Promise<Outcome>): Promise<Omit<CheckResult, 'id'>> {
     const skip = (detail: string) => ({ ok: false, skipped: true, detail });
-    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this PC');
+    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this computer');
     const cause = NEEDS[id].find((need) => isRed(this.#results.get(need)!));
     if (cause) return skip(`Not checked, because of the problem with "${cause}"`);
     try {
@@ -187,15 +188,17 @@ class Examination {
   get #adb(): Adb {
     const { adb, config: { android: { adbPath } } } = this.ctx;
     if (adb) return adb;
-    throw new ToolError('adb_not_found', adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this PC', {
+    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
+    throw new ToolError('adb_not_found', message, {
       hint: hintFor('adb_not_found') + this.#adviceForPc,
     });
   }
 
-  /** How to leave the phones out, if the browser of this PC can be checked. */
+  /** How to leave the phones out, if the browser of this computer can be checked. */
   get #adviceForPc(): string {
     const { enabled, backends } = this.ctx.config.local;
-    return enabled && backends.length > 0 ? ' To check the browser of this PC only, use --target local.' : '';
+    if (!enabled || backends.length === 0) return '';
+    return ' To check the browser of this computer only: "cdphone doctor -t local".';
   }
 
   /** The id of the only target to check. Undefined when it is a whole device, or all of them. */
@@ -272,12 +275,12 @@ class Examination {
       const state = states.get(serial)!;
       if (state !== 'device') throw new ToolError('device_unauthorized', state, { hint: notReady(state).hint });
     });
-    return 'This PC is authorized';
+    return 'This computer is authorized';
   }
 
   async #checkScreens(): Promise<Outcome> {
     await this.#onEach(this.#serials, async (serial) => {
-      if (parseKeyguard(await readWindow(this.#adb, serial)) !== true) return;
+      if (parseKeyguard(await readWindow(this.#adb, serial, this.#nameOf(serial))) !== true) return;
       throw new ToolError('device_locked', 'the phone is locked', {
         hint: 'Unlock the phone once. While the service runs, its screen then stays on as long as it is plugged in.',
       });
@@ -287,7 +290,7 @@ class Examination {
 
   async #findBrowsers(): Promise<Outcome> {
     const sockets = await this.#onEach(this.#serials, async (serial) => (
-      [...(await readSockets(this.#adb, serial)).keys()]
+      [...(await readSockets(this.#adb, serial, this.#nameOf(serial))).keys()]
     ));
     this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
     const hasSocket = (name: string) => this.#isForWebView || !isWebViewSocket(name);
@@ -329,7 +332,10 @@ class Examination {
     return names.join(', ');
   }
 
-  /** Whatever the state of the phones: several browsers can be installed on this PC, and cdphone takes one of them. */
+  /**
+   * Whatever the state of the phones: several browsers can be installed on this computer, and cdphone takes one of
+   * them.
+   */
   #noteBrowserOfPc(result: CheckResult): void {
     const { enabled, chromePath } = this.ctx.config.local;
     if (!enabled) return;
@@ -347,6 +353,8 @@ class Examination {
     } catch (e) {
       const { code, message } = toToolError(e);
       if (e instanceof NoService || message === STOPPING) {
+        // The first command creates this directory, and fails at once if it cannot.
+        await openStateDir();
         return { skipped: 'The service is not running. It starts with the first command' };
       }
       if (code !== 'timeout') throw e;
@@ -429,8 +437,8 @@ class Examination {
   }
 
   /**
-   * Tells which servers of this PC the pages of the phones cannot reach through android.reversePorts. A server that is
-   * not started, or a port opened by another tool, is no problem of cdphone itself.
+   * Tells which servers of this computer the pages of the phones cannot reach through android.reversePorts. A server
+   * that is not started, or a port opened by another tool, is no problem of cdphone itself.
    */
   async #noteReversePorts(): Promise<void> {
     if (this.#isOnPc) return;
@@ -438,7 +446,7 @@ class Examination {
     const hosts = await Promise.all(reversePorts.map(answeringHosts));
     const silent = reversePorts.filter((_, i) => hosts[i]!.length === 0);
     const notes = silent.length === 0 ? [] : [
-      `Nothing answers on port${silent.length > 1 ? 's' : ''} ${silent.join(', ')} of this PC, which `
+      `Nothing answers on port${silent.length > 1 ? 's' : ''} ${silent.join(', ')} of this computer, which `
         + 'android.reversePorts opens on the phones: start the server if a page needs it',
     ];
     for (const serial of this.#serials) {
@@ -487,7 +495,7 @@ class Examination {
     }
     if (this.#expected.length === 0) return { skipped: 'No browser is open yet' };
     if (await this.#isWantedClosed()) {
-      return { skipped: `${this.#wantedBrowser!.name} is not open yet. "cdphone open" opens it with the same --target` };
+      return { skipped: `${this.#wantedBrowser!.name} is not open yet. "cdphone open" opens it with the same -t` };
     }
     const { left } = this.#budget;
     const timeoutMs = left - Math.min(ANSWER_MARGIN_MS, left / 2);
@@ -499,7 +507,7 @@ class Examination {
       throw new ToolError(code, message, { hint: [hint, ...advice].join(' ') });
     });
     const others = this.#targets.map(({ id }) => id).filter((id) => isWebView(id) && !ids.includes(id));
-    const note = others.length > 0 ? [`Use --target to check a WebView too: ${others.join(', ')}`] : [];
+    const note = others.length > 0 ? [`Use -t to check a WebView too: ${others.join(', ')}`] : [];
     const warnings = [...this.#warnings, ...advice];
     const places = ids.map((id) => this.#placeOf(id)).join(', ');
     return [`"1+1" gave 2 in ${places}`, ...note, ...(warnings.length > 0 ? [warnings.join(' ')] : [])].join('. ');
@@ -596,7 +604,7 @@ class Examination {
   /** Throws unless this address leads to cdphone. */
   async #load(tab: OwnTab, url: string, timeoutMs: number): Promise<void> {
     const budget = new Budget(`Loading ${url}`, timeoutMs);
-    // An empty page, like a web site, is not allowed to reach this PC: only a page that comes from there is.
+    // An empty page, like a web site, is not allowed to reach this computer: only a page that comes from there is.
     await tab.navigate(url, budget.left);
     const answer = await tab.evaluate('fetch("").then((answer) => answer.text())', budget.left);
     if (answer !== '{"ok":true}') throw new Error(`another program answers at ${url}`);

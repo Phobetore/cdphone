@@ -29,13 +29,13 @@ const withoutColours = (text: string) => text.replace(/\u001b\[[\d;]*m/g, '');
 const phone = (serial: string, label: string, state: DeviceStatus['state'] = 'ready', hint?: string): DeviceStatus => (
   { serial, label, driver: 'android', state, ...(hint && { hint }) }
 );
-const computer: DeviceStatus = { serial: 'local', label: 'This PC', driver: 'local', state: 'ready' };
+const computer: DeviceStatus = { serial: 'local', label: 'This computer', driver: 'local', state: 'ready' };
 const browser = (id: string, name: string, gatewayPort: number | null, alias?: string): ListedTarget => ({
   id,
   driver: id.startsWith('local:') ? 'local' : 'android',
   serial: id.split(':')[0]!,
   browser: { slug: id.split(':').slice(1).join(':'), name, version: '151.0.7350.12' },
-  capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real', thermal: false },
+  capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real' },
   gatewayPort,
   ...(alias && { alias }),
 });
@@ -60,6 +60,17 @@ test('devices shows each phone with its browsers, what to give to -t, and what t
     '',
   ].join('\n'));
   assert.ok(show('devices', several, {}, { columns: 64 }).includes('-t R5CT1234:chrome   :9222'));
+});
+
+test('what designates a phone can be copied as it is, even when its serial number has spaces', () => {
+  // As the one that adb gives to a phone over Wi-Fi, when another one has the same name.
+  const serial = 'adb-R5CT1234-abCDef (2)._adb-tls-connect._tcp';
+  const quoted = (text: string) => (process.platform === 'win32' ? `"${text}"` : `'${text}'`);
+  const devices = [phone(serial, 'Pixel 8')];
+  const one = [browser(`${serial}:chrome`, 'Chrome', 9222)];
+  assert.ok(show('devices', { devices, targets: one }).includes(`-t ${quoted(serial)} `));
+  const two = [...one, browser(`${serial}:brave`, 'Brave', 9223)];
+  assert.ok(show('devices', { devices, targets: two }).includes(`-t ${quoted(`${serial}:brave`)} `));
 });
 
 test('devices gives the browsers the same shape, however narrow the terminal is', () => {
@@ -147,7 +158,7 @@ test('devices says that no phone is connected, unless the phones are left out', 
 });
 
 test('devices tells what is wrong when no phone can be looked at, or when adb does not know a phone', () => {
-  const error = new ToolError('adb_not_found', 'adb was not found on this PC').toBody();
+  const error = new ToolError('adb_not_found', 'adb was not found on this computer').toBody();
   const missing: DeviceStatus = {
     serial: 'android', label: 'Android phones', driver: 'android', state: 'unavailable', hint: 'Install adb.', error,
   };
@@ -331,10 +342,6 @@ test('an error shows its message, its code, then what to do, where the commands 
   assert.equal(showError(new ToolError('page_exception', 'Uncaught Error: x\n    at y', { hint: 'Fix it.' })), [
     '✗ Uncaught Error: x   page_exception', '      at y', '  → Fix it.',
   ].join('\n'));
-  const thrown = new ToolError('page_exception', 'Uncaught Error: use --target on this PC', { hint: 'See this PC.' });
-  assert.equal(showError(thrown), [
-    '✗ Uncaught Error: use --target on this PC   page_exception', '  → See this computer.',
-  ].join('\n'), 'what the page says is not changed');
   const late = new ToolError('timeout', 'It did not finish within 300 ms', { hint: 'Wait.' });
   assert.equal(showError(late, { columns: 30 }), [
     '✗ It did not finish within 300', '  ms   timeout', '  → Wait.',
@@ -364,8 +371,8 @@ test('doctor names each check, tells its result with a sign, and puts the advice
   assert.equal(lines(check('service', { detail: 'The service is not running', hint: 'Start it.' }), { columns: 60 }), [
     '✗ Service', '    The service is not running', '    → Start it.',
   ].join('\n'));
-  const hint = 'Install adb. To check the browser of this PC only, use --target local.';
-  assert.equal(lines(check('adb', { detail: 'adb was not found on this PC', hint }), { columns: 150 }), [
+  const hint = 'Install adb. To check the browser of this computer only: "cdphone doctor -t local".';
+  assert.equal(lines(check('adb', { detail: 'adb was not found on this computer', hint }), { columns: 150 }), [
     '✗ adb                              adb was not found on this computer',
     '                                   → Install adb. To check the browser of this computer only: '
       + '"cdphone doctor -t local".',

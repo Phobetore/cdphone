@@ -1,7 +1,7 @@
 // Drives examples/pages/scene.html with the DevTools Protocol alone, like any script written for a Chrome started with
 // --remote-debugging-port. It needs nothing but Node.js: if it passes on the port of a target, so can other scripts.
 //
-//   node examples/witness-bench.mjs <port> <address of scene.html>
+//   node examples/raw-cdp.mjs <port> <address of scene.html>
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const LIMIT_MS = 30_000;
@@ -17,7 +17,7 @@ const [port, address] = process.argv.slice(2);
 const result = { ok: false, renderer: null, pixel: null, screenshotBytes: 0, consoleLines: 0, touchSeen: false };
 
 try {
-  if (!port || !URL.canParse(address)) throw new Error('Usage: node witness-bench.mjs <port> <address of scene.html>');
+  if (!port || !URL.canParse(address)) throw new Error('Usage: node raw-cdp.mjs <port> <address of scene.html>');
   await run();
   const { renderer, pixel, screenshotBytes, consoleLines, touchSeen } = result;
   const isDrawn = CENTRE.every((value, i) => Math.abs(value - pixel[i]) <= 1);
@@ -100,7 +100,7 @@ async function connect(url) {
     for (const { reject } of calls.values()) reject(problem);
     socket.close();
   };
-  const limit = setTimeout(() => end(`The bench did not finish within ${LIMIT_MS} ms`), LIMIT_MS);
+  const limit = setTimeout(() => end(`The script did not finish within ${LIMIT_MS} ms`), LIMIT_MS);
   socket.onopen = opened.resolve;
   socket.onclose = () => end(`The connection to ${url} has ended`);
   socket.onmessage = ({ data }) => {

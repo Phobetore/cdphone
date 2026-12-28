@@ -29,7 +29,7 @@ npm test
 | | |
 |---|---|
 | `npm run typecheck` | checks the types of the sources and of the tests |
-| `npm test` | builds, then runs all the tests: about two minutes |
+| `npm test` | builds, then runs all the tests, which takes several minutes |
 | `node --import tsx --test tests/gateway.test.ts` | runs one file, after a build |
 
 The tests launch the browser named by `CDPHONE_CHROME`, or else one that is installed, always with a temporary profile.
@@ -42,9 +42,11 @@ fake `adb`, in `tests/helpers/fake-adb.ts`.
 |---|---|
 | `src/cli` | the commands, their options and what they print |
 | `src/service` | the process in the background, which knows the devices and runs the commands |
-| `src/drivers` | one file for each kind of device: phones through `adb`, browser of the computer |
+| `src/drivers` | the phones, and the browser of the computer |
+| `src/adb` | the program `adb` and its server, and what the phones answer |
 | `src/gateway` | the port given to each browser, for other tools |
 | `src/pages`, `src/cdp` | the session with a page, and the DevTools Protocol under it |
+| `src/trial` | what runs a script of cdphone in the page, as `cdphone info` does |
 | `src/serve` | the file server |
 | `src/doctor` | the checks of `cdphone doctor` |
 | `src/core` | errors, configuration, state on the disk |

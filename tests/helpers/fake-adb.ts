@@ -27,7 +27,7 @@ export interface FakePhone {
   locked: boolean;
   /** The value of stay_on_while_plugged_in, "null" when it is not set. */
   stayOn: string;
-  /** The DevTools sockets open on the phone, each with the port of this PC where a browser answers for it. */
+  /** The DevTools sockets open on the phone, each with the port of this computer where a browser answers for it. */
   sockets: Record<string, number>;
   /** The browsers installed on the phone and not disabled, by package, with what happens when each one is opened. */
   browsers: Record<string, () => void>;
@@ -201,7 +201,7 @@ export class FakeAdb {
     }
     const asked = Number(from.replace('tcp:', ''));
     const browser = sockets[to.replace('localabstract:', '')];
-    // The browser listens on this port of the PC, so no other port can lead to it.
+    // The browser listens on this port of the computer, so no other port can lead to it.
     if (asked && browser && asked !== browser) throw new Error(`adb: error: cannot bind listener: ${from} is in use`);
     // The real adb also opens a port for a socket that does not exist. Nothing answers on port 1.
     const port = asked || browser || 1;

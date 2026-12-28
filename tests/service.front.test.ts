@@ -166,7 +166,7 @@ test('a page that draws nothing is not on the screen, even when Android sees its
   await Promise.all(commands.map(async ([command, body]) => {
     const { ms, result } = await timed(failure(command, { ...body, timeoutMs: 30_000 }));
     assert.deepEqual([result.code, result.retryable], ['browser_not_running', true], result.message);
-    assert.match(result.message, /^The browser of R5CT1234:brave does not show its page$/);
+    assert.match(result.message, /^Brave on SM-S901U does not show its page$/);
     assert.match(result.hint, /another screen of the browser/);
     assert.ok(ms < 10_000, `${command}: ${ms} ms`);
   }));
@@ -223,7 +223,7 @@ test('a browser left during a capture or a touch is told at once, and comes back
     browser.interrupt(method, () => show([HOME]));
     const { ms, result } = await timed(failure(command, { ...body, timeoutMs: 30_000 }));
     assert.deepEqual([result.code, result.retryable], ['browser_not_running', true], result.message);
-    assert.match(result.message, /^The browser of R5CT1234:brave went behind another application of the phone$/);
+    assert.match(result.message, /^Brave on SM-S901U went behind another application of the phone$/);
     assert.match(result.hint, /^Run the command again/);
     assert.ok(ms < 5000, `${command}: ${ms} ms`);
     await call(command, { ...body, timeoutMs });
@@ -309,7 +309,7 @@ test('what takes long is only given up once the page or Android says that it has
   );
   // A page that is busy with a touch does not say that it is shown.
   for (isInFront of [true, undefined]) assert.equal(await run(() => sleep(700, 'done')), 'done');
-  // On this PC, there is no other application to come back from.
+  // On this computer, there is no other application to come back from.
   display = 'hidden';
   assert.equal(await run(() => sleep(700, 'done'), { descriptor: { id: 'local:default' } } as TargetHandle), 'done');
 
@@ -435,7 +435,7 @@ test('when the browser stays behind, shot, touch and open say so soon, and a scr
     const { ms, result } = await timed(failure(command, { ...body, timeoutMs: 30_000 }));
     assert.ok(ms < 10_000, `${command}: ${ms} ms`);
     assert.deepEqual([result.code, result.retryable], ['browser_not_running', true], result.message);
-    assert.match(result.message, /^The browser of R5CT1234:brave stays behind another application of the phone$/);
+    assert.match(result.message, /^Brave on SM-S901U stays behind another application of the phone$/);
     assert.match(result.hint, /^Look at the phone: /);
     assert.doesNotMatch(result.hint, /--timeout/);
   }));
@@ -594,7 +594,7 @@ test('a tab behind another one is not a browser behind another application', asy
   await other.send('Page.bringToFront');
   assert.equal(browser.onScreen, 'https://user.example/');
   const looks = fake.received(LOOK).length;
-  // They wait for their page to be shown, as they would in a browser of this PC.
+  // They wait for their page to be shown, as they would in a browser of this computer.
   const touches = Array.from({ length: 50 }, () => page.send('Input.dispatchTouchEvent', { type: 'touchStart' }));
   await sleep(1000);
   assert.deepEqual([browser.touches, fake.received('am start')], [[], []]);

@@ -35,7 +35,7 @@ test('profilesAreGone refuses the profile of a browser that still runs', async (
   const profileRoot = tempDir(t);
   const chrome = await launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: 30_000, profileRoot });
   cleanUp(t, () => chrome.kill());
-  // On a busy PC, one that has just started can take longer to answer than one that is ending.
+  // On a busy computer, one that has just started can take longer to answer than one that is ending.
   await getVersion(chrome.base, 30_000);
   await assert.rejects(profilesAreGone(profileRoot, undefined, 100), /still there/);
   await chrome.kill();

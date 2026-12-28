@@ -67,16 +67,20 @@ async function versionPort(t: TestContext, version: Record<string, string>): Pro
 
 const offline = (e: ToolError) => failsWith('device_offline')(e) && e.retryable;
 
-/** The error for a phone that the last scan did not find. */
-const unplugged = (serial: string) => (e: ToolError) => {
-  failsWith('device_offline', new RegExp(`^The phone ${serial} is no longer connected$`))(e);
+/** The error for a phone that the last scan did not find. Those of these tests have the same name. */
+const unplugged = (serial: string, name = serial === SERIAL ? 'SM-S901U' : `SM-S901U \\(${serial}\\)`) => (
+  e: ToolError,
+) => {
+  failsWith('device_offline', new RegExp(`^The phone ${name} is no longer connected$`))(e);
+  assert.equal(e.target, serial);
   assert.match(e.hint, /^Unplug the phone and plug it back in/);
   return e.retryable;
 };
 
-/** The error for a phone that is plugged in, as long as nothing is known of it. */
-const notAnswering = (serial: string) => (e: ToolError) => {
-  failsWith('timeout', new RegExp(`^The phone ${serial} has not answered yet$`))(e);
+/** The error for a phone that is plugged in, as long as nothing is known of it but its name. */
+const notAnswering = (name: string) => (e: ToolError) => {
+  failsWith('timeout')(e);
+  assert.equal(e.message, `The phone ${name} has not answered yet`);
   assert.match(e.hint, /^Wait a few seconds, then run the command again\./);
   return e.retryable;
 };
@@ -97,7 +101,7 @@ test('a ready device with a chrome socket yields target SERIAL:chrome with its v
     driver: 'android',
     serial: SERIAL,
     browser: { slug: 'chrome', name: 'Chrome', version: target?.browser.version, package: 'com.android.chrome' },
-    capabilities: { cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real', thermal: true },
+    capabilities: { cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real' },
   });
 
   const handle = await driver.acquire(`${SERIAL}:chrome`);
@@ -200,7 +204,7 @@ test('locked device → status locked, no target', async () => {
 test('a target of a locked phone cannot be acquired → device_locked', async (t) => {
   const port = await versionPort(t, {});
   const { fake, clock, driver } = setUp({ [SERIAL]: { locked: true, sockets: { [CHROME]: port } } });
-  const isLocked = (e: unknown) => failsWith('device_locked', /R5CT1234 is locked/)(e)
+  const isLocked = (e: unknown) => failsWith('device_locked', /^The phone SM-S901U is locked$/)(e)
     && /Unlock the phone once, then wait 10 seconds/.test((e as ToolError).hint);
   const scanAfterChange = (locked: boolean) => {
     fake.phones[SERIAL]!.locked = locked;
@@ -378,7 +382,8 @@ test('openBrowser says what to install or to enable when there is nothing to ope
   }
 
   const { fake, driver } = setUp({ [SERIAL]: { browsers: { [BRAVE]: () => {} } } });
-  await assert.rejects(driver.openBrowser!(SERIAL), unplugged(SERIAL));
+  // Nothing is known of it yet, not even its name.
+  await assert.rejects(driver.openBrowser!(SERIAL), unplugged(SERIAL, SERIAL));
   await driver.scan();
   const command = `am start -W -n '${BRAVE}/com.google.android.apps.chrome.Main' 2>&1 || true`;
   fake.phones[SERIAL]!.shell[command] = 'Starting: Intent\nError: Activity not started, unknown error code 102\n';
@@ -621,7 +626,7 @@ test('a phone unplugged before stop keeps its saved value for the next time', as
   await driver.scan();
   assert.deepEqual(store.saved, { A: '0', B: '3' });
   fake.unplug('B');
-  await assert.rejects(driver.stop(), failsWith('device_offline', /The phone B /));
+  await assert.rejects(driver.stop(), failsWith('device_offline', /The phone SM-S901U \(B\) /));
   assert.deepEqual(store.saved, { B: '3' });
   assert.equal(fake.phones.A?.stayOn, '0');
 
@@ -645,9 +650,9 @@ test('stop releases every phone, then names those that refused to have their set
   const { fake, store, newDriver, driver } = setUp({ A: refuses('0'), B: { stayOn: '3' }, C: refuses('null') });
   await driver.scan();
   await assert.rejects(driver.stop(), (e: ToolError) => {
-    assert.match(e.message, /The phone A .*SecurityException/);
-    assert.match(e.message, /The phone C .*SecurityException/);
-    assert.doesNotMatch(e.message, /The phone B /);
+    assert.match(e.message, /The phone SM-S901U \(A\) .*SecurityException/);
+    assert.match(e.message, /The phone SM-S901U \(C\) .*SecurityException/);
+    assert.doesNotMatch(e.message, /\(B\)/);
     assert.match(e.hint, /"cdphone up", then "cdphone down"/);
     return true;
   });
@@ -815,7 +820,7 @@ test('a phone that refuses a port can still be used, and its status names the po
   const { devices: [status], targets } = await driver.scan();
   assert.equal(status?.state, 'ready');
   assert.deepEqual(targets.map(({ id }) => id), [`${SERIAL}:chrome`]);
-  assert.match(status?.hint ?? '', /port 5173 of this PC: .*already in use on the phone/);
+  assert.match(status?.hint ?? '', /port 5173 of this computer: .*already in use on the phone/);
   assert.doesNotMatch(status?.hint ?? '', /port 4780/);
   assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:4780 tcp:4780`]);
 
@@ -836,7 +841,7 @@ test('a phone whose adb cannot list its ports can still be used, and its status 
     : fake.exec(args, opts)));
   const { devices: [status], targets } = await driver.scan();
   assert.deepEqual([status?.state, targets.length], ['ready', 1]);
-  assert.match(status?.hint ?? '', /cannot reach port 4780 of this PC: .*unknown service/);
+  assert.match(status?.hint ?? '', /cannot reach port 4780 of this computer: .*unknown service/);
 });
 
 test('a port opened for one target stays open on its phone only, until stop', async (t) => {
@@ -871,7 +876,7 @@ test('a port that the phone refuses is named with what to do, and only prevents 
     (await driver.acquire(`${SERIAL}:chrome`)).reverse!(port, hostPort)
   );
   const refusal = (port: number, message: RegExp, hint: RegExp) => (e: ToolError) => {
-    const pattern = new RegExp(`^The phone cannot reach port ${port} of this PC: ${message.source}`);
+    const pattern = new RegExp(`^The phone cannot reach port ${port} of this computer: ${message.source}`);
     failsWith('device_port_unavailable', pattern)(e);
     assert.match(e.hint, hint);
     return true;
@@ -914,10 +919,10 @@ test('a port that another tool makes lead elsewhere is an error, and stays as it
   for (const entry of others) fake.reverses.add(entry);
   const { devices: [status], targets } = await driver.scan();
   assert.equal(targets.length, 1);
-  assert.match(status?.hint ?? '', /port 4780 of this PC: another tool .* lead to tcp:9000/);
+  assert.match(status?.hint ?? '', /port 4780 of this computer: another tool .* lead to tcp:9000/);
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   await assert.rejects(handle.reverse!(5173, 51_000), (e: ToolError) => {
-    failsWith('device_port_unavailable', /port 5173 of this PC: another tool .* lead to tcp:8080/)(e);
+    failsWith('device_port_unavailable', /port 5173 of this computer: another tool .* lead to tcp:8080/)(e);
     assert.ok(e.hint.includes(`"adb -s ${SERIAL} reverse --remove tcp:5173"`), e.hint);
     return true;
   });
@@ -992,7 +997,7 @@ test('a port opened by another tool at the same moment is used too', async (t) =
   });
   const { devices: [status] } = await driver.scan();
   assert.doesNotMatch(status?.hint ?? '', /4780/);
-  assert.match(status?.hint ?? '', /port 5173 of this PC: another tool .* lead to tcp:8080/);
+  assert.match(status?.hint ?? '', /port 5173 of this computer: another tool .* lead to tcp:8080/);
   await driver.stop();
   assert.deepEqual([...fake.reverses], others);
 });
@@ -1404,7 +1409,7 @@ test('a target cannot be used until its phone, plugged in again, has been looked
   const asked = new Promise<() => void>((resolve) => { hold = resolve; });
   const scan = driver.scan();
   const answer = await Promise.race([asked, scan.then(() => undefined)]);
-  await assert.rejects(handle.cdpBase(), notAnswering(SERIAL));
+  await assert.rejects(handle.cdpBase(), notAnswering('SM-S901U'));
   answer?.();
   await scan;
   assert.equal(await handle.cdpBase(), base);
@@ -1418,9 +1423,10 @@ test('a browser closed on the phone → browser_not_running', async (t) => {
   await driver.scan();
   await assert.rejects(handle.cdpBase(), (e: ToolError) => {
     assert.match(e.hint, /"cdphone open <url> -t R5CT1234:chrome", which also opens this browser/);
-    return failsWith('browser_not_running', /R5CT1234:chrome/)(e);
+    return failsWith('browser_not_running', /^Chrome is not open on SM-S901U$/)(e);
   });
-  await assert.rejects(driver.acquire(`${SERIAL}:brave`), failsWith('browser_not_running', /R5CT1234:brave/));
+  const isClosed = failsWith('browser_not_running', /^Brave is not open on SM-S901U$/);
+  await assert.rejects(driver.acquire(`${SERIAL}:brave`), isClosed);
 });
 
 test('a phone unplugged in the middle of a scan is offline, not without a browser', async () => {
@@ -1447,9 +1453,10 @@ test('a target of a phone that could not be looked at gives the problem of the p
     [{ [DUMPSYS]: new Error('cmd: Failure calling service window: Broken pipe') },
       'internal', /Broken pipe/, /^Wait a few seconds/],
     [{ 'cat /proc/net/unix': new Error('adb: device unauthorized.') },
-      'device_unauthorized', /The phone R5CT1234 /, /accept the USB debugging request/],
+      'device_unauthorized', /^The phone SM-S901U /, /accept the USB debugging request/],
     // While the phone is starting, dumpsys only says on the error output that the service does not exist.
-    [{ [DUMPSYS]: '' }, 'timeout', /The phone R5CT1234 /, /^Wait a few seconds.*plug it back in/],
+    [{ [DUMPSYS]: '' },
+      'timeout', /^The phone SM-S901U did not say whether it is locked$/, /^Wait a few seconds.*plug it back in/],
   ];
   for (const [shell, code, message, hint] of cases) {
     const { fake, clock, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: port }, shell } });
@@ -1509,9 +1516,11 @@ test('a phone that has never answered does not hide the others, and is ready onc
   const { devices: [status, other], targets } = await driver.scan();
   assert.deepEqual([status?.state, status?.error?.code, status?.error?.retryable], ['unavailable', 'timeout', true]);
   assert.match(status?.hint ?? '', /Wait a few seconds/);
+  // All that is known of it is the model that adb gives.
+  assert.deepEqual([status?.label, status?.error?.message], ['SM S901U', 'The phone SM S901U has not answered yet']);
   assert.equal(other?.state, 'ready');
   assert.deepEqual(targets.map(({ id }) => id), ['B:chrome']);
-  await assert.rejects(driver.acquire('A:chrome'), notAnswering('A'));
+  await assert.rejects(driver.acquire('A:chrome'), notAnswering('SM S901U'));
 
   release();
   assert.deepEqual((await scanToTheEnd(driver)).devices.map(({ state }) => state), ['ready', 'ready']);
@@ -1544,12 +1553,16 @@ test('what a phone answered before it was unplugged does not count once it is pl
   await assert.rejects(handle.cdpBase(), unplugged('A'));
   // Plugged in again, it is not asked anything before the first look ends. Its former state says nothing any more.
   fake.replug('A');
-  assert.equal((await driver.scan()).devices.find(({ serial }) => serial === 'A')?.state, 'unavailable');
-  await assert.rejects(handle.cdpBase(), notAnswering('A'));
+  const again = (await driver.scan()).devices.find(({ serial }) => serial === 'A');
+  // The other one has the same name.
+  const isUnknown = notAnswering('SM-S901U (A)');
+  assert.equal(again?.state, 'unavailable');
+  assert.equal(again.error?.message, 'The phone SM-S901U (A) has not answered yet');
+  await assert.rejects(handle.cdpBase(), isUnknown);
   release();
   await sleep(50);
-  await assert.rejects(handle.cdpBase(), notAnswering('A'));
-  await assert.rejects(driver.acquire('A:chrome'), notAnswering('A'));
+  await assert.rejects(handle.cdpBase(), isUnknown);
+  await assert.rejects(driver.acquire('A:chrome'), isUnknown);
 
   version = '121.0.6167.85';
   const { targets } = await scanToTheEnd(driver);

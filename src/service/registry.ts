@@ -1,12 +1,13 @@
 import { hintFor, toToolError, ToolError } from '../core/errors.js';
 import { firstFreePort, LAST_PORT } from '../core/ports.js';
-import { isWebView } from '../drivers/android.js';
+import { shellArgument } from '../core/shell.js';
 import { browserFor, notOpen, slugForPackage } from '../drivers/browsers.js';
+import { isWebView } from '../drivers/names.js';
 import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import { withSerial } from './selector.js';
 
 export interface ListedTarget extends TargetDescriptor {
-  /** The port of this PC where the target answers like a local Chrome, or null as long as it has none. */
+  /** The port of this computer where the target answers like a local Chrome, or null as long as it has none. */
   gatewayPort: number | null;
   alias?: string;
 }
@@ -35,14 +36,16 @@ interface Source {
 }
 
 const NOTHING: ScanResult = { devices: [], targets: [] };
-/** On a busy PC, adb can fail once or twice while the phones and their connections are fine. */
+/** On a busy computer, adb can fail once or twice while the phones and their connections are fine. */
 const FAILURE_LIMIT = 3;
 
 /**
- * How far from the ports of the phones those of this PC start. Its browser is often there first, and the examples that
- * people copy to drive a phone would otherwise reach it instead, without a word.
+ * How far from the ports of the browsers of the phones the others start. The browser of this computer, or the page of
+ * an application, is often there first, and the examples that people copy to drive the browser of a phone would
+ * otherwise reach it instead, without a word.
  */
 const PC_PORTS = 100;
+const WEBVIEW_PORTS = 200;
 
 /** When no phone can be used, the problem reported is that of the phone that needs the least to be ready. */
 const CLOSEST_TO_READY: DeviceStatus['state'][] = [
@@ -84,7 +87,7 @@ export class Registry {
   /**
    * Gives the target with this alias or this id, or the browser of the device with this serial number. A part of the
    * name of a phone, or the beginning of its serial number, does too. Without a selector, gives the only browser of the
-   * phones, and never that of this PC.
+   * phones, and never that of this computer.
    */
   resolve(selector?: string): TargetDescriptor {
     return selector === undefined ? this.#onlyPhone() : this.#find(this.#idFor(selector));
@@ -129,10 +132,19 @@ export class Registry {
     });
   }
 
+  /** What to call a phone in a sentence, even once it is gone. Two phones can have the same name. */
+  nameOf(serial: string): string {
+    const name = this.#names.get(serial) ?? serial;
+    const isShared = [...this.#names.values()].filter((other) => other === name).length > 1;
+    return isShared && name !== serial ? `${name} (${serial})` : name;
+  }
+
   /** Opens it. The scans that follow find its target once it is ready. */
   async openBrowser(serial: string, slug?: string): Promise<{ id: string; name: string }> {
     const source = this.#sources.find(({ result }) => result.devices.some((device) => device.serial === serial));
-    if (!source?.driver.openBrowser) throw new ToolError('no_device', `The phone ${serial} is no longer there`);
+    if (!source?.driver.openBrowser) {
+      throw new ToolError('no_device', `The phone ${this.nameOf(serial)} is no longer there`, { target: serial });
+    }
     try {
       return await source.driver.openBrowser(serial, slug);
     } catch (e) {
@@ -152,7 +164,7 @@ export class Registry {
 
   /**
    * Gives the target a port the first time, then always the same one, even if another program uses it meanwhile. The
-   * first ones are for the phones, even when none is there yet.
+   * first ones are for the browsers of the phones, even when none is there yet.
    */
   portFor(id: string): Promise<number> {
     // One at a time, or two targets could get the same port.
@@ -163,8 +175,8 @@ export class Registry {
 
   async #givePort(id: string): Promise<number> {
     const { basePort, savePorts } = this.opts;
-    const hasRange = id.startsWith('local:') && basePort + PC_PORTS <= LAST_PORT;
-    const start = hasRange ? basePort + PC_PORTS : basePort;
+    const range = basePort + (id.startsWith('local:') ? PC_PORTS : isWebView(id) ? WEBVIEW_PORTS : 0);
+    const start = range <= LAST_PORT ? range : basePort;
     const known = this.#ports[id];
     if (known !== undefined && known >= start) return known;
 
@@ -211,7 +223,7 @@ export class Registry {
   #devices(): DeviceStatus[] {
     return this.#sources.flatMap(({ driver: { name }, result, failure }) => {
       if (!failure) return result.devices;
-      const label = name === 'local' ? 'This PC' : 'Android phones';
+      const label = name === 'local' ? 'This computer' : 'Android phones';
       const { hint } = failure;
       return [
         ...result.devices,
@@ -221,32 +233,32 @@ export class Registry {
   }
 
   #onlyPhone(): TargetDescriptor {
-    const target = onlyBrowserAmong(this.#targets().filter(isOnPhone));
+    const target = this.#onlyBrowserAmong(this.#targets().filter(isOnPhone));
     if (target) return target;
 
     const rank = ({ state }: DeviceStatus) => CLOSEST_TO_READY.indexOf(state);
     const [device] = this.#devices().filter(isOnPhone).sort((a, b) => rank(a) - rank(b));
     if (device) {
-      const problem = problemOf(device);
+      const problem = this.#problemOf(device);
       if (problem.code !== 'adb_not_found') throw problem;
       // Whoever has no adb may well have no phone either.
       throw new ToolError(problem.code, problem.message, { hint: problem.hint + this.#adviceForPc });
     }
     const lost = [...this.#seen.values()].findLast(isOnPhone);
-    if (lost) throw disconnected(lost);
+    if (lost) throw this.disconnected(lost.serial);
     const { message, hint } = this.#has('android')
       ? { message: 'No phone is connected', hint: hintFor('no_device') }
       : startedWithout('android');
     throw new ToolError('no_device', message, { hint: hint + this.#adviceForPc });
   }
 
-  /** How to do without a phone, when the service looks at the browser of this PC. */
+  /** How to do without a phone, when the service looks at the browser of this computer. */
   get #adviceForPc(): string {
     const pc = this.#devices().find((device) => !isOnPhone(device));
     if (!pc) return '';
     const [first, ...others] = this.#targets().filter((target) => !isOnPhone(target));
     const isEnough = !first || (others.length === 0 && !pc.error);
-    return ` Or pass "--target ${isEnough ? pc.serial : first.id}" to use the browser of this PC.`;
+    return ` Or pass "-t ${isEnough ? pc.serial : first.id}" to use the browser of this computer.`;
   }
 
   #has(name: Driver['name']): boolean {
@@ -259,11 +271,13 @@ export class Registry {
     if (target) return target;
 
     const device = this.#devices().find(({ serial }) => id === serial || id.startsWith(`${serial}:`));
-    // A PC that is ready has an error when only some of its browsers could start.
-    if (device && (device.state !== 'ready' || device.error)) throw problemOf(device);
+    // A computer that is ready has an error when only some of its browsers could start.
+    if (device && (device.state !== 'ready' || device.error)) throw this.#problemOf(device);
     if (device) {
       const slug = id.slice(device.serial.length + 1);
-      if (this.#seen.has(id) || (isOnPhone(device) && browserFor(slug))) throw notOpen(device.serial, slug);
+      if (this.#seen.has(id) || (isOnPhone(device) && browserFor(slug))) {
+        throw notOpen(device.serial, slug, this.nameOf(device.serial));
+      }
     }
     if (!device && (id === 'local' || id.startsWith('local:'))) {
       if (!this.#has('local')) {
@@ -274,21 +288,65 @@ export class Registry {
       const failure = this.#sources.find((source) => source.failure && source.driver.name !== 'local')?.failure;
       if (failure) throw failure;
       const gone = [...this.#names.keys()].find((serial) => id === serial || id.startsWith(`${serial}:`));
-      if (gone !== undefined) throw disconnected({ serial: gone });
+      if (gone !== undefined) throw this.disconnected(gone);
     }
     throw new ToolError('target_not_found', `There is no target "${id}"`, {
       details: { known: targets.map((found) => found.id) },
     });
   }
 
+  /** What to say of a phone that is gone. */
+  disconnected(serial: string): ToolError {
+    const message = `The phone ${this.nameOf(serial)} is no longer connected`;
+    return new ToolError('device_offline', message, { retryable: true, target: serial });
+  }
+
+  #problemOf({ serial, driver, state, hint, error }: DeviceStatus): ToolError {
+    if (error) {
+      // Only a phone has a serial number: this computer, and what stands for the phones when adb cannot list them,
+      // have the name of their driver instead.
+      const target = serial === driver ? undefined : serial;
+      return new ToolError(error.code, error.message, { ...error, target });
+    }
+    const phone = `The phone ${this.nameOf(serial)}`;
+    const about = { hint, target: serial };
+    switch (state) {
+      case 'unauthorized':
+        return new ToolError('device_unauthorized', `${phone} has not authorized this computer`, about);
+      case 'locked':
+        return new ToolError('device_locked', `${phone} is locked`, about);
+      case 'offline':
+        return new ToolError('device_offline', `${phone} is offline`, { ...about, retryable: true });
+      default:
+        return new ToolError('browser_not_running', noBrowserOn([this.nameOf(serial)]), about);
+    }
+  }
+
+  /**
+   * The only browser among these targets, or undefined when there is no target at all. Never a WebView, even alone:
+   * once the browser is closed, the same command would act on the page of an application.
+   */
+  #onlyBrowserAmong(targets: TargetDescriptor[]): TargetDescriptor | undefined {
+    const [target, ...others] = targets.filter(({ id }) => !isWebView(id));
+    if (others.length > 0) throw ambiguous(targets);
+    if (target || targets.length === 0) return target;
+    const candidates = targets.map(({ id }) => id);
+    const serials = [...new Set(targets.map(({ serial }) => serial))];
+    throw new ToolError('browser_not_running', noBrowserOn(serials.map((serial) => this.nameOf(serial))), {
+      hint: `${hintFor('browser_not_running')} ${useApplication(candidates)}`,
+      details: { candidates },
+      target: serials.length === 1 ? serials[0] : undefined,
+    });
+  }
+
   /** The only browser of a device, or undefined when none of its targets is ready. */
   #browserOf(serial: string): TargetDescriptor | undefined {
-    const target = onlyBrowserAmong(this.#targets().filter((found) => found.serial === serial));
+    const target = this.#onlyBrowserAmong(this.#targets().filter((found) => found.serial === serial));
     const device = this.#devices().find((found) => found.serial === serial);
     if (target && device?.error) {
-      // Another browser of this PC may start later, and the same command would then have to choose.
+      // Another browser of this computer may start later, and the same command would then have to choose.
       const { code, message, hint } = device.error;
-      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "--target ${target.id}".` });
+      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "-t ${target.id}".` });
     }
     return target;
   }
@@ -300,17 +358,6 @@ function withShortName(id: string): string {
   return device === undefined || isWebView(id) ? id : `${device}:${slugForPackage(app)}`;
 }
 
-/**
- * The only browser among these targets, or undefined when there is no target at all. Never a WebView, even alone: once
- * the browser is closed, the same command would act on the page of an application.
- */
-function onlyBrowserAmong(targets: TargetDescriptor[]): TargetDescriptor | undefined {
-  const [target, ...others] = targets.filter(({ id }) => !isWebView(id));
-  if (others.length > 0) throw ambiguous(targets);
-  if (!target && targets.length > 0) throw onlyInApplications(targets);
-  return target;
-}
-
 function ambiguous(targets: TargetDescriptor[]): ToolError {
   const candidates = targets.map(({ id }) => id);
   return new ToolError('target_ambiguous', `Several targets are ready: ${candidates.join(', ')}`, {
@@ -318,25 +365,18 @@ function ambiguous(targets: TargetDescriptor[]): ToolError {
   });
 }
 
-function onlyInApplications(targets: TargetDescriptor[]): ToolError {
-  const candidates = targets.map(({ id }) => id);
-  const serials = [...new Set(targets.map(({ serial }) => serial))];
-  const where = `the phone${serials.length > 1 ? 's' : ''} ${serials.join(', ')}`;
-  return new ToolError('browser_not_running', `No browser can be used on ${where}`, {
-    hint: `${hintFor('browser_not_running')} ${useApplication(candidates)}`,
-    details: { candidates },
-  });
-}
+const noBrowserOn = (phones: string[]) => `No browser can be used on ${phones.join(', ')}`;
 
 /** How to do without a browser on a phone where these WebViews are open. */
 function useApplication(ids: string[]): string {
-  return `To use the page of an application instead, pass ${ids.map((id) => `"--target ${id}"`).join(' or ')}.`;
+  const options = ids.map((id) => `"-t ${shellArgument(id)}"`);
+  return `To use the page of an application instead, pass ${options.join(' or ')}.`;
 }
 
 function severalWithoutBrowser(phones: DeviceStatus[]): ToolError {
   const names = phones.map(({ serial, label }) => (label === serial ? serial : `${label} (${serial})`));
   return new ToolError('target_ambiguous', `No browser is open on any of these phones: ${names.join(', ')}`, {
-    hint: 'Choose the phone where to open one with --target.',
+    hint: 'Choose the phone where to open one with -t.',
     details: { candidates: phones.map(({ serial }) => serial) },
   });
 }
@@ -346,7 +386,7 @@ function isOnPhone({ driver }: { driver: Driver['name'] }): boolean {
 }
 
 function notScanned({ name }: Driver): ToolError {
-  const what = name === 'local' ? 'The browser of this PC has' : 'The phones have';
+  const what = name === 'local' ? 'The browser of this computer has' : 'The phones have';
   return new ToolError('timeout', `${what} not answered yet`, {
     hint: 'Wait a few seconds, then run the command again.',
     retryable: true,
@@ -356,26 +396,9 @@ function notScanned({ name }: Driver): ToolError {
 /** What to say when the service does not look at these devices at all. */
 export function startedWithout(name: Driver['name']): { message: string; hint: string } {
   return {
-    message: `The service was started without ${name === 'local' ? 'the browser of this PC' : 'the phones'}`,
+    message: `The service was started without ${name === 'local' ? 'the browser of this computer' : 'the phones'}`,
     hint: `Run "cdphone down", then "cdphone up" without --no-${name}. If this goes on, set ${name}.enabled to true in `
       + 'cdphone.config.json.',
   };
 }
 
-export function disconnected({ serial }: { serial: string }): ToolError {
-  return new ToolError('device_offline', `The phone ${serial} is no longer connected`, { retryable: true });
-}
-
-function problemOf({ serial, state, hint, error }: DeviceStatus): ToolError {
-  if (error) return new ToolError(error.code, error.message, error);
-  switch (state) {
-    case 'unauthorized':
-      return new ToolError('device_unauthorized', `The phone ${serial} has not authorized this PC`, { hint });
-    case 'locked':
-      return new ToolError('device_locked', `The phone ${serial} is locked`, { hint });
-    case 'offline':
-      return new ToolError('device_offline', `The phone ${serial} is offline`, { hint, retryable: true });
-    default:
-      return new ToolError('browser_not_running', `No browser can be used on the phone ${serial}`, { hint });
-  }
-}
