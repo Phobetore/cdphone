@@ -63,6 +63,11 @@ test('the options of each command', () => {
     [['shot', '--out', 'a.png', '--source', 'screen'], { out: 'a.png', source: 'screen' }],
     [['shot', '--no-preview'], { noPreview: true }],
     [['console', '--since', '12', '--follow'], { since: 12, follow: true }],
+    [['eval', '1', '--current-tab'], { currentTab: true }],
+    [['shot', '--current-tab', '--source', 'page'], { currentTab: true, source: 'page' }],
+    [['console', '--current-tab', '--follow'], { currentTab: true, follow: true }],
+    [['info', '--current-tab'], { currentTab: true }],
+    [['touch', 'tap', '1', '2', '--current-tab'], { currentTab: true }],
     [['status'], {}],
     [['doctor'], {}],
   ] as const) {
@@ -94,6 +99,7 @@ test('no argument, --help, -h and help give three examples and the usage, and --
     const text = textAskedFor([command, '--help']) ?? '';
     assert.ok(text.includes(`cdphone ${command}`), text);
     assert.equal(text.includes('-t local'), takesTarget, command);
+    assert.equal(text.includes('--current-tab'), takesTarget && command !== 'open' && command !== 'doctor', command);
   }
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
   for (const argv of [['--version'], ['version'], ['-v'], ['-V']]) assert.equal(textAskedFor(argv), version, argv[0]);
@@ -176,6 +182,7 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['eval'], /expression/, /cdphone eval <expr>/],
     [['eval', '1', '--file', 'a.js'], /--file/, /cdphone eval/],
     [['open', 'a.html', '--wait', '--wait-for', 'x'], /--wait-for/, /cdphone open/],
+    [['shot', '--source', 'screen', '--current-tab'], /--source screen or --current-tab/, /cdphone shot/],
     [['status', 'now'], /"now"/, /cdphone status/],
     [['touch'], /gesture/, /cdphone touch tap [^]*cdphone touch pinch/],
     [['touch', 'press', '1', '2'], /"press"/, /cdphone touch tap/],
@@ -195,6 +202,9 @@ test('an option that is unknown, out of place or without a value is refused', ()
   for (const [argv, message] of [
     [['status', '--verbose'], /--verbose/],
     [['shot', '--wait'], /--wait/],
+    // It always has a tab of its own.
+    [['open', 'a.html', '--current-tab'], /no option --current-tab/],
+    [['doctor', '--current-tab'], /no option --current-tab/],
     [['eval', '1', '--ms', '5'], /--ms/],
     [['up', '--serve'], /--serve/],
     [['up', '--serve', ''], /--serve/],

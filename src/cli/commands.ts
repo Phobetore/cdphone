@@ -92,7 +92,8 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
   const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
   const send = async <T>(body: object | undefined, timeoutMs: number) => {
     const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
-    const answer = await callService<T>(command, { ...body, target: flags.target, timeoutMs }, limits);
+    const { target, currentTab } = flags;
+    const answer = await callService<T>(command, { ...body, target, currentTab, timeoutMs }, limits);
     if (flags.timeoutMs !== undefined && !answer.ok && answer.error.code === 'timeout') {
       // The service only knows what the previous steps have left of the time. Any other limit is one of its own, which
       // --timeout does not change.
@@ -273,7 +274,7 @@ async function saveImage(image: Buffer, target: string, out: string | undefined)
  * than a passing problem stops it. Gives this problem.
  */
 async function follow(
-  { since = 0, timeoutMs = Infinity }: Flags,
+  { since, timeoutMs = Infinity }: Flags,
   ask: Ask,
   out: Output,
 ): Promise<Envelope<unknown> | undefined> {
@@ -287,9 +288,9 @@ async function follow(
       .catch((e: unknown) => fail(e, { startedAt }));
     if (answer.ok) {
       const { entries, cursor } = answer.data;
-      if (cursor < since) {
+      if (since !== undefined && cursor < since) {
         // This number came from a service that has stopped since: the next one has started again from 1.
-        since = 0;
+        since = undefined;
         continue;
       }
       if (state === 'new' && out.canWait) out.note('Following the console. Ctrl+C to stop.');

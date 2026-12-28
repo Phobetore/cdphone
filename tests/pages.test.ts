@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
 import { ToolError, withTimeout } from '../src/core/errors.js';
-import { pngSize } from '../src/core/png.js';
+import { cropPng, decodePng, pngSize } from '../src/core/png.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
 import { gestureSteps, PageSession, type Gesture } from '../src/pages/page-session.js';
 import { chromeOrSkip } from './helpers/chrome.js';
@@ -11,6 +11,7 @@ import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
 import { html, openPage, serve } from './helpers/page.js';
+import { png } from './helpers/png.js';
 
 const timeoutMs = 10_000;
 
@@ -738,18 +739,16 @@ test('JavaScript dialogs are accepted and noted in the console', async (t) => {
   assert.deepEqual(await page.evaluate('alert("x"); 42', { timeoutMs }), { type: 'number', value: 42 });
   assert.equal(await valueOf('confirm("sure?")'), true);
   assert.equal(await valueOf('prompt("name?", "bob")'), 'bob');
+  assert.deepEqual(page.console().entries.map(({ kind, text }) => [kind, text]), [
+    ['browser', 'alert dialog accepted: x'],
+    ['browser', 'confirm dialog accepted: sure?'],
+    ['browser', 'prompt dialog accepted: name?'],
+  ]);
 
   // Chrome only asks before leaving a page that the user has interacted with.
   await valueOf('addEventListener("beforeunload", (e) => e.preventDefault())');
   await page.navigate(html('<title>next</title>'), { timeoutMs });
   assert.equal(await valueOf('document.title'), 'next');
-
-  assert.deepEqual(page.console().entries.map(({ kind, text }) => [kind, text]), [
-    ['browser', 'alert dialog accepted: x'],
-    ['browser', 'confirm dialog accepted: sure?'],
-    ['browser', 'prompt dialog accepted: name?'],
-    ['browser', 'beforeunload dialog accepted'],
-  ]);
 });
 
 test('console captures log, error and uncaught exception in order, since filters', async (t) => {
@@ -804,13 +803,92 @@ test('console notes what the browser itself reports', async (t) => {
   assert.match(entry?.text ?? '', /404/);
 });
 
-test('console includes what the page logged before the session was attached', async (t) => {
+test('console includes what the page logged before the session was attached, in the same order', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;
-  await opened.valueOf('console.log("early")');
-  const later = await PageSession.attach(opened.wsUrl, { timeoutMs });
+  const { page, valueOf, wsUrl } = opened;
+  const site = await serve(t, { '/': `<body><script>
+    console.log("early");
+    document.body.append(Object.assign(new Image(), { src: "/missing.png" }));
+  </script>` });
+  await page.navigate(`${site}/`, { timeoutMs });
+  await valueOf('console.log("later")');
+  const { entries } = page.console();
+  assert.deepEqual(entries.map(({ kind }) => kind), ['log', 'browser', 'log']);
+  const later = await PageSession.attach(wsUrl, { timeoutMs, firstSeq: 11 });
   cleanUp(t, () => later.close());
-  assert.deepEqual(later.console().entries.map(({ text }) => text), ['early']);
+  assert.deepEqual(later.console().entries, entries.map((entry) => ({ ...entry, seq: entry.seq + 10 })));
+});
+
+test('navigate starts the console again with the new page, while its numbers go on', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  const { page, valueOf } = opened;
+  const site = await serve(t, {
+    // It speaks until the very end.
+    '/a': '<script>setInterval(() => console.log("a"), 1); onpagehide = () => console.log("a ends")</script>',
+    '/b': '<script>console.log("b")</script>',
+    '/b?again': '<script>console.log("b again")</script>',
+    '/refused': (_req, res) => {
+      res.writeHead(404, { 'content-type': 'text/html' }).end('<script>console.log("refused")</script>');
+    },
+  });
+  const texts = () => page.console().entries.map(({ text }) => text);
+  // The same process of Chrome shows a page of the same site, and another one takes over for the other site.
+  for (const to of [site, site.replace('127.0.0.1', 'localhost')]) {
+    for (const [path, said] of [['/b', ['b']], ['/refused', [/404/, 'refused']]] as const) {
+      await page.navigate(`${site}/a`, { timeoutMs });
+      while (texts().length < 5) await sleep(5);
+      const { cursor } = page.console();
+      await page.navigate(to + path, { timeoutMs });
+      const { entries } = page.console();
+      assert.equal(entries.length, said.length, `${to + path}: ${texts().join()}`);
+      for (const [i, text] of said.entries()) {
+        if (typeof text === 'string') assert.equal(entries[i]!.text, text);
+        else assert.match(entries[i]!.text, text);
+      }
+      assert.ok(entries[0]!.seq > cursor, 'the numbers go on');
+      assert.deepEqual(page.console(cursor).entries, entries);
+    }
+  }
+
+  // It is still the same page.
+  await page.navigate(`${site}/b`, { timeoutMs });
+  await page.navigate(`${site}/b#end`, { timeoutMs });
+  await assert.rejects(page.navigate('http://[bad', { timeoutMs }), failsWith('navigation_failed'));
+  assert.deepEqual(texts(), ['b']);
+  // The page goes elsewhere by itself.
+  await valueOf(`setTimeout(() => { location.href = "${site}/b?again"; }), 0`);
+  while (texts().length < 2) await sleep(10);
+  assert.deepEqual(texts(), ['b', 'b again']);
+
+  // An error of the browser takes the place of the page.
+  await assert.rejects(page.navigate('http://127.0.0.1:1/', { timeoutMs }), failsWith('navigation_failed'));
+  for (const end = Date.now() + timeoutMs; texts().length > 0; await sleep(10)) assert.ok(Date.now() < end);
+});
+
+test('the console starts again whether the answer to the navigation comes before the new page or after', async (t) => {
+  for (const isAnswerFirst of [true, false]) {
+    const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+      const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+      const say = (text: string) => ({ method: 'Log.entryAdded', params: { entry: { timestamp: 1, text } } });
+      const answer = { id, result: { frameId: 'main', loaderId: 'new' } };
+      const arrival = (frame: object) => ({ method: 'Page.frameNavigated', params: { frame: { url: 'x', ...frame } } });
+      const messages = method !== 'Page.navigate' ? [{ id, result: {} }] : [
+        say('old'), ...(isAnswerFirst ? [answer] : []), say('old too'),
+        arrival({ id: 'main', loaderId: 'new' }), say('new'),
+        // Neither of these is what was asked for.
+        arrival({ id: 'inner', parentId: 'main', loaderId: 'other' }), arrival({ id: 'main', loaderId: 'next' }),
+        ...(isAnswerFirst ? [] : [answer]), say('newer'), { method: 'Page.loadEventFired', params: {} },
+      ];
+      for (const message of messages) socket.send(JSON.stringify(message));
+    }));
+    const page = await PageSession.attach(`ws://127.0.0.1:${port}`, { timeoutMs, firstSeq: 7 });
+    cleanUp(t, () => page.close());
+    await page.navigate('http://localhost/', { timeoutMs });
+    assert.deepEqual(page.console().entries.map(({ seq, text }) => [seq, text]), [[9, 'new'], [10, 'newer']]);
+    assert.equal(page.console().cursor, 10);
+  }
 });
 
 test('console keeps the last 5000 entries', async (t) => {
@@ -958,6 +1036,76 @@ test('screenshot is a PNG whose size matches the viewport × devicePixelRatio', 
   assert.equal(await opened.valueOf('devicePixelRatio'), 2);
   const expected = await opened.valueOf('({ width: innerWidth * 2, height: innerHeight * 2 })');
   assert.deepEqual(pngSize(await opened.page.screenshot({ timeoutMs })), expected);
+});
+
+test('where the browser has bars, the screenshot stops where the visible page does', async (t) => {
+  // Eight rows of ten pixels, of which each one tells the number of its row.
+  const image = png(10, 8, Array.from({ length: 8 }, (_, y) => [0, ...Array(10).fill(y)]), { colorType: 0 });
+  let metrics: object | undefined;
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+    if (method !== 'Page.getLayoutMetrics') {
+      socket.send(JSON.stringify({ id, result: { data: image.toString('base64') } }));
+    } else if (metrics) socket.send(JSON.stringify({ id, ...metrics }));
+  }));
+  const page = await PageSession.attach(`ws://127.0.0.1:${port}`, { timeoutMs });
+  cleanUp(t, () => page.close());
+  const viewport = (clientHeight: number, scale: number, clientWidth = 10 / scale) => (
+    { result: { visualViewport: { clientWidth, clientHeight, scale } } }
+  );
+  for (const [what, answer, height] of [
+    ['a strip below the page', viewport(6, 1), 6],
+    // The same page, five times as large.
+    ['zoomed in', viewport(1.2, 5), 6],
+    ['no strip', viewport(8, 1), 8],
+    ['an image that is smaller than the page', viewport(9, 1), 8],
+    // Its size is then given in other units than the pixels of the image.
+    ['a page whose size is changed by a script', viewport(3, 1, 4), 8],
+    ['a browser that does not measure', { error: { code: -32_601, message: 'not found' } }, 8],
+    ['a browser that measures something else', { result: {} }, 8],
+    ['a browser that does not answer', undefined, 8],
+  ] as const) {
+    metrics = answer;
+    const taken = await page.screenshot({ hasBars: true, timeoutMs });
+    const { rgba } = decodePng(taken);
+    assert.deepEqual([...rgba.filter((_, i) => i % 40 === 0)], [0, 1, 2, 3, 4, 5, 6, 7].slice(0, height), what);
+    if (height === 8) assert.ok(taken.equals(image), what);
+  }
+  metrics = viewport(6, 1);
+  assert.ok((await page.screenshot({ timeoutMs })).equals(image), 'elsewhere, what is below is a scroll bar');
+});
+
+test('the image of a page that a script has given another size is whole', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  const { page, valueOf, wsUrl } = opened;
+  await page.navigate(html('<meta name="viewport" content="width=device-width">'), { timeoutMs });
+  const devtools = await CdpClient.connect(wsUrl, { timeoutMs });
+  cleanUp(t, () => devtools.close());
+  await devtools.send('Emulation.setDeviceMetricsOverride', {
+    width: 400, height: 700, deviceScaleFactor: 3, mobile: true,
+  });
+  assert.deepEqual(await valueOf('[innerWidth, innerHeight, devicePixelRatio]'), [400, 700, 3]);
+  const whole = pngSize(await page.screenshot({ timeoutMs }));
+  assert.deepEqual(pngSize(await page.screenshot({ hasBars: true, timeoutMs })), whole);
+});
+
+test('Chrome reads an image that was cut', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  const { page, valueOf } = opened;
+  await page.navigate(html('<body style="background: linear-gradient(135deg, red, blue)">'), { timeoutMs });
+  const whole = await page.screenshot({ timeoutMs });
+  const { width, height, rgba } = decodePng(whole);
+  const cropped = await cropPng(whole, height - 30);
+  assert.ok(decodePng(cropped).rgba.equals(rgba.subarray(0, width * (height - 30) * 4)));
+  const size = await valueOf(`(async () => {
+    const image = new Image();
+    image.src = 'data:image/png;base64,${cropped.toString('base64')}';
+    await image.decode();
+    return [image.naturalWidth, image.naturalHeight];
+  })()`);
+  assert.deepEqual(size, [width, height - 30]);
 });
 
 test('a screenshot is taken even if the page goes to another address meanwhile', async (t) => {
@@ -1132,6 +1280,15 @@ test('Page.crash → pending evaluate rejects with page_crashed', async (t) => {
   const { entries } = page.console();
   assert.deepEqual(entries.slice(-2).map(({ kind, text }) => [kind, text]),
     [['log', 'last words'], ['browser', 'The page has crashed']]);
+});
+
+test('a tab that has crashed refuses a new session at once', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  await opened.page.crash({ timeoutMs });
+  const startedAt = performance.now();
+  await assert.rejects(PageSession.attach(opened.wsUrl, { timeoutMs: 30_000 }), failsWith('page_crashed'));
+  assert.ok(performance.now() - startedAt < 5000);
 });
 
 test('crash ends a page that a script blocks', async (t) => {

@@ -4,6 +4,7 @@ import { Script } from 'node:vm';
 import { CdpClient, tooLarge } from '../cdp/client.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
+import { cropPng, pngSize } from '../core/png.js';
 
 export interface ConsoleEntry {
   seq: number;
@@ -17,6 +18,8 @@ export interface ConsoleEntry {
 
 /** How long an operation can take, and what ends it before that. It then fails with the reason of the signal. */
 export interface Limits { timeoutMs: number; signal?: AbortSignal }
+
+interface SessionOptions { firstSeq?: number; isGuest?: boolean; onCrash?: () => void }
 
 /** Coordinates and distances are in CSS pixels. */
 export type Gesture =
@@ -65,6 +68,7 @@ const CONSOLE_LENGTH = 25_000_000;
 const TEXT_LENGTH = 100_000;
 const POLL_MS = 100;
 const ANCHOR_LIMIT_MS = 1000;
+const MEASURE_LIMIT_MS = 1000;
 const MOVE_MS = 16;
 const RELEASE_MS = 100;
 const SCRIPT_STOP_MARGIN_MS = 100;
@@ -102,28 +106,38 @@ export class PageSession {
   /** The characters of these entries. */
   #length = 0;
   #lastSeq: number;
+  #start = 0;
+  /** The page that "navigate" has asked for last. */
+  #asked: string | undefined;
+  /** Until this page comes, the number of the last entry before each one that does. */
+  #arrivals: Map<string, number> | undefined;
   #evaluations = 0;
   #releasePlanned = false;
   #crashed = false;
   /** Whether cdphone is ending the page itself. */
   #isEnding = false;
 
-  /** The entries of the console are numbered from "firstSeq". "onCrash" is not called when cdphone ends the page. */
+  /**
+   * The entries of the console are numbered from "firstSeq". "onCrash" is not called when cdphone ends the page. A
+   * guest is in a tab of the user: it does not bring it to the front, and leaves its dialog boxes to whoever sees them.
+   */
   static async attach(
     wsUrl: string,
-    { timeoutMs, signal, firstSeq = 1, onCrash }: Limits & { firstSeq?: number; onCrash?: () => void },
+    { timeoutMs, signal, isGuest = false, ...options }: Limits & SessionOptions,
   ): Promise<PageSession> {
     const budget = new Budget('Attaching to the page', timeoutMs, {
       hint: 'Check that the phone screen is on and that no dialog box is open on the page. '
         + 'Allow more time with --timeout if the page is slow.',
       signal,
     });
-    const session = new PageSession(await CdpClient.connect(wsUrl, { timeoutMs, signal }), firstSeq, onCrash);
+    const session = new PageSession(await CdpClient.connect(wsUrl, { timeoutMs, signal }), { isGuest, ...options });
     try {
       await session.#run(budget, async () => {
-        for (const method of ['Page.enable', 'Runtime.enable', 'Log.enable', 'Page.bringToFront']) {
-          await session.#send(budget, method);
-        }
+        // Chrome then tells at once that the page has crashed. It would never answer the next ones.
+        session.#client.send('Inspector.enable').catch(() => {});
+        for (const method of ['Page.enable', 'Runtime.enable', 'Log.enable']) await session.#send(budget, method);
+        session.#sortEntries();
+        if (!isGuest) await session.#send(budget, 'Page.bringToFront');
       });
     } catch (e) {
       await session.close();
@@ -132,7 +146,7 @@ export class PageSession {
     return session;
   }
 
-  private constructor(client: CdpClient, firstSeq: number, onCrash = () => {}) {
+  private constructor(client: CdpClient, { firstSeq = 1, isGuest, onCrash = () => {} }: SessionOptions) {
     this.#client = client;
     this.#lastSeq = firstSeq - 1;
     void client.closed.then(() => this.#disconnected.abort());
@@ -150,8 +164,15 @@ export class PageSession {
       if (entry.args) this.#release(entry.args);
     });
 
+    client.on('Page.frameNavigated', ({ frame }) => {
+      if (frame.parentId) return;
+      this.#arrivals?.set(frame.loaderId, this.#lastSeq);
+      this.#startAgain();
+    });
+
     // Nobody is there to answer a dialog box, and it blocks the page.
     client.on('Page.javascriptDialogOpening', ({ type, message, defaultPrompt, url }) => {
+      if (isGuest) return;
       this.#note('browser', Date.now(), `${type} dialog accepted${message && `: ${message}`}`, { url });
       client.send('Page.handleJavaScriptDialog', { accept: true, promptText: defaultPrompt }).catch(() => {});
     });
@@ -183,8 +204,12 @@ export class PageSession {
     const budget = new Budget(`Loading ${shorten(url)}`, timeoutMs, { signal });
     return this.#run(budget, async () => {
       const frames = this.#watchFrames();
+      this.#asked = undefined;
+      this.#arrivals = new Map();
       try {
         const { frameId, loaderId, errorText } = await this.#go(url, budget);
+        this.#asked = loaderId;
+        this.#startAgain();
         if (errorText) throw new ToolError('navigation_failed', `Cannot load ${shorten(url)}: ${errorText}`);
         const limit = loaderId ? budget.left : Math.min(ANCHOR_LIMIT_MS, budget.left / 2);
         try {
@@ -250,8 +275,11 @@ export class PageSession {
     ));
   }
 
-  /** The visible part of the page, as a PNG. */
-  screenshot({ timeoutMs, signal }: Limits): Promise<Buffer> {
+  /**
+   * The visible part of the page, as a PNG. A browser that has bars around the page, as on a phone, adds as many empty
+   * rows below it: "hasBars" leaves them out. Elsewhere, what is below is the scroll bar.
+   */
+  screenshot({ hasBars = false, timeoutMs, signal }: Limits & { hasBars?: boolean }): Promise<Buffer> {
     const budget = new Budget('Taking the screenshot', timeoutMs, { signal });
     return this.#run(budget, async () => {
       let unsubscribe = () => {};
@@ -262,11 +290,17 @@ export class PageSession {
         });
       });
       try {
-        return Buffer.from(await Promise.race([this.#capture(budget), again]), 'base64');
+        const image = Buffer.from(await Promise.race([this.#capture(budget), again]), 'base64');
+        return hasBars ? await this.#withoutBars(image, budget) : image;
       } finally {
         unsubscribe();
       }
     });
+  }
+
+  /** The number of the last entry before the page loaded by "navigate", or 0. The entries up to it are forgotten. */
+  get start(): number {
+    return this.#start;
   }
 
   /** The entries noted after the one numbered "since", and the number of the last one. */
@@ -350,6 +384,23 @@ export class PageSession {
 
   async #capture(budget: Budget): Promise<string> {
     return (await this.#sendOnceActive<{ data: string }>(budget, 'Page.captureScreenshot', { format: 'png' })).data;
+  }
+
+  /** The "clip" of Chrome would do it too, but it draws the page again at another scale, where no pixel is exact. */
+  async #withoutBars(image: Buffer, { left, signal }: Budget): Promise<Buffer> {
+    const look = new Budget('Measuring the page', Math.min(MEASURE_LIMIT_MS, left), { signal });
+    try {
+      const { visualViewport: { clientWidth, clientHeight, scale } } = await this.#sendOnceActive<{
+        visualViewport: { clientWidth: number; clientHeight: number; scale: number };
+      }>(look, 'Page.getLayoutMetrics');
+      // These are pixels of the screen, unless a script has given the page another size. When it is zoomed in, each
+      // one takes several of them.
+      if (Math.abs(clientWidth * scale - pngSize(image).width) > 1) return image;
+      return await cropPng(image, Math.round(clientHeight * scale));
+    } catch {
+      signal?.throwIfAborted();
+      return image;
+    }
   }
 
   async #sendOnceActive<T>(budget: Budget, method: string, params?: object): Promise<T> {
@@ -537,6 +588,25 @@ export class PageSession {
     return copy;
   }
 
+  /** Forgets what comes before the page asked for. The answer of Chrome can come before this page, or after. */
+  #startAgain(): void {
+    const seq = this.#asked === undefined ? undefined : this.#arrivals?.get(this.#asked);
+    if (seq === undefined) return;
+    this.#arrivals = undefined;
+    this.#start = seq;
+    while (this.#entries[0] && this.#entries[0].seq <= seq) this.#dropFirst();
+  }
+
+  #dropFirst(): void {
+    this.#length -= lengthOf(this.#entries.shift()!);
+  }
+
+  /** Of what was said before the session, Chrome gives the part of the scripts first, then its own. */
+  #sortEntries(): void {
+    const start = this.#lastSeq - this.#entries.length;
+    this.#entries.sort((a, b) => a.ts - b.ts).forEach((entry, i) => { entry.seq = start + i + 1; });
+  }
+
   #note(
     kind: ConsoleEntry['kind'],
     ts: number,
@@ -548,9 +618,7 @@ export class PageSession {
     if (lineNumber !== undefined) entry.line = lineNumber + 1;
     this.#entries.push(entry);
     this.#length += lengthOf(entry);
-    while (this.#entries.length > CONSOLE_LIMIT || this.#length > CONSOLE_LENGTH) {
-      this.#length -= lengthOf(this.#entries.shift()!);
-    }
+    while (this.#entries.length > CONSOLE_LIMIT || this.#length > CONSOLE_LENGTH) this.#dropFirst();
   }
 
   /** The page cannot free an object that came with a message until this session lets go of it. */

@@ -386,6 +386,10 @@ test('doctor ends with the number of problems, or with a command to try', () => 
   assert.equal(verdict([red, red]), '\n2 problems to fix');
   assert.equal(verdict([green, grey]), '\nEverything works. Try: cdphone open https://example.com');
   assert.equal(verdict([green], 'local'), '\nEverything works. Try: cdphone open https://example.com -t local');
+  // Nothing has run in a page yet.
+  const notStarted = check('service', { skipped: true });
+  assert.equal(verdict([green, notStarted]), '\nEverything is ready. Try: cdphone open https://example.com');
+  assert.equal(verdict([red, notStarted]), '\n1 problem to fix');
   const command = 'cdphone open https://example.com -t 3A021JEHN04512:chrome';
   const narrow = (columns: number) => verdictLines([green], '3A021JEHN04512:chrome', styleOf({ columns })).slice(1);
   assert.deepEqual(narrow(79), ['Everything works.', `Try: ${command}`]);

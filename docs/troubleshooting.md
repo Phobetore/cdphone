@@ -1,7 +1,7 @@
 # Troubleshooting
 
-Start with this command. It checks everything between this computer and the page, in order, and says what to do about
-the first thing that is wrong:
+Start with this command. It checks what is between this computer and the page, in order, and says what to do about the
+first thing that is wrong. After a first `cdphone open`, it also tries the browser itself:
 
 ```sh
 cdphone doctor

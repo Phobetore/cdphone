@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { WebSocketServer, type WebSocket } from 'ws';
+import { setTimeout as sleep } from 'node:timers/promises';
+import WebSocket, { WebSocketServer } from 'ws';
 import { MAX_PAYLOAD } from '../../src/cdp/client.js';
+import { getVersion, listTargets } from '../../src/cdp/http.js';
 import { cleanUp } from './cleanup.js';
 import { tempDir } from './system.js';
 
@@ -47,4 +50,80 @@ export async function fakeOrphan(
   mkdirSync(profile);
   writeFileSync(join(profile, 'DevToolsActivePort'), `${port}\n/devtools/browser/00000000-0000-0000-0000-000000000000`);
   return { pid, profileRoot };
+}
+
+/**
+ * A real browser that behaves like Chrome for Android in what matters to the tabs. It gives these ones, in the order of
+ * their opening, a number for an id. It opens a tab only through a connection to the browser itself, always in front,
+ * and after "opensAfterMs". With "refuses", it opens none, with "isMute", the new one never answers, and with
+ * "listsOnce", the list of the tabs is only given once.
+ */
+export async function browserOfPhone(
+  t: TestContext,
+  base: string,
+  tabs: string[],
+  { opensAfterMs = 0, refuses = false, isMute = false, listsOnce = false } = {},
+) {
+  const timeoutMs = 30_000;
+  /** The tabs opened through it. */
+  const opened: string[] = [];
+  /** The requests that change something, such as "activate 1". */
+  const asked: string[] = [];
+  let lists = 0;
+  const server = createServer(async (req, res) => {
+    const [, , command = '', id = ''] = (req.url ?? '').split('/');
+    if (command === 'version') {
+      const { port } = server.address() as AddressInfo;
+      const webSocketDebuggerUrl = `ws://127.0.0.1:${port}/devtools/browser`;
+      res.end(JSON.stringify({ ...await getVersion(base, timeoutMs), webSocketDebuggerUrl }));
+    } else if (command === 'list' && !(listsOnce && lists++ > 0)) {
+      const listed = (await listTargets(base, timeoutMs)).filter((tab) => [...tabs, ...opened].includes(tab.id));
+      res.end(JSON.stringify(listed.map((tab) => {
+        const i = tabs.indexOf(tab.id);
+        return i < 0 ? tab : { ...tab, id: `${i + 1}` };
+      })));
+    } else if (command === 'activate' || command === 'close') {
+      asked.push(`${command} ${opened.includes(id) ? 'new' : id}`);
+      const answer = await fetch(`${base}/json/${command}/${tabs[Number(id) - 1] ?? id}`);
+      res.writeHead(answer.status).end(await answer.text());
+    } else {
+      res.writeHead(500).end('Could not create new page.');
+    }
+  });
+  const webSockets = new WebSocketServer({ server });
+  webSockets.on('connection', async (client, { url = '' }) => {
+    const isPage = url.startsWith('/devtools/page/');
+    if (isPage && isMute) return;
+    client.pause();
+    const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
+    const upstream = new WebSocket(isPage ? `${base.replace('http', 'ws')}${url}` : webSocketDebuggerUrl!);
+    client.on('close', () => upstream.close());
+    upstream.on('close', () => client.close());
+    upstream.on('error', () => client.terminate());
+    upstream.on('open', () => client.resume());
+    upstream.on('message', (data) => {
+      const { result } = JSON.parse(String(data)) as { result?: { targetId?: string } };
+      if (result?.targetId) opened.push(result.targetId);
+      client.send(String(data));
+    });
+    client.on('message', async (data) => {
+      const message = JSON.parse(String(data)) as { id: number; method: string; params: { url: string } };
+      if (message.method === 'Target.createTarget') {
+        if (refuses) {
+          client.send(JSON.stringify({ id: message.id, error: { code: -32000, message: 'Could not create a Tab' } }));
+          return;
+        }
+        message.params = { url: message.params.url };
+        await sleep(opensAfterMs);
+      }
+      upstream.send(JSON.stringify(message));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cleanUp(t, () => {
+    for (const client of webSockets.clients) client.terminate();
+    server.close();
+    server.closeAllConnections();
+  });
+  return { port: (server.address() as AddressInfo).port, opened, asked };
 }

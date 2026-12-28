@@ -1,18 +1,17 @@
-import { setTimeout as sleep } from 'node:timers/promises';
-import { closeTarget, listTargets, newTarget, type CdpTargetInfo } from '../cdp/http.js';
+import { closeTarget, newTarget, type CdpTargetInfo } from '../cdp/http.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import { isWebView } from '../drivers/android.js';
-import type { TargetHandle } from '../drivers/types.js';
+import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import { openOnDevice } from '../gateway/gateway.js';
 import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
+import { ShownTab } from './shown-tab.js';
+import { baseOf, listTabs, waitForTabs } from './tabs.js';
 
 /** How long one tab can keep the others from being tried. */
 const ATTACH_LIMIT_MS = 5000;
 const PROBE_LIMIT_MS = 3000;
-const FIRST_TAB_LIMIT_MS = 2000;
-const FIRST_TAB_POLL_MS = 100;
 const NEW_TAB_LIMIT_MS = 5000;
 const CLOSE_LIMIT_MS = 2000;
 /** How long the first "open" waits for the commands in progress, which lose their page with it. */
@@ -21,7 +20,7 @@ const STATUS_LIMIT_MS = 2000;
 const WAIT_HINT = 'Another command is still opening a page on this target. Wait for it to end, or stop it. '
   + 'You can also allow more time with --timeout.';
 /** The hint of a command whose page is gone, although its browser has just answered. */
-export const PAGE_GONE = 'Its tab or its browser was closed. Open the page again with "cdphone open <url>".';
+const PAGE_GONE = 'Its tab or its browser was closed. Open the page again with "cdphone open <url>".';
 /** The same for a WebView, where "open" needs a page to load the address in. */
 const WEBVIEW_PAGE_GONE = 'Only the application can bring a page back: show a web page in it, '
   + 'then use "cdphone open <url>".';
@@ -36,10 +35,12 @@ interface NewTab {
 }
 
 /**
- * The page that the commands given to one target work on. The page can be replaced by another one, but the numbers of
- * the console go on, and what the previous pages said stays readable.
+ * The page that the commands given to one target work on. When "open" brings another one, the console starts again with
+ * it, but its numbers go on.
  */
 export class CurrentPage {
+  /** For the commands that ask for the tab that the browser shows, whatever "open" has done. */
+  readonly shown = new ShownTab();
   /** The last session, even once it has ended. */
   #session: PageSession | undefined;
   #tab: CdpTargetInfo | undefined;
@@ -52,6 +53,14 @@ export class CurrentPage {
   #isOwn = false;
   /** What was said during the sessions before this one. */
   #past: ConsoleEntry[] = [];
+  /** The number of the last entry before "open" went to this tab. */
+  #start = 0;
+  /** Whether "open" has gone to a tab that was there before, whose page no session has told anything of yet. */
+  #hasPast = false;
+  /** The time of the last entry of this page before "open" went to it. */
+  #pastEnd = -Infinity;
+  /** The number of the last entry that the session has got again from before "open". */
+  #lastOld = 0;
   #turn: Promise<unknown> = Promise.resolve();
   /** The commands that work on the page, apart from "open". */
   readonly #inProgress = new Set<Promise<void>>();
@@ -68,28 +77,34 @@ export class CurrentPage {
 
   console(since = 0): { entries: ConsoleEntry[]; cursor: number } {
     const { entries = [], cursor = 0 } = this.#session?.console() ?? {};
+    const start = Math.max(this.#start, this.#session?.start ?? 0);
+    const past = this.#past.filter(({ seq }) => seq > start);
     // Chrome tells a new session what the page has said before it, but no longer what the objects contained.
     const keyOf = ({ ts, kind, url, line }: ConsoleEntry) => `${ts} ${kind} ${line} ${url}`;
     const known = new Map<string, number>();
-    for (const key of this.#past.map(keyOf)) known.set(key, (known.get(key) ?? 0) + 1);
+    for (const key of past.map(keyOf)) known.set(key, (known.get(key) ?? 0) + 1);
     // A loop can say several things at the same time and on the same line: each known one only stands for one of them.
     const isNew = (entry: ConsoleEntry) => {
       const count = known.get(keyOf(entry)) ?? 0;
       known.set(keyOf(entry), count - 1);
       return count <= 0;
     };
-    const all = latest([...this.#past, ...entries.filter(isNew)]);
-    return { entries: all.filter(({ seq }) => seq > since), cursor };
+    const all = latest([...past, ...entries.filter((entry) => entry.seq > this.#lastOld && isNew(entry))]);
+    return { entries: all.filter(({ seq }) => seq > Math.max(start, since)), cursor };
   }
 
   /**
-   * Does the work of a command on the page of the last "open", or else on the first tab that accepts a session. This
-   * page is brought to the front.
+   * Does the work of a command on the page of the last "open", which is brought to the front. Before any "open", this
+   * is the first tab that accepts a session, except in the browser of a phone, whose tabs belong to the user.
    */
   async use<T>(handle: TargetHandle, budget: Budget, work: (page: PageSession) => Promise<T>): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
     const { page, end } = live ? this.#begin(live) : await this.#inTurn(budget, async () => {
-      const find = () => (this.#isOpened ? this.#returnToOpened(handle, budget) : this.#attachToFirst(handle, budget));
+      const find = () => {
+        if (this.#isOpened) return this.#returnToOpened(handle, budget);
+        if (hasTabsOfUser(handle.descriptor)) throw notOpened(handle.descriptor.id);
+        return this.#attachToFirst(handle, budget);
+      };
       return this.#begin(this.#live() ?? await find());
     });
     try {
@@ -124,7 +139,7 @@ export class CurrentPage {
   /** Ends the session, for example because the phone is no longer there. */
   async release(): Promise<void> {
     this.#releases++;
-    await this.#session?.close();
+    await Promise.all([this.#session?.close(), this.shown.release()]);
   }
 
   #live(): PageSession | undefined {
@@ -244,13 +259,6 @@ export class CurrentPage {
       tabs = tabs.filter((tab) => !isLast(tab));
       if (tabs.length === 0) throw crashedOn(id);
     }
-    if (tabs.length === 0) {
-      throw new ToolError('browser_not_running', `No page is open on ${id}`, {
-        hint: isWebView(id)
-          ? 'Only the application can open one: show a web page in it, then run the command again.'
-          : 'Open one with "cdphone open <url>".',
-      });
-    }
     // The browser gives the most recent tab first, but the one in use before comes back first of all.
     tabs.sort((a, b) => Number(isLast(b)) - Number(isLast(a)));
 
@@ -291,6 +299,9 @@ export class CurrentPage {
       await closeTab(handle, previous.id, change);
     }
     this.#tab = tab;
+    this.#start = this.console().cursor;
+    this.#hasPast = !isOwn;
+    this.#pastEnd = -Infinity;
     this.#isOpened = true;
     this.#isOwn = isOwn || previous?.id === tab.id;
     return { page: await this.#attach(tab, budget), isLoading };
@@ -331,6 +342,11 @@ export class CurrentPage {
       await session.close();
       throw new ToolError('browser_not_running', 'The connection to the page was closed', { retryable: true });
     }
+    // Chrome tells each new session all that the page has said, even before "open" went to it.
+    const { entries: told } = session.console();
+    if (this.#hasPast) this.#pastEnd = told.at(-1)?.ts ?? -Infinity;
+    this.#hasPast = false;
+    this.#lastOld = told.findLast(({ ts }) => ts <= this.#pastEnd)?.seq ?? 0;
     this.#past = entries;
     this.#session = session;
     this.#tab = tab;
@@ -338,13 +354,16 @@ export class CurrentPage {
   }
 }
 
-function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
-  return withTimeout(handle.cdpBase(), budget.left, `Connecting to ${handle.descriptor.id}`, budget.signal);
+/** The browser of this PC has a profile of its own, and a WebView only has the page of its application. */
+function hasTabsOfUser({ id, driver }: TargetDescriptor): boolean {
+  return driver !== 'local' && !isWebView(id);
 }
 
-async function listTabs(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo[]> {
-  const targets = await listTargets(await baseOf(handle, budget), budget.left, budget.signal);
-  return targets.filter(({ type }) => type === 'page');
+function notOpened(id: string): ToolError {
+  return new ToolError('bad_usage', `No page was opened on ${id} yet`, {
+    hint: 'Open one with "cdphone open <url>". Or add --current-tab to use the tab that the browser shows now, which '
+      + 'can be one of yours.',
+  });
 }
 
 function goneFrom(id: string): ToolError {
@@ -356,18 +375,6 @@ function goneFrom(id: string): ToolError {
 function crashedOn(id: string): ToolError {
   const message = `The page open on ${id} has crashed`;
   return new ToolError('page_crashed', message, isWebView(id) ? { hint: WEBVIEW_PAGE_GONE } : {});
-}
-
-/** A browser that has just started has no tab for a moment. */
-async function waitForTabs(handle: TargetHandle, budget: Budget): Promise<CdpTargetInfo[]> {
-  const { left, signal } = budget;
-  const wait = new Budget('Waiting for the first tab', Math.min(FIRST_TAB_LIMIT_MS, left / 2));
-  for (;;) {
-    const tabs = await listTabs(handle, budget);
-    if (tabs.length > 0 || wait.isSpent) return tabs;
-    // If the signal ends it, the next request fails with the reason.
-    await sleep(FIRST_TAB_POLL_MS, undefined, { signal }).catch(() => {});
-  }
 }
 
 async function closeTab(handle: TargetHandle, id: string, budget: Budget): Promise<void> {

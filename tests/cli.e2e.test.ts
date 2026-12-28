@@ -717,6 +717,7 @@ test('each command sends its options, and a time limit that comes from the confi
     [['eval', '1', '--target', 'pixel7'], { expression: '1', awaitPromise: true, target: 'pixel7', timeoutMs: 5670 }],
     [['eval', '1', '--no-await'], { expression: '1', awaitPromise: false, timeoutMs: 5670 }],
     [['console', '--since', '3'], { since: 3, timeoutMs: 5670 }],
+    [['console', '--current-tab'], { currentTab: true, timeoutMs: 5670 }],
     [['info'], { timeoutMs: 5670 }],
     [['devices'], { timeoutMs: 5670 }],
     [['status'], { timeoutMs: 5670 }],
@@ -734,20 +735,21 @@ test('console --follow goes on after a passing problem, and ends on another one'
     fail(new ToolError(code, 'the problem', { retryable }), { startedAt: Date.now() })
   );
   const end = failure('browser_not_running', false);
-  const script: [since: number, answer: object][] = [
-    [0, answer([entry(1, 'a'), entry(2, 'b\u009b2J')], 2)],
+  // The first one has no number: it is about the tab that the browser shows then, and the next ones about the same.
+  const script: [since: number | undefined, answer: object][] = [
+    [undefined, answer([entry(1, 'a'), entry(2, 'b\u009b2J')], 2)],
     [2, failure('device_offline', true)],
     [2, failure('device_offline', true)],
     [2, answer([entry(3, 'c')], 3)],
     // Another service has taken over, and counts from 1 again.
     [3, answer([], 1)],
-    [0, answer([entry(1, 'd')], 1)],
+    [undefined, answer([entry(1, 'd')], 1)],
     [1, end],
   ];
-  const seen: number[] = [];
+  const seen: (number | undefined)[] = [];
   pretend(await serve(t, { '/v1/console': (req, res) => {
     void json(req).then((body) => {
-      seen.push((body as { since: number }).since);
+      seen.push((body as { since?: number }).since);
       res.end(JSON.stringify(script[seen.length - 1]![1]));
     });
   } }));
@@ -767,7 +769,7 @@ test('console --follow ends once the time given has passed', async (t) => {
   let isSilent = false;
   pretend(await serve(t, { '/v1/console': (req, res) => {
     void json(req).then((body) => {
-      const { since, timeoutMs: limit } = body as { since: number; timeoutMs: number };
+      const { since = 0, timeoutMs: limit } = body as { since?: number; timeoutMs: number };
       limits.push(limit);
       if (isSilent && since > 0) {
         const problem = fail(new ToolError('timeout', 'It did not finish'), { startedAt: Date.now() });

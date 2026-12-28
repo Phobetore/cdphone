@@ -7,7 +7,7 @@ import {
   quoteForDeviceShell, slugForPackage,
 } from '../src/adb/parse.js';
 
-// These files follow the documented formats. They were not recorded on a phone.
+// Those whose name starts with "recorded" come from a phone with Android 15. The others follow the documented formats.
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'adb', name), 'utf8');
 
 test('parseDevices reads device, unauthorized and offline rows with model', () => {
@@ -119,6 +119,19 @@ test('parseProperties reads names and values, whatever their brackets and line e
   assert.deepEqual([...parseProperties(output)], [
     ['ro.product.model', 'SM-S901U'], ['ro.empty', ''], ['ro.odd', 'a [b]: [c]'],
   ]);
+});
+
+test('what a phone with Android 15 answers is read', () => {
+  assert.deepEqual(parseDevices(fixture('recorded-devices-l.txt')).map(({ serial, state }) => [serial, state]),
+    [['R5CT1234', 'device']]);
+  assert.deepEqual([...parseDevtoolsInodes(fixture('recorded-proc-net-unix.txt'))],
+    [['chrome_devtools_remote', '82986']]);
+  // The title " ------------RE GLES------------" comes before the line itself.
+  assert.deepEqual(parseGlesLine(fixture('recorded-surfaceflinger.txt')), {
+    vendor: 'ARM', renderer: 'Mali-G57', version: 'OpenGL ES 3.2 v1.r49p1-04eac0.c82d7dfafb554e451d70465a9a21fa98',
+  });
+  const window = fixture('recorded-dumpsys-window.txt');
+  assert.deepEqual([parseKeyguard(window), parseAwake(window)], [false, true]);
 });
 
 test('quoteForDeviceShell survives quotes, ampersands and spaces', () => {

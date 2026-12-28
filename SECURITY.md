@@ -16,6 +16,8 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
   `~/.cdphone/state.json`.
 - The service and the ports of the targets refuse the requests of web pages, so a site open on the computer cannot drive
   the phone.
+- On a phone, the commands only use the page opened with `cdphone open`. They leave your own tabs alone, unless you ask
+  for the one that is shown with `--current-tab`.
 - The file server only answers requests sent to `localhost` or `127.0.0.1`, so that a site cannot read the files through
   a name of its own. It also tells browsers to refuse the files to the pages of another site, which could otherwise load
   a script and read it. It never leaves the directory that it serves, even through a link.

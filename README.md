@@ -32,7 +32,7 @@ npm link
 ```
 
 Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
-`cdphone doctor`. It checks everything, and says what is missing.
+`cdphone doctor`, which says what is missing.
 
 No phone at hand? Add `-t local` to any command to use a browser of your computer.
 

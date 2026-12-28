@@ -341,9 +341,13 @@ export function openOnDevice(
 
 async function openAndFind(handle: TargetHandle, address: string, searchTimeoutMs: number): Promise<Opening> {
   const { href } = new URL(address);
-  const urlsOf = (pages: CdpTargetInfo[]) => new Map(pages.map(({ id, url }) => [id, url]));
+  const list = async () => {
+    const targets = await listTargets(await handle.cdpBase(), searchTimeoutMs);
+    return targets.filter(({ type }) => type === 'page');
+  };
+  const urlsOf = (tabs: CdpTargetInfo[]) => new Map(tabs.map(({ id, url }) => [id, url]));
   // A tab left open at the same address would otherwise be taken for the new one.
-  let known = await pagesAt(handle, href, searchTimeoutMs).then(urlsOf, () => undefined);
+  let known = await list().then(urlsOf, () => undefined);
   await handle.openUrl(address);
 
   let pages: CdpTargetInfo[] | undefined;
@@ -351,16 +355,21 @@ async function openAndFind(handle: TargetHandle, address: string, searchTimeoutM
   const deadline = Date.now() + searchTimeoutMs;
   do {
     await sleep(SEARCH_INTERVAL_MS);
+    let tabs: CdpTargetInfo[];
     try {
-      pages = await pagesAt(handle, href, searchTimeoutMs);
+      tabs = await list();
     } catch (e) {
       failure = e;
       continue;
     }
+    pages = pagesAt(tabs, href);
     // A browser that did not answer until now can show its old tabs before the new one.
-    const before = known ??= urlsOf(pages);
+    const before = known ??= urlsOf(tabs);
     // A page often changes the end of its own address. One that comes to the exact address was sent there.
-    const page = pages.find(({ id, url }) => !before.has(id) || (url === href && before.get(id) !== href));
+    const page = pages.find(({ id, url }) => {
+      const last = before.get(id);
+      return !last?.startsWith(href) || (url === href && last !== href);
+    });
     if (page) return { page, isNew: !before.has(page.id), outcome: 'the device opened it instead' };
   } while (Date.now() < deadline);
 
@@ -374,11 +383,10 @@ async function openAndFind(handle: TargetHandle, address: string, searchTimeoutM
 }
 
 /** The pages whose address starts with this one. Those that have exactly this one come first, then the most recent. */
-async function pagesAt(handle: TargetHandle, address: string, timeoutMs: number): Promise<CdpTargetInfo[]> {
-  const targets = await listTargets(await handle.cdpBase(), timeoutMs);
+function pagesAt(tabs: CdpTargetInfo[], address: string): CdpTargetInfo[] {
   const isExact = ({ url }: CdpTargetInfo) => url === address;
-  return targets
-    .filter(({ type, url }) => type === 'page' && url.startsWith(address))
+  return tabs
+    .filter(({ url }) => url.startsWith(address))
     // Chrome gives the most recent tab first, and the sort keeps this order.
     .sort((a, b) => Number(isExact(b)) - Number(isExact(a)));
 }

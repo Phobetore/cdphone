@@ -2,20 +2,24 @@ import assert from 'node:assert/strict';
 import type { RequestListener } from 'node:http';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { closeTarget, newTarget } from '../src/cdp/http.js';
 import { Budget } from '../src/core/budget.js';
 import { ToolError } from '../src/core/errors.js';
 import type { TargetHandle } from '../src/drivers/types.js';
 import { openOnDevice } from '../src/gateway/gateway.js';
-import type { PageSession } from '../src/pages/page-session.js';
+import { PageSession } from '../src/pages/page-session.js';
 import { CurrentPage } from '../src/service/current-page.js';
-import { sharedChrome } from './helpers/chrome.js';
+import { listTabs, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
 import { serve } from './helpers/page.js';
 
+const timeoutMs = 30_000;
 const never = () => new Promise<never>(() => {});
 const url = 'about:blank';
+/** Its tabs can be used before any "open". */
+const PC = { id: 'local:default', driver: 'local' };
 /** For the commands that only have to find a page. */
 const nothing = async () => {};
 
@@ -39,7 +43,7 @@ test('whatever does not answer, a command given up leaves its turn to the next o
   ] as const) {
     const lines: string[] = [];
     const page = new CurrentPage((line) => { lines.push(line); });
-    const handle = { descriptor: { id: 'A:chrome' }, cdpBase, openUrl: never } as unknown as TargetHandle;
+    const handle = { descriptor: PC, cdpBase, openUrl: never } as unknown as TargetHandle;
     const run = (budget: Budget) => (
       name === 'open' ? page.open(handle, url, undefined, budget) : page.use(handle, budget, nothing)
     );
@@ -95,7 +99,7 @@ async function talkingBrowser(
   const tab = { id: 'tab', type: 'page', url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}` };
   const list: RequestListener = (_req, res) => { res.end(JSON.stringify(hasTab() ? [tab] : [])); };
   const browser = await serve(t, { '/json/list': list });
-  return { descriptor: { id: 'C:chrome' }, cdpBase: async () => browser } as unknown as TargetHandle;
+  return { descriptor: PC, cdpBase: async () => browser } as unknown as TargetHandle;
 }
 
 test('once the page has crashed, a browser that no longer answers is told in its place', async (t) => {
@@ -250,7 +254,7 @@ test('the first tab of a browser that has just started is waited for, but not fo
 async function unusedPage(t: TestContext) {
   const chrome = await sharedChrome(t);
   if (!chrome) return undefined;
-  const handle = { descriptor: { id: 'local:default' }, cdpBase: async () => chrome.base } as unknown as TargetHandle;
+  const handle = { descriptor: PC, cdpBase: async () => chrome.base } as unknown as TargetHandle;
   const page = new CurrentPage(() => {});
   cleanUp(t, () => page.release());
   const limits = (timeoutMs = 30_000) => new Budget('It', timeoutMs);
@@ -315,4 +319,85 @@ test('a command given while the first page is on its way gets this page, and not
   // Chrome holds the command until the page arrives, and may then run it before it reads anything of the page.
   assert.equal(await page.evaluate('location.href'), `${site}/`);
   await opening;
+});
+
+test('after an open that the device had to do, the console has nothing of what its tab said before', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  let visits = 0;
+  const site = await serve(t, { '/?next': '', '/': (_req, res) => {
+    visits++;
+    // The tab can be found while it is still loading.
+    setTimeout(() => res.setHeader('content-type', 'text/html').end('<script>console.log("at load")</script>'), 300);
+  } });
+  const other = await serve(t, {
+    '/': '<script>console.log("private")</script>', '/?before': '<script>console.log("before")</script>',
+  });
+  // Like the real browser, except that it opens no tab.
+  const browser = await serve(t, { '/json/list': async (_req, res) => {
+    res.end(JSON.stringify(await listTabs(chrome.base)));
+  } });
+
+  /** A tab of the user, where the page has said something, and what to do there. */
+  const tabOfUser = async (address: string) => {
+    const { id, webSocketDebuggerUrl } = await newTarget(chrome.base, 'about:blank', timeoutMs);
+    cleanUp(t, () => closeTarget(chrome.base, id, timeoutMs).catch(() => {}));
+    const session = await PageSession.attach(webSocketDebuggerUrl, { timeoutMs });
+    cleanUp(t, () => session.close());
+    await session.navigate(address, { timeoutMs });
+    await session.evaluate('console.log("private")', { timeoutMs });
+    return { id, go: (to: string) => session.evaluate(`location.href = ${JSON.stringify(to)}`, { timeoutMs }) };
+  };
+  const cases: [what: string, from: string | undefined, to: string, expected: string[], loads: number][] = [
+    ['a new tab', undefined, `${site}/`, ['at load'], 1],
+    ['the tab that has this address already', `${site}/#inbox`, `${site}/#inbox`, [], 0],
+    ['a tab that only goes to another part of its page', `${site}/#inbox`, `${site}/#sent`, [], 0],
+    // It may still show the page that it is leaving when it is found, so the address is loaded once more.
+    ['a tab that goes to another page', `${other}/`, `${site}/`, ['at load'], 2],
+  ];
+  for (const [what, from, to, expected, loads] of cases) {
+    const tab = from === undefined ? undefined : await tabOfUser(from);
+    visits = 0;
+    const openUrl = async (address: string) => {
+      if (tab && from !== to) await tab.go(address);
+      if (!tab) await newTarget(chrome.base, address, timeoutMs);
+    };
+    const handle = {
+      descriptor: { id: `${what}:chrome`, driver: 'android' }, cdpBase: async () => chrome.base, openUrl,
+    } as unknown as TargetHandle;
+    const page = new CurrentPage(() => {});
+    cleanUp(t, () => page.release());
+    const idsAt = async (address: string) => (
+      (await listTabs(chrome.base)).filter(({ url: known }) => known === address).map(({ id }) => id)
+    );
+    // The page opened before is no longer there, but what it said is still known.
+    await page.open(handle, `${other}/?before`, undefined, new Budget('It', timeoutMs));
+    for (const id of await idsAt(`${other}/?before`)) await closeTarget(chrome.base, id, timeoutMs);
+    assert.deepEqual(page.console().entries.map(({ text }) => text), ['before']);
+    handle.cdpBase = async () => browser;
+    await page.open(handle, to, undefined, new Budget('It', timeoutMs));
+    assert.deepEqual(page.console().entries.map(({ text }) => text), expected, what);
+    assert.equal(visits, loads, what);
+    const evaluate = async (expression: string) => {
+      const work = (session: PageSession) => session.evaluate(expression, { timeoutMs });
+      return (await page.use(handle, new Budget('It', timeoutMs), work)).value;
+    };
+    assert.equal(await evaluate('console.log("later"), location.href'), to, what);
+    assert.deepEqual(page.console().entries.map(({ text }) => text), [...expected, 'later'], what);
+    // Chrome tells all of it again to the session that comes after a lost connection.
+    await page.release();
+    await evaluate('1');
+    assert.deepEqual(page.console().entries.map(({ text }) => text), [...expected, 'later'], what);
+
+    // Once it no longer answers, cdphone leaves this tab for another one, and only closes it if it has opened it.
+    const isListed = async (): Promise<boolean> => (await idsAt(to)).length > 0;
+    await evaluate('setTimeout(() => { for (;;); }, 50), 0');
+    await sleep(200);
+    handle.cdpBase = async () => chrome.base;
+    await page.open(handle, `${site}/?next`, undefined, new Budget('It', timeoutMs));
+    for (const end = Date.now() + 5000; !tab && await isListed();) assert.ok(Date.now() < end, what);
+    assert.equal(await isListed(), tab !== undefined, what);
+    if (tab) await closeTarget(chrome.base, tab.id, timeoutMs);
+    await page.release();
+  }
 });

@@ -84,6 +84,10 @@ const OPTIONS: Record<KnownOption, Meaning> = {
     'The browser to use, as "cdphone devices" names it: local is this computer. Not needed when a single browser is '
       + 'ready on the phones.',
   ],
+  'current-tab': [
+    '--current-tab',
+    'Use the tab that the browser shows now, even one of yours, and not that of "cdphone open".',
+  ],
   serve: ['--serve <dir>', 'A directory whose files the browsers can load, from http://localhost:4780/ by default.'],
   foreground: ['--foreground', 'Keep the service in this terminal, until Ctrl+C.'],
   'no-local': ['--no-local', 'Leave out the browser of this computer.'],

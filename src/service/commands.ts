@@ -7,7 +7,7 @@ import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
-import type { Gesture } from '../pages/page-session.js';
+import type { Gesture, PageSession } from '../pages/page-session.js';
 import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
@@ -50,6 +50,8 @@ interface Work {
   handle: TargetHandle;
   page: CurrentPage;
   budget: Budget;
+  /** Does something in this page, or in the tab that the browser shows when the command asks for it. */
+  use<T>(work: (session: PageSession) => Promise<T>): Promise<T>;
 }
 
 const WAKE_LIMIT_MS = 5000;
@@ -114,7 +116,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const expression = read(body, 'expression', isText, 'the code to run');
       if (expression === undefined) throw missing('expression');
       const awaitPromise = read(body, 'awaitPromise', isFlag, 'true or false');
-      return onTarget('eval', body, call, ({ handle, page, budget }) => page.use(handle, budget, (session) => (
+      return onTarget('eval', body, call, ({ budget, use }) => use((session) => (
         session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal })
       )));
     },
@@ -130,13 +132,14 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           details: { targets },
         });
       };
-      return onTarget('shot', body, call, async ({ handle, page, budget }) => {
+      return onTarget('shot', body, call, async ({ handle, budget, use }) => {
         const { signal } = budget;
         const image = await capture(handle, budget, async () => {
           if (source === 'screen') {
             return withTimeout(handle.screenCapture(), budget.left, 'Capturing the screen', signal);
           }
-          return page.use(handle, budget, (session) => session.screenshot({ timeoutMs: budget.left, signal }));
+          const hasBars = handle.descriptor.driver !== 'local';
+          return use((session) => session.screenshot({ hasBars, timeoutMs: budget.left, signal }));
         });
         return { pngBase64: image.toString('base64'), ...pngSize(image) };
       }, check);
@@ -144,22 +147,23 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
 
     console: async (body, call) => {
       const since = read(body, 'since', isNumber, 'a number');
+      const wantsShown = wantsShownTab(body);
       const current = ctx.pageOf(targetOf(body, call).id);
       // Reading what is already here does not disturb the phone, even several times per second.
-      if (current.hasConsole) return current.console(since);
-      return onTarget('console', body, call, ({ handle, page, budget }) => (
-        page.use(handle, budget, async () => page.console(since))
+      const known = wantsShown
+        ? since !== undefined && current.shown.console(since)
+        : current.hasConsole && current.console(since);
+      return known || onTarget('console', body, call, ({ handle, page, budget, use }) => (
+        wantsShown ? page.shown.readConsole(handle, budget, since) : use(async () => page.console(since))
       ));
     },
 
     info: async (body, call) => (
-      onTarget('info', body, call, async ({ handle, page, budget }) => {
+      onTarget('info', body, call, async ({ handle, budget, use }) => {
         const { signal } = budget;
         const describePage = async () => {
           const trial = await loadBuiltin('core.page-info');
-          const { result } = await page.use(handle, budget, (session) => (
-            runTrial(session, trial, {}, { timeoutMs: budget.left, signal })
-          ));
+          const { result } = await use((session) => runTrial(session, trial, {}, { timeoutMs: budget.left, signal }));
           return result;
         };
         const [device, described] = await Promise.all([
@@ -174,10 +178,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     touch: async (body, call) => {
       const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
-      return onTarget('touch', body, call, async ({ handle, page, budget }) => {
-        await page.use(handle, budget, (session) => (
-          session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal })
-        ));
+      return onTarget('touch', body, call, async ({ budget, use }) => {
+        await use((session) => session.touch(gesture, { timeoutMs: budget.left, signal: budget.signal }));
         return {};
       });
     },
@@ -192,13 +194,16 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
   ): Promise<T> {
     const timeoutMs = read(body, 'timeoutMs', isLimit, 'a number of milliseconds above 0')
       ?? (name === 'open' ? timeouts.openMs : timeouts.commandMs);
+    const wantsShown = wantsShownTab(body);
     const target = targetOf(body, call);
     check?.(target);
     const budget = new Budget(`The command "${name}"`, timeoutMs, { signal: call.signal });
     try {
       const handle = await registry.handle(target.id);
       await wake(handle, budget);
-      return await work({ handle, page: ctx.pageOf(target.id), budget });
+      const page = ctx.pageOf(target.id);
+      const place = wantsShown ? page.shown : page;
+      return await work({ handle, page, budget, use: (workInPage) => place.use(handle, budget, workInPage) });
     } catch (e) {
       call.signal.throwIfAborted();
       const error = await explain(toToolError(e), target, budget);
@@ -356,6 +361,11 @@ async function explainLocal(error: ToolError, port: number, serial: string | und
   const missed = serial === undefined ? undefined : missedByAdb(serial, port, hosts);
   if (!missed) return error;
   return new ToolError(code, `${message}, as ${missed.reason}`, { hint: missed.hint, retryable, details });
+}
+
+/** Whether a command asks for the tab that the browser shows, and not for the page of "open". */
+function wantsShownTab(body: Body): boolean {
+  return read(body, 'currentTab', isFlag, 'true or false') ?? false;
 }
 
 /** A property of the body, which may be absent. */

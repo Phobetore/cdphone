@@ -19,7 +19,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 |---|---|
 | `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the PC, `--no-android` the phones. `--foreground` keeps the service in the terminal. |
 | `down` | Stops the service, and gives the phones their settings back. |
-| `doctor` | Looks for what prevents cdphone from working. It also runs without the service. |
+| `doctor` | Looks for what prevents cdphone from working. A service that is not started yet is no problem. While it runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
 | `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). `http://` can be left out before `localhost:<port>`. On a phone, `localhost` leads to the server that uses this port of the PC, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
@@ -36,7 +36,8 @@ All commands take these options:
 - `--json` prints JSON even in a terminal.
 
 `doctor` and the commands from `open` to `touch` also take `--target` or `-t`, which chooses the browser by its id, its
-alias, or the serial number of its device.
+alias, or the serial number of its device. Those from `eval` to `touch` also take `--current-tab`, for
+[the tab that the browser shows](#the-page-in-use).
 
 ## Targets
 
@@ -68,16 +69,25 @@ If you did not choose the directory yourself:
 
 `cdphone open` loads the page in a tab of its own, which the next `open` uses again, and which stays there after
 `cdphone down`. The other commands act on this page and on no other: once it has crashed, or its tab was closed, they
-fail until the next `open`. `doctor` mentions such a page, but does not count it as a problem.
+fail until the next `open`.
 
-Before any `open`, they act on the most recent tab of the browser. On a phone, that can be one of your own tabs, so
-start with `open`. `doctor` only computes `1+1` there.
+On a phone, the other tabs are yours. Before any `open`, the commands fail with `bad_usage` rather than use one of them.
+The browser of the PC has a profile of its own, so they use its most recent tab.
+
+`doctor` does not use them either. Some versions of Chrome for Android show its own tab for a moment, then the one that
+you were reading. If you have just opened another one in the background, they can come back to this one instead.
+
+`--current-tab` makes a command act on the tab that the browser shows, whatever `open` has done. A tab that you have
+opened in the background is not used, and the command fails when no tab is shown, for example because another
+application is in front. cdphone leaves the tab when the command ends, or 10 seconds after the last look at its console,
+and keeps nothing of what it said. On a phone, its dialog boxes wait for you, while cdphone accepts those of the page
+that it has opened. `--since` and `--follow` stay with the tab where they have begun, even when you show another one.
 
 A page hidden by another tab draws nothing and takes no touch, so each command brings its page to the front, except
 `console` and `shot --source screen`, which shows the screen as it is. If a script of yours works
 [through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
 
-A WebView opens no tab. There, `open` loads the address in the page that the application shows.
+A WebView opens no tab: the commands use the page that the application shows, and `open` loads its address there.
 
 ## What eval can return
 
@@ -184,10 +194,11 @@ $ cdphone console --since 2 -t local --json
 - An entry of the console has `seq`, its number, `ts`, its time in milliseconds since 1970, `kind` (`log`, `debug`,
   `info`, `warning`, `error`, `exception` or `browser`), `text` and, when they are known, `url` and `line`. With
   `--follow`, each line is one entry alone.
-- The console keeps the last 5000 messages of a target, and fewer when they are very long: 25 million characters in all.
-  A message of more than 100,000 characters is cut, and says so.
+- The console starts empty with each page that `open` loads. It keeps the last 5000 messages, and fewer when they are
+  very long: 25 million characters in all. A message of more than 100,000 characters is cut, and says so.
 - Give the `cursor` of the console to the next `--since`. The numbers go on when another page is opened, and start again
-  from 1 each time the service starts.
+  from 1 each time the service starts. With `--current-tab`, each tab has numbers of its own, which are far from those
+  of the others, and a number that no tab has given is refused.
 - In `info`, `device` has `manufacturer`, `model`, `androidVersion`, `sdk`, `soc`, `hardware`, `gles`, `density` and
   `size` for a phone, and `os`, `release`, `arch` and `cpu` for the PC. `page` has `userAgent`, `devicePixelRatio`,
   `screen`, `viewport`, `webgl2`, `webgl1` and `diagnostics`, which comes [from the page itself](page-hooks.md).

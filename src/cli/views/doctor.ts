@@ -71,6 +71,9 @@ export function verdictLines(checks: CheckResult[], target: string | undefined, 
   if (count > 0) return ['', red(`${count} ${count === 1 ? 'problem' : 'problems'} to fix`)];
   const command = `cdphone open https://example.com${target === undefined ? '' : ` -t ${onOneLine(target)}`}`;
   const lines = suggestion(command, style);
-  const whole = `${green('Everything works.')} ${lines[0]}`;
-  return ['', ...(lines.length === 1 && widthOf(whole) <= columns ? [whole] : [green('Everything works.'), ...lines])];
+  // Without the service, nothing has run in a page yet.
+  const isStarted = !checks.some(({ id, skipped }) => id === 'service' && skipped);
+  const conclusion = green(isStarted ? 'Everything works.' : 'Everything is ready.');
+  const whole = `${conclusion} ${lines[0]}`;
+  return ['', ...(lines.length === 1 && widthOf(whole) <= columns ? [whole] : [conclusion, ...lines])];
 }

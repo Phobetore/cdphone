@@ -1,0 +1,12 @@
+    mKeyguardOccluded=false mKeyguardOccludedChanged=false mPendingKeyguardOccluded=false
+    KeyguardServiceDelegate
+      showing=false
+      occluded=false
+      secure=true
+      deviceHasKeyguard=true
+      KeyguardStateMonitor
+        mInputRestricted=false
+    mAwake=true mScreenOnEarly=true mScreenOnFully=true
+    mKeyguardDrawComplete=true mWindowManagerDrawComplete=true
+    mShowingDream=false mDreamingLockscreen=false
+    isKeyguardShowing=false

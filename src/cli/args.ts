@@ -22,6 +22,7 @@ export interface Flags {
   since?: number;
   follow?: boolean;
   ms?: number;
+  currentTab?: boolean;
   [k: string]: unknown;
 }
 
@@ -45,6 +46,7 @@ const OPTIONS = {
   since: { type: 'string' },
   follow: { type: 'boolean' },
   ms: { type: 'string' },
+  'current-tab': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const satisfies ParseArgsConfig['options'];
@@ -56,7 +58,9 @@ export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'ope
 
 export const COMMON: Option[] = ['timeout', 'json'];
 
-/** The usages leave out -t, which several commands take: "withTarget" adds it for a terminal. */
+/**
+ * The usages leave out --current-tab, and -t, which several commands take: "withTarget" adds this one for a terminal.
+ */
 export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] }> = {
   up: {
     usage: ['up [--serve <dir>] [--foreground] [--no-local] [--no-android]'],
@@ -67,13 +71,19 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
   status: { usage: ['status'], options: [] },
   devices: { usage: ['devices'], options: [] },
   open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
-  eval: { usage: ['eval <expr> | --file <script.js>  [--no-await]'], options: ['target', 'file', 'no-await'] },
+  eval: {
+    usage: ['eval <expr> | --file <script.js>  [--no-await]'],
+    options: ['target', 'file', 'no-await', 'current-tab'],
+  },
   shot: {
     usage: ['shot [--out <file.png>] [--source page|screen] [--no-preview]'],
-    options: ['target', 'out', 'source', 'no-preview'],
+    options: ['target', 'out', 'source', 'no-preview', 'current-tab'],
   },
-  console: { usage: ['console [--since <seq>] [--follow]'], options: ['target', 'since', 'follow'] },
-  info: { usage: ['info'], options: ['target'] },
+  console: {
+    usage: ['console [--since <seq>] [--follow]'],
+    options: ['target', 'since', 'follow', 'current-tab'],
+  },
+  info: { usage: ['info'], options: ['target', 'current-tab'] },
   touch: {
     usage: [
       'touch tap <x> <y>',
@@ -81,7 +91,7 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
       'touch swipe <x1> <y1> <x2> <y2> --ms <n>',
       'touch pinch <cx> <cy> <d0> <d1> --ms <n>',
     ],
-    options: ['target', 'ms'],
+    options: ['target', 'ms', 'current-tab'],
   },
 };
 
@@ -98,6 +108,7 @@ const EXAMPLES = `Examples:
   cdphone open https://example.com -t local   opens it in a browser of this PC instead`;
 
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.';
+const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".';
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
@@ -138,7 +149,11 @@ export function plainAnswer(question: Question): string {
   if (question.about === 'version') return version;
   if (question.about !== 'command') return `${EXAMPLES}\n\n${usageText()}`;
   const { usage, options } = COMMANDS[question.name];
-  return options.includes('target') ? `${usageText(usage)}\n${TARGET_HELP}` : usageText(usage);
+  return [
+    usageText(usage),
+    ...(options.includes('target') ? [TARGET_HELP] : []),
+    ...(options.includes('current-tab') ? [CURRENT_TAB_HELP] : []),
+  ].join('\n');
 }
 
 export function parseCli(argv: string[]): Parsed {
@@ -162,12 +177,13 @@ export function parseCli(argv: string[]): Parsed {
   if (since !== undefined) flags.since = toNumber('--since', since, AMOUNT, usage);
   if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage);
 
-  const { timeoutMs, source, wait, waitFor } = flags;
+  const { timeoutMs, source, wait, waitFor, currentTab } = flags;
   if (timeoutMs === 0) throw misused('--timeout must be more than 0', usage);
   if (source !== undefined && source !== 'page' && source !== 'screen') {
     throw misused(`--source must be page or screen, not "${source}"`, usage);
   }
   if (wait && waitFor !== undefined) throw misused('Give either --wait or --wait-for, not both', usage);
+  if (source === 'screen' && currentTab) throw misused('Give either --source screen or --current-tab, not both', usage);
   checkArguments(command, positionals, flags, usage);
   return { command, positionals, flags };
 }
@@ -263,6 +279,7 @@ function usageText(usage?: string[]): string {
     lines.push('All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.');
     lines.push('From "devices" to "touch", they start the service when it is not running.');
     lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.');
+    lines.push('From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

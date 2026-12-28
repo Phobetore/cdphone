@@ -6,7 +6,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { after, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
+import { CdpClient } from '../../src/cdp/client.js';
+import { getVersion, listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
 import { ToolError } from '../../src/core/errors.js';
 import { findChrome, launchChrome, type LaunchedChrome } from '../../src/drivers/local-chrome.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
@@ -41,6 +42,36 @@ export async function firstTabs(base: string): Promise<CdpTargetInfo[]> {
     if (tabs.length > 0) return tabs;
     assert.ok(Date.now() < deadline, 'the browser has no tab');
   }
+}
+
+/** Opens a tab and leaves the one in front where it is, as the menu of a link does. Gives its id. */
+export async function openInBackground(base: string, url: string): Promise<string> {
+  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
+  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  try {
+    const { targetId } = await browser.send<{ targetId: string }>('Target.createTarget', { url, background: true });
+    return targetId;
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Notes the tabs that get a DevTools session from now on, and tells which ones have one at this moment. */
+export async function watchSessions(t: TestContext, base: string) {
+  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
+  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  cleanUp(t, () => browser.close());
+  const visited = new Set<string>();
+  browser.on('Target.targetInfoChanged', ({ targetInfo: { targetId, attached } }) => {
+    if (attached) visited.add(targetId);
+  });
+  await browser.send('Target.setDiscoverTargets', { discover: true });
+  const inUse = async (): Promise<string[]> => {
+    type Infos = { targetInfos: { targetId: string; type: string; attached: boolean }[] };
+    const { targetInfos } = await browser.send<Infos>('Target.getTargets');
+    return targetInfos.filter(({ type, attached }) => type === 'page' && attached).map(({ targetId }) => targetId);
+  };
+  return { visited, inUse };
 }
 
 let shared: Promise<LaunchedChrome> | undefined;

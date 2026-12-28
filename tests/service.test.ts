@@ -7,15 +7,17 @@ import { pipeline } from 'node:stream/promises';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
-import { closeTarget, getVersion, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
+import { activateTarget, closeTarget, getVersion, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
-import { pngSize } from '../src/core/png.js';
+import { decodePng, pngSize } from '../src/core/png.js';
 import { isTaken } from '../src/core/ports.js';
 import { readState, writeState } from '../src/core/state.js';
 import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
 import type { ConsoleEntry } from '../src/pages/page-session.js';
 import { startService } from '../src/service/server.js';
-import { firstTabs, listTabs, sharedChrome, watchBrowsers } from './helpers/chrome.js';
+import {
+  firstTabs, listTabs, openInBackground, sharedChrome, watchBrowsers, watchSessions,
+} from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, slowAdb } from './helpers/fake-adb.js';
@@ -29,9 +31,14 @@ import { profilesAreGone, setEnv, tempDir } from './helpers/system.js';
 const timeoutMs = 30_000;
 const FOREVER = 'new Promise(() => {})';
 
-/** Opens a tab without the service, and waits until it shows the page. */
-async function openTab(base: string, title: string, url = html(`<title>${title}</title>`)): Promise<CdpTargetInfo> {
-  const { id } = await newTarget(base, url, timeoutMs);
+/** Opens a tab without the service, in front unless told otherwise, and waits until it has loaded the page. */
+async function openTab(
+  base: string,
+  title: string,
+  url = html(`<title>${title}</title>`),
+  { isHidden = false } = {},
+): Promise<CdpTargetInfo> {
+  const id = isHidden ? await openInBackground(base, url) : (await newTarget(base, url, timeoutMs)).id;
   for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
     const tab = (await listTabs(base)).find((known) => known.id === id);
     if (tab?.title === title) return tab;
@@ -113,6 +120,8 @@ test('a command with a wrong property → bad_usage that names it', async (t) =>
     ['open', { url: 'about:blank', waitFor: 3 }, 'waitFor'],
     ['eval', {}, 'expression'],
     ['eval', { expression: '1', awaitPromise: 'no' }, 'awaitPromise'],
+    ['eval', { expression: '1', currentTab: 'yes' }, 'currentTab'],
+    ['console', { currentTab: 1 }, 'currentTab'],
     ['eval', { expression: '1', timeoutMs: 0 }, 'timeoutMs'],
     ['eval', { expression: '1', timeoutMs: '5s' }, 'timeoutMs'],
     ['eval', { expression: '1', target: 3 }, 'target'],
@@ -493,6 +502,24 @@ test('shot source screen on a local target → unsupported_on_target', async (t)
   assert.match(hint, /another source: page\./);
 });
 
+test('the image of a page stops with it on a phone, and has the scroll bar on this PC', async (t) => {
+  // What the browser draws below this page, here its scroll bar, stands for the bars of the browser of a phone.
+  const url = html('<!doctype html><title>wide</title><div style="width: 9000px">x</div>');
+  for (const start of [phoneService, localService]) {
+    const running = await start(t);
+    if (!running) return;
+    const target = 'fake' in running ? PHONE : 'local:default';
+    await running.call('open', { target, url, timeoutMs });
+    const { height } = await running.call('shot', { target, timeoutMs });
+    const { value: [page, all] } = await running.call('eval', {
+      target, expression: '[document.documentElement.clientHeight, innerHeight].map((n) => n * devicePixelRatio)',
+    });
+    assert.ok(page < all, 'the browser hides its scroll bars');
+    assert.equal(height, start === phoneService ? page : all);
+    await running.service.stop();
+  }
+});
+
 test('eval with no open tab attaches to the first page', async (t) => {
   const running = await localService(t);
   if (!running) return;
@@ -614,24 +641,206 @@ test('after a crash no other tab is used, the console tells it, and open replace
   await call('open', { target, url: html('<title>second</title><script>console.log("back")</script>') });
   assert.equal(await valueOf('document.title'), 'second');
   assert.equal(await isListed(), false);
-  assert.deepEqual(textsOf(await call('console', { target, since: cursor })), [crash, [3, 'back']]);
-  assert.deepEqual(textsOf(await call('console', { target })), [[1, 'last words'], crash, [3, 'back']]);
+  for (const since of [undefined, cursor]) {
+    assert.deepEqual(textsOf(await call('console', { target, since })), [[3, 'back']]);
+  }
+});
+
+test('the console only has what comes from the page opened last, whatever becomes of the ones before', async (t) => {
+  const running = await phoneService(t);
+  if (!running) return;
+  const { call, chrome: { base }, fake, valueOf } = running;
+  const textsSince = async (since?: number) => (
+    (await call('console', { since })).entries.map(({ text }: ConsoleEntry) => text)
+  );
+  const pageThatSays = (text: string) => html(`<title>${text}</title><script>console.log("${text}")</script>`);
+  await call('open', { url: pageThatSays('first'), timeoutMs });
+  let { cursor } = await call('console');
+  assert.equal(cursor, 1);
+  for (const [text, happen] of [
+    ['second, in the same tab', async () => {}],
+    ['third, after a lost connection', async () => {
+      for (const change of [() => fake.unplug(SERIAL), () => fake.replug(SERIAL)]) {
+        change();
+        await call('devices');
+      }
+    }],
+    ['fourth, in another tab', async () => {
+      await closeTabs(base, (await listTabs(base)).filter(({ title }) => title.startsWith('third')));
+    }],
+  ] as const) {
+    await happen();
+    await call('open', { url: pageThatSays(text), timeoutMs });
+    assert.deepEqual(await textsSince(), [text]);
+    // As "--follow" reads it.
+    assert.deepEqual(await textsSince(cursor), [text]);
+    const { cursor: next } = await call('console');
+    assert.ok(next > cursor);
+    cursor = next;
+  }
+  await valueOf('console.log("later")');
+  assert.deepEqual(await textsSince(cursor), ['later']);
+  // What was said is known by the session that comes after a lost connection too.
+  fake.unplug(SERIAL);
+  await call('devices');
+  fake.replug(SERIAL);
+  await call('devices');
+  assert.equal(await valueOf('1'), 1);
+  assert.deepEqual(await textsSince(), ['fourth, in another tab', 'later']);
+});
+
+/** What each command that acts on a page sends. */
+const COMMANDS: Record<string, object> = {
+  eval: { expression: 'document.title = "hit"' },
+  touch: { gesture: { kind: 'tap', x: 40, y: 50 } },
+  shot: {},
+  console: {},
+  info: {},
+};
+/** What "info" asks the phone. */
+const DESCRIPTION = {
+  getprop: '[ro.product.model]: [Pixel 8]\n', 'dumpsys SurfaceFlinger': '', 'wm density': '', 'wm size': '',
+};
+/** A tab of the user, which would tell if a command had touched it. */
+const OWNER = html('<title>owner</title><script>addEventListener("touchstart", () => { document.title = "touched"; });'
+  + ' console.log("private")</script>');
+
+test('before any open, no command uses a tab of the phone, nor even attaches to it', async (t) => {
+  const running = await phoneService(t, { phone: { shell: DESCRIPTION } });
+  if (!running) return;
+  const { call, failure, chrome: { base }, valueOf } = running;
+  const own = await openTab(base, 'owner', OWNER);
+  const { visited } = await watchSessions(t, base);
+  for (const [command, body] of Object.entries(COMMANDS)) {
+    for (const target of [undefined, PHONE, SERIAL]) {
+      const { code, message, hint } = await failure(command, { ...body, target, timeoutMs });
+      assert.deepEqual([code, message], ['bad_usage', `No page was opened on ${PHONE} yet`], command);
+      assert.match(hint, /"cdphone open <url>".*--current-tab/);
+    }
+  }
+  assert.deepEqual([...visited], []);
+
+  await call('open', { url: html('<title>opened</title><script>console.log("public")</script>'), timeoutMs });
+  assert.equal(await valueOf('document.title'), 'opened');
+  assert.deepEqual((await call('console')).entries.map(({ text }: ConsoleEntry) => text), ['public']);
+  const tabs = await listTabs(base);
+  assert.deepEqual([...visited], [tabs.find(({ title }) => title === 'opened')!.id]);
+  assert.equal(tabs.find(({ id }) => id === own.id)?.title, 'owner');
+  await closeTabs(base, [own]);
+});
+
+test('with currentTab, a command acts on the tab in front, and leaves it once it is done', async (t) => {
+  const running = await phoneService(t, { phone: { shell: DESCRIPTION } });
+  if (!running) return;
+  const { call, chrome: { base }, failure, valueOf } = running;
+  await openTab(base, 'older');
+  const own = await openTab(base, 'owner', OWNER);
+  const { visited, inUse } = await watchSessions(t, base);
+  const shown = async (command: string, body: object = COMMANDS[command]!) => (
+    call(command, { ...body, currentTab: true, timeoutMs })
+  );
+  const title = async () => (await shown('eval', { expression: 'document.title' })).value;
+
+  assert.equal(await title(), 'owner');
+  assert.deepEqual((await shown('console')).entries.map(({ text }: ConsoleEntry) => text), ['private']);
+  assert.ok((await shown('shot')).width > 0);
+  assert.match((await shown('info')).page.userAgent, /Chrome/);
+  await shown('touch');
+  assert.equal(await title(), 'touched');
+  assert.deepEqual([...visited], [own.id]);
+  // It was only for these commands.
+  assert.equal((await failure('eval', { expression: '1', timeoutMs })).code, 'bad_usage');
+  assert.equal((await failure('console', { timeoutMs })).code, 'bad_usage');
+
+  // The page of "open" and the tab in front are two things, even when they are the same tab.
+  await call('open', { url: html('<title>opened</title><script>console.log("public")</script>'), timeoutMs });
+  assert.deepEqual([await title(), await valueOf('document.title')], ['opened', 'opened']);
+  const showOwn = async () => {
+    await activateTarget(base, own.id, timeoutMs);
+    while ((await listTabs(base))[0]?.id !== own.id) await sleep(20);
+  };
+  await showOwn();
+  assert.equal(await title(), 'touched');
+  assert.deepEqual((await call('console')).entries.map(({ text }: ConsoleEntry) => text), ['public']);
+  assert.equal(await valueOf('document.title'), 'opened');
+
+  // Only its console is followed for a while. A command that fails leaves the tab too.
+  const isInUse = async (expected: boolean) => {
+    for (const end = Date.now() + timeoutMs; (await inUse()).includes(own.id) !== expected; await sleep(20)) {
+      assert.ok(Date.now() < end, `the tab ${expected ? 'has no' : 'still has a'} session`);
+    }
+  };
+  await running.service.stop();
+  await isInUse(false);
+  const other = await phoneService(t);
+  await showOwn();
+  const lost = await other!.failure('eval', { expression: FOREVER, currentTab: true, timeoutMs: 1000 });
+  assert.equal(lost.code, 'timeout');
+  await isInUse(false);
+  await other!.call('console', { currentTab: true });
+  await isInUse(true);
+  await other!.service.stop();
+  await isInUse(false);
+  await closeTabs(base, (await listTabs(base)).filter(({ title: name }) => name === 'touched' || name === 'older'));
+});
+
+test('with currentTab, a tab opened in the background is left alone, even though it is listed first', async (t) => {
+  const running = await phoneService(t, { phone: { shell: DESCRIPTION } });
+  if (!running) return;
+  const { call, chrome: { base } } = running;
+  const page = (name: string, color: string, script = '') => html(`<title>${name}</title><body bgcolor="${color}">
+    <script>
+      console.log("${name} is private");
+      addEventListener("touchstart", () => console.log("${name} was touched"));
+      ${script}
+    </script>`);
+  const news = await openTab(base, 'news', page('news', '#ff0000'));
+  // Some pages say that they are visible at all times, so as to go on playing.
+  const lie = 'Object.defineProperty(document, "visibilityState", { get: () => "visible" })';
+  const bank = await openTab(base, 'bank', page('bank', '#0000ff', lie), { isHidden: true });
+  assert.deepEqual((await listTabs(base)).slice(0, 2).map(({ id }) => id), [bank.id, news.id]);
+
+  const shown = (command: string, body: object = COMMANDS[command]!) => (
+    call(command, { ...body, currentTab: true, timeoutMs })
+  );
+  const texts = async () => (await shown('console')).entries.map(({ text }: ConsoleEntry) => text);
+  assert.deepEqual(await texts(), ['news is private']);
+  await shown('touch');
+  while ((await texts()).length < 2) await sleep(20);
+  assert.deepEqual(await texts(), ['news is private', 'news was touched']);
+  const { value } = await shown('eval', { expression: '[document.title, document.visibilityState]' });
+  assert.deepEqual(value, ['news', 'visible']);
+  const { rgba } = decodePng(Buffer.from((await shown('shot')).pngBase64, 'base64'));
+  assert.deepEqual([...rgba.subarray(0, 4)], [255, 0, 0, 255]);
+  assert.match((await shown('info')).page.userAgent, /Chrome/);
+
+  await activateTarget(base, bank.id, timeoutMs);
+  const title = async () => (await shown('eval', { expression: 'document.title' })).value;
+  while (await title() !== 'bank') await sleep(20);
+  assert.deepEqual(await texts(), ['bank is private']);
+  await closeTabs(base, [news, bank]);
+});
+
+test('currentTab is for the browser of this PC too, where the commands use its tabs without it', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { call, target, valueOf } = running;
+  const { targets: [{ gatewayPort }] } = await call('status');
+  const base = `http://127.0.0.1:${gatewayPort}`;
+  await replaceFirstTab(base, 'first');
+  assert.equal(await valueOf('document.title'), 'first');
+  await openTab(base, 'made by a script');
+  const { value } = await call('eval', { target, expression: 'document.title', currentTab: true });
+  assert.deepEqual([value, await valueOf('document.title')], ['made by a script', 'first']);
 });
 
 test('once the opened page is gone, no command touches a tab of the user', async (t) => {
-  const running = await phoneService(t);
+  const running = await phoneService(t, { phone: { shell: DESCRIPTION } });
   if (!running) return;
   const { call, failure, chrome: { base }, valueOf } = running;
-  const owner = html('<title>owner</title><script>addEventListener("touchstart", () => { document.title = "hit"; })'
-    + '; console.log("private")</script>');
-  const own = await openTab(base, 'owner', owner);
+  const own = await openTab(base, 'owner', OWNER);
+  const { visited } = await watchSessions(t, base);
   const url = html('<title>opened</title>');
-  const commands = [
-    ['eval', { expression: 'document.title = "hit"' }],
-    ['touch', { gesture: { kind: 'tap', x: 40, y: 50 } }],
-    ['shot', {}],
-    ['console', {}],
-  ] as const;
   const ownTab = async () => (await listTabs(base)).find(({ id }) => id === own.id);
 
   // Closed, then crashed between two commands.
@@ -650,7 +859,7 @@ test('once the opened page is gone, no command touches a tab of the user', async
       for (const deadline = Date.now() + timeoutMs; !await isTold(); await sleep(20)) assert.ok(Date.now() < deadline);
       await devtools.close();
     }
-    for (const [command, body] of commands) {
+    for (const [command, body] of Object.entries(COMMANDS)) {
       // After a crash, the console still tells what happened.
       if (end === 'crash' && command === 'console') continue;
       const error = await failure(command, { ...body, timeoutMs });
@@ -663,6 +872,7 @@ test('once the opened page is gone, no command touches a tab of the user', async
   await call('open', { url, timeoutMs });
   assert.equal(await valueOf('document.title'), 'opened');
   assert.ok(await ownTab());
+  assert.ok(!visited.has(own.id));
   await closeTabs(base, [own]);
 });
 
@@ -861,7 +1071,7 @@ test('the browser of this PC comes back after it has died, with the same port', 
   assert.equal(await valueOf('document.title'), 'back');
   assert.equal((await call('status')).targets[0].gatewayPort, gatewayPort);
   const { entries } = await call('console', { target });
-  assert.deepEqual(entries.map(({ text }: ConsoleEntry) => text), ['before', 'after']);
+  assert.deepEqual(entries.map(({ seq, text }: ConsoleEntry) => [seq, text]), [[2, 'after']]);
 });
 
 test('the first command says why the browser of this PC did not start, even if that takes all the time', async (t) => {
@@ -917,10 +1127,11 @@ test('a gateway whose port is taken opens once the port is free', async (t) => {
   writeFileSync(join(home, 'ports.json'), JSON.stringify({ [PHONE]: port }));
   const running = await phoneService(t, { home, config: { gateway: { basePort: port } } });
   if (!running) return;
-  const { targets, lines, valueOf } = running;
+  const { call, targets, lines, valueOf } = running;
   assert.deepEqual((await targets()).map(({ id, gatewayPort }) => [id, gatewayPort]), [[PHONE, null]]);
   await targets();
   assert.equal(lines.filter((line) => /already in use/.test(line)).length, 1);
+  await call('open', { url: 'about:blank', timeoutMs });
   assert.equal(await valueOf('1 + 1'), 2);
 
   await new Promise((resolve) => { other.close(resolve); });
@@ -1244,6 +1455,7 @@ test('a phone that stops answering delays neither the commands nor the list of t
   const running = await phoneService(t, { drivers: [mute] });
   if (!running) return;
   const { call, fake, targets, valueOf } = running;
+  await call('open', { url: 'about:blank', timeoutMs });
   isMute = true;
   let started = Date.now();
   assert.deepEqual((await targets()).map(({ id }) => id), [PHONE]);

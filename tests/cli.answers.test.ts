@@ -32,11 +32,13 @@ Usage:
   All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.
   From "devices" to "touch", they start the service when it is not running.
   From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this PC.
+  From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".
 `;
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this PC.\n';
+const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".\n';
 
 const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this PC';
-const NOT_CHECKED = '"ok":false,"skipped":true,"detail":"Not checked, because of the problem with \\"service\\""}';
+const NOT_STARTED = '"ok":false,"skipped":true,"detail":"Not checked, because the service is not running"}';
 
 const failed = (code: string, message: string, hint: string, details = '') => (
   `{"ok":false,"durationMs":0,"error":{"code":"${code}","message":"${message}","hint":"${hint}","retryable":false${
@@ -85,7 +87,7 @@ test('without a service, a program gets these answers to the letter', async (t) 
   await checkAnswers(project, [
     [['--help'], HELP, 0],
     [['doctor', '--help'], `Usage: cdphone doctor [--target <id|alias|serial>]\n${TARGET_HELP}`, 0],
-    [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}`, 0],
+    [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}${CURRENT_TAB_HELP}`, 0],
     [['touch', 'tap', '1'], misused('\\"touch tap\\" takes <x> <y>', `Usage: ${tap}`), 2],
     [['doctor', 'x'], misused('Unexpected argument \\"x\\"', 'Usage: cdphone doctor [--target <id|alias|serial>]'), 2],
     [['info', '-t'], misused("Option '-t, --target <value>' argument missing", 'Usage: cdphone info'), 2],
@@ -98,10 +100,10 @@ test('without a service, a program gets these answers to the letter', async (t) 
       `{"id":"node","ok":true,"skipped":false,"detail":"Node.js ${process.versions.node}"}`,
       ...['adb', 'devices', 'authorization', 'screen'].map((id) => `{"id":"${id}",${NOT_NEEDED}"}`),
       `{"id":"browsers",${NOT_NEEDED}. On this PC, cdphone uses <node>"}`,
-      '{"id":"service","ok":false,"skipped":false,"detail":"The service is not running",'
-        + '"code":"service_not_running","hint":"Start the service with \\"cdphone up\\"."}',
-      ...['ports', 'serve_reachable', 'page_eval'].map((id) => `{"id":"${id}",${NOT_CHECKED}`),
-    ].join(',')}]}}\n`, 3],
+      '{"id":"service","ok":false,"skipped":true,"detail":"The service is not running. It starts with the first '
+        + 'command"}',
+      ...['ports', 'serve_reachable', 'page_eval'].map((id) => `{"id":"${id}",${NOT_STARTED}`),
+    ].join(',')}]}}\n`, 0],
   ]);
 });
 
@@ -126,6 +128,10 @@ test('about the phones and this computer, a program gets these answers to the le
     [['eval', '1'], failed('target_ambiguous', 'Several targets are ready: A:chrome, B:chrome',
       'Choose one target with --target. \\"cdphone devices\\" lists them.',
       ',"details":{"candidates":["A:chrome","B:chrome"]}'), 4],
+    [['eval', '1', '-t', 'A'], failed('bad_usage', 'No page was opened on A:chrome yet', 'Open one with '
+      + '\\"cdphone open <url>\\". Or add --current-tab to use the tab that the browser shows now, which can be one of '
+      + 'yours.')
+      .replace('"durationMs"', '"target":"A:chrome","durationMs"'), 2],
   ]);
 });
 
