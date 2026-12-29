@@ -166,9 +166,13 @@ test('up that runs out of time names the log, and leaves no service behind', asy
   const pid = servicePid('starting.lock');
   assert.ok(pid);
 
-  // Waits for the end of the first service, which would otherwise still use the same browser profiles.
+  // Waits for the end of the first service, which would otherwise still use the same browser profiles. It is watched
+  // meanwhile: Windows soon gives its number to another process, such as one of the new browser.
+  let hasEnded = false;
+  const end = stopsWithin(pid, 80_000).then((ended) => { hasEnded = ended; });
   const { data } = await call('up', '--timeout', '80s');
-  assert.equal(isAlive(pid), false);
+  assert.equal(hasEnded, true);
+  await end;
   assert.equal(data.alreadyRunning, false);
   assert.notEqual(data.pid, pid);
   assert.equal(servicePid('starting.lock'), undefined);

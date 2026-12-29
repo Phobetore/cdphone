@@ -508,7 +508,8 @@ export class PageSession {
       if (wasHeld || this.#dialogRules.length > 0) {
         await new Promise<void>((resolve) => { this.#onSettled = resolve; });
       } else {
-        await sleep(this.#stayUntil - performance.now(), undefined, { signal, ref: false }).catch(() => {});
+        const leftMs = Math.max(0, this.#stayUntil - performance.now());
+        await sleep(leftMs, undefined, { signal, ref: false }).catch(() => {});
       }
       if (wasHeld && !this.#isHeld) this.stay(quietMs);
     }

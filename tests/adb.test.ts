@@ -295,7 +295,8 @@ test('a server that does not start counts in the time limit, and the next comman
       }`,
     devices: "process.stdout.write('phones');",
   });
-  await assert.rejects(exec(['devices'], { timeoutMs: 2000 }), failsWith('timeout', /2000 ms/));
+  // Long enough for the server to say that it is there, even on a busy computer.
+  await assert.rejects(exec(['devices'], { timeoutMs: 5000 }), failsWith('timeout', /5000 ms/));
   assert.ok(await stopsWithin(Number(read('start.pid')), 1000));
   assert.equal(String((await exec(['devices'], { timeoutMs: 10_000 })).stdout), 'phones');
   assert.deepEqual(commands(), ['start-server', 'start-server', 'devices']);

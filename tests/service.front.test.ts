@@ -478,8 +478,10 @@ test('when the browser stays behind, shot, touch and open say so soon, and a scr
 });
 
 test('a screen that the user has just turned off comes on for the next command, or is said to be locked', async (t) => {
-  const { browser, call, failure, fake, phone, show } = await phoneToLeave(t);
+  const { android, browser, call, failure, fake, phone, show } = await phoneToLeave(t);
   await call('open', { url, timeoutMs });
+  // The key alone shows the browser. If the start of its application did too, it could be during the next command.
+  android.obeys = false;
   const turnOff = () => {
     show([]);
     phone.shell['dumpsys window'] = adbFixture('dumpsys-window-unlocked.txt').replace('mAwake=true', 'mAwake=false');

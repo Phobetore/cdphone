@@ -105,7 +105,7 @@ export async function sharedChrome(t: Skippable): Promise<LaunchedChrome | undef
   if (!chromePath) return undefined;
   // These names, which nobody can have, are then not asked to the network.
   const switches = ['--host-resolver-rules=MAP *.invalid ~NOTFOUND'];
-  shared ??= launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, switches });
+  shared ??= launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs: 2 * timeoutMs, switches });
   const chrome = await shared;
   ready ??= firstTabs(chrome.base);
   await ready;

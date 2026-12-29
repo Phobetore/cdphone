@@ -412,7 +412,7 @@ async function follow(
       if (state === 'following') out.warn(`${message}. Still trying`);
       state = 'interrupted';
     }
-    await sleep(Math.min(FOLLOW_MS, end - performance.now()));
+    await sleep(Math.max(0, Math.min(FOLLOW_MS, end - performance.now())));
     if (performance.now() >= end) return undefined;
   }
 }

@@ -345,8 +345,11 @@ test('the keys do what they do on a keyboard', async (t) => {
   await press('shift+tab');
   assert.equal(await valueOf('document.activeElement.id'), 'line');
   await valueOf('document.activeElement.blur()');
-  await press('pagedown');
-  for (const end = Date.now() + timeoutMs; await valueOf('scrollY') === 0;) assert.ok(Date.now() < end);
+  // A page that has just lost its focus can miss the first one.
+  for (const end = Date.now() + timeoutMs; await valueOf('scrollY') === 0; await sleep(200)) {
+    assert.ok(Date.now() < end, 'the page never scrolls');
+    await press('pagedown');
+  }
 });
 
 test('a key that is interrupted does not stay down', async (t) => {

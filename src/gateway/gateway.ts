@@ -19,7 +19,7 @@ import { excerptOf } from '../core/text.js';
 import { parseJson } from '../core/values.js';
 import { isOnScreen, showApp } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
-import { Attachments, Makers } from './attachments.js';
+import { Attachments, Makers, watchWindows } from './attachments.js';
 import {
   interceptClientMessage, pageToShow, SHOWS_TAB, withoutDownloadDir, type MetricsPolicy, type PageMessage,
 } from './client-messages.js';
@@ -61,8 +61,8 @@ const MAX_HEADERS = 1024 * 1024;
 const ANSWER_LIMIT_MS = 10_000;
 const CLOSE_LIMIT_MS = 1000;
 const PRESENCE_CHECK_MS = 2000;
-/** How long the browser can take to let go what waited for a client that has left. */
-const LEAVE_LIMIT_MS = 1000;
+/** How long the browser can take to let go what waited for a client that has left, after all that it had to say. */
+const LEAVE_LIMIT_MS = 5000;
 /** How long a page can take to say whether it is shown. */
 const VISIBILITY_LIMIT_MS = 1000;
 const SHOW_LIMIT_MS = 15_000;
@@ -307,9 +307,16 @@ function createProxy(
     const attachments = new Attachments(makers, ask, path);
     const announcements = new Announcements(silentPages, messages, ask);
     const fromClient = holdBack(client);
+    let watching: Promise<WebSocket> | undefined;
     const fromBrowser = holdBack(upstream, {
-      onStall: () => settlesWithin(attachments.letGo(), LEAVE_LIMIT_MS),
-      onEnd: () => attachments.holdAgain(),
+      onStall: () => {
+        if (!attachments.isOnBrowser) return;
+        watching = connectTo(upstream.url);
+        watching.then((browser) => watchWindows(browser, makers, path), (e: unknown) => {
+          log(`a page that opens a window may wait for a script that reads nothing: ${toToolError(e).message}`);
+        });
+      },
+      onEnd: () => void watching?.then((browser) => browser.close(), () => {}),
     });
     /** Whether the log has said it. Playwright asks it again for each context. */
     let hasMovedDownloads = false;

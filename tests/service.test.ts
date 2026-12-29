@@ -1492,9 +1492,10 @@ test('the browser of this computer comes back after it has died, with the same p
     assert.equal(retryable, true);
     assert.match(hint, /run the command again/i);
   }
-  await call('devices');
   // The new browser has an empty tab, which is not the page that was opened.
-  assert.match((await failure('eval', { target, expression: '1', timeoutMs })).message, /is no longer there/);
+  await until(async () => (
+    /is no longer there/.test((await failure('eval', { target, expression: '1', timeoutMs })).message)
+  ), 'the browser is there again, without the page');
   await call('open', { target, url: html('<title>back</title><script>console.log("after")</script>') });
   assert.equal(await valueOf('document.title'), 'back');
   assert.equal((await call('status')).targets[0].gatewayPort, gatewayPort);

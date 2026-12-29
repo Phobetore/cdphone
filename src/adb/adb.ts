@@ -144,7 +144,9 @@ function outputOf(text: string): string {
 
 function cannotRun(adbPath: string, args: string[], { code, message }: NodeJS.ErrnoException): ToolError {
   if (code === 'ENOENT' || code === 'EACCES') {
-    return new ToolError('adb_not_found', `${adbPath} cannot be run: ${message}`);
+    const hint = code === 'ENOENT' ? undefined : 'This file is not a program, or you do not have the right to run it. '
+      + 'Correct the path of adb, in CDPHONE_ADB or android.adbPath, or install adb again.';
+    return new ToolError('adb_not_found', `${adbPath} cannot be run: ${message}`, { hint });
   }
   return new ToolError('internal', `${adbPath} cannot run "${commandLine(args)}": ${message}`, {
     hint: 'Run this command in a terminal to see what is wrong. If adb does not start there either, install it again, '

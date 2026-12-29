@@ -37,7 +37,8 @@ Repairs for the scripts that connect to a port:
 
 - Playwright connects again to a browser that keeps silent pages of its own, such as Brave 159. These pages are no
   longer shown.
-- A tab of yours that opens a window no longer freezes while a script is paused, or once it was killed.
+- A tab of yours that opens a window no longer freezes while a script is paused, once it was killed, or when it follows
+  the new tabs without waiting for them.
 - The files that you download while Playwright is connected arrive in the usual directory of the phone. So do those of
   the script.
 - A port accepts `Host: localhost` without a port, as VS Code sends it.

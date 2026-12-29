@@ -195,6 +195,9 @@ test('nor for one that no longer takes anything, however much it is told', async
   await sleep(500);
   await page.page.evaluate('o.click()', { timeoutMs });
   await page.counts('while nothing is read');
+  await sleep(1500);
+  await page.page.evaluate('o.click()', { timeoutMs });
+  await page.counts('while nothing has been read for a while');
 
   // Once it is there again, it finds all that it has missed, and its own pages wait for it as before.
   script.socket.resume();
@@ -206,6 +209,46 @@ test('nor for one that no longer takes anything, however much it is told', async
   await script.ask('Runtime.evaluate', { expression: 'setTimeout(() => o.click())', userGesture: true }, own.sessionId);
   await until(() => script.attached().length > count, 'the client is told of its window');
   assert.equal(script.attached().at(-1)!.waitingForDebugger, true);
+});
+
+test('nor for one that has asked for no waiting, which Chrome does not tell that a page is held back', async (t) => {
+  const page = await countingPage(t);
+  if (!page) return;
+  const script = await connectScript(t, page.base);
+  await script.ask('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  await page.openWindow(script);
+  assert.equal(script.attached().at(-1)!.waitingForDebugger, false);
+  // The pages of the client itself are not held back either.
+  await script.ask('Target.createTarget', { url: `${page.site}/` });
+  const { sessionId } = script.attached().at(-1)!;
+  const count = script.attached().length;
+  await script.ask('Runtime.evaluate', { expression: 'o.click()', userGesture: true }, sessionId);
+  await until(() => script.attached().length > count, 'the client is told of its window');
+});
+
+test('the browser is watched in place of a client that reads nothing, and no longer once it has gone', async (t) => {
+  const open = new Set<WebSocket>();
+  const asked: string[] = [];
+  const port = await fakeBrowser(t, (socket) => {
+    open.add(socket);
+    socket.on('close', () => open.delete(socket));
+    socket.on('message', (data) => {
+      const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+      asked.push(`${open.size} ${method}`);
+      socket.send(JSON.stringify({ id, result: {} }));
+    });
+  });
+  const { base } = await start(t, addressOf(port));
+  const script = await connectScript(t, base, '/devtools/browser');
+  await script.attachToAll();
+  script.socket.pause();
+  const [first] = open;
+  const entry = JSON.stringify({ method: 'Runtime.consoleAPICalled', params: { text: 'x'.repeat(100_000) } });
+  for (let i = 0; i < 300; i++) first!.send(entry);
+  await until(() => open.size === 2, 'the browser is watched');
+  await until(() => asked.includes('2 Target.setAutoAttach'), 'it tells of the new targets');
+  script.socket.terminate();
+  await until(() => open.size === 0, 'nothing is left of the client');
 });
 
 test('a client that leaves lets go what waits for it, however it leaves', async (t) => {
@@ -238,16 +281,18 @@ test('a client that leaves lets go what waits for it, however it leaves', async 
 test('a client killed while it creates a page holds back nothing that this page opens', async (t) => {
   const page = await countingPage(t);
   if (!page) return;
-  const killed = await connectScript(t, page.base);
-  await killed.attachToAll();
   const url = `${page.site}/#left`;
   const create = JSON.stringify({ id: 100, method: 'Target.createTarget', params: { url } });
-  await new Promise((resolve) => { killed.socket.send(create, resolve); });
-  killed.socket.terminate();
   const findPage = async () => (await listTargets(page.chrome.base, timeoutMs)).find((target) => target.url === url);
   let left = await findPage();
-  for (const deadline = Date.now() + timeoutMs; !left; left = await findPage(), await sleep(20)) {
-    assert.ok(Date.now() < deadline, 'the page is never created');
+  // What a killed program has just sent can be lost with it.
+  for (let attempt = 0; !left; attempt++) {
+    assert.ok(attempt < 10, 'the page is never created');
+    const killed = await connectScript(t, page.base);
+    await killed.attachToAll();
+    await new Promise((resolve) => { killed.socket.send(create, resolve); });
+    killed.socket.terminate();
+    for (const end = Date.now() + 3000; !left && Date.now() < end; left = await findPage()) await sleep(20);
   }
   const own = await connectScript(t, page.chrome.base, `/devtools/page/${left.id}`);
   const beats = async () => (await own.ask('Runtime.evaluate', { expression: 'self.beats' })).result.result.value;

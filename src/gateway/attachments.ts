@@ -1,4 +1,5 @@
-import { CREATE, type Ask, type Params, type TargetMessage } from './target-messages.js';
+import type { WebSocket } from 'ws';
+import { CREATE, TargetMessages, type Ask, type Params, type TargetMessage } from './target-messages.js';
 
 const AUTO_ATTACH = 'Target.setAutoAttach';
 const RESUME = 'Runtime.runIfWaitingForDebugger';
@@ -7,6 +8,11 @@ interface Attached {
   targetId: string;
   /** Whether it waits for a client before it runs anything. */
   isWaiting: boolean;
+  /**
+   * Whether it is a window that a page has opened. Chrome holds this page back until someone lets the window go, even
+   * when the client has asked that nothing waits for it, and is told that nothing does.
+   */
+  isWindow: boolean;
   /** Whether it is known by now if this client has made it. */
   isSure: boolean;
 }
@@ -73,14 +79,14 @@ export class Attachments {
   #expected = 0;
   /** Whether the client is gone. No target is its own any more, not even one whose id is still to come. */
   #hasLeft = false;
-  readonly #isOnBrowser: boolean;
+  readonly isOnBrowser: boolean;
   /** Whether it is connected to a page that was opened for it. */
   readonly #isOnOwnPage: boolean;
 
   /** "path" is that of its connection, to the browser itself or to a page. */
   constructor(private readonly makers: Makers, private readonly ask: Ask, path: string) {
     const [, pageId] = /^\/devtools\/page\/([^/?]+)/.exec(path) ?? [];
-    this.#isOnBrowser = pageId === undefined;
+    this.isOnBrowser = pageId === undefined;
     this.#isOnOwnPage = pageId !== undefined && makers.isRequested(pageId);
   }
 
@@ -101,7 +107,7 @@ export class Attachments {
     } else if (method === AUTO_ATTACH) {
       this.#asked.set(sessionId, params);
       // What comes from the browser is let go one by one: the client can have made it.
-      const isAllowed = this.#isOwn(sessionId) || (attached ? !attached.isSure : this.#isOnBrowser);
+      const isAllowed = this.#isOwn(sessionId) || (attached ? !attached.isSure : this.isOnBrowser);
       if (params.waitForDebuggerOnStart && !isAllowed) return { ...message, params: withoutWaiting(params) };
     }
     return undefined;
@@ -122,23 +128,11 @@ export class Attachments {
       const { targetId, openerId } = targetInfo;
       const maker = this.makers.of(openerId) ?? (this.#isOwn(parent) ? this : undefined);
       if (maker && !this.makers.of(targetId)) this.makers.set(targetId, maker);
-      const attached = { targetId, isWaiting: waitingForDebugger, isSure: false };
+      const isWindow = openerId !== undefined;
+      const attached = { targetId, isWaiting: waitingForDebugger, isWindow, isSure: false };
       this.#attached.set(sessionId, attached);
       this.makers.whenKnown(() => this.#decide(sessionId, attached));
     }
-  }
-
-  /**
-   * Makes the next targets go on by themselves. The browser answers in order: once it has done it, all those that wait
-   * are known.
-   */
-  async letGo(): Promise<void> {
-    if (this.#isOnBrowser && this.isHolding) await this.ask(AUTO_ATTACH, withoutWaiting(this.#asked.get(undefined)));
-  }
-
-  /** Makes them wait again, for a client that has come back. */
-  holdAgain(): void {
-    if (this.#isOnBrowser && this.isHolding) void this.ask(AUTO_ATTACH, this.#asked.get(undefined));
   }
 
   /**
@@ -149,7 +143,8 @@ export class Attachments {
     this.#hasLeft = true;
     this.makers.forget(this);
     this.makers.settle(this.#expected);
-    await this.letGo();
+    // The browser answers in order: once it has done this, all the targets that wait are known.
+    if (this.isOnBrowser && this.isHolding) await this.ask(AUTO_ATTACH, withoutWaiting(this.#asked.get(undefined)));
     const waiting = [...this.#attached].filter(([, { isWaiting, targetId }]) => isWaiting && !this.makers.of(targetId));
     await Promise.all(waiting.map(([sessionId]) => this.ask(RESUME, {}, sessionId)));
   }
@@ -163,14 +158,37 @@ export class Attachments {
   #decide(sessionId: string, attached: Attached): void {
     attached.isSure = true;
     const maker = this.makers.of(attached.targetId);
-    if (maker === this) return;
+    const { isWaiting, isWindow } = attached;
+    if (maker === this) {
+      if (isWindow && !isWaiting) void this.ask(RESUME, {}, sessionId);
+      return;
+    }
     const asked = this.#asked.get(sessionId);
     if (asked?.waitForDebuggerOnStart) void this.ask(AUTO_ATTACH, withoutWaiting(asked), sessionId);
-    if (!attached.isWaiting) return;
     attached.isWaiting = false;
     // A target only waits for the first word, and that of the client that has made it is still to come.
-    if (!maker?.isHolding) void this.ask(RESUME, {}, sessionId);
+    if ((isWaiting || isWindow) && !maker?.isHolding) void this.ask(RESUME, {}, sessionId);
   }
+}
+
+/**
+ * Lets go the windows that the pages of the user open, in place of a client that reads nothing: the news of a window
+ * would wait with all that it is told, and the page that has opened it too. "browser" is a connection for this only.
+ */
+export function watchWindows(browser: WebSocket, makers: Makers, path: string): void {
+  let lastId = 0;
+  const ask: Ask = async (method, params, sessionId) => {
+    browser.send(JSON.stringify({ id: ++lastId, sessionId, method, params }));
+    return '';
+  };
+  const messages = new TargetMessages();
+  const attachments = new Attachments(makers, ask, path);
+  browser.on('message', (data) => {
+    const news = messages.fromBrowser(data);
+    if (news) attachments.noteNews(news);
+  });
+  browser.resume();
+  void ask(AUTO_ATTACH, { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
 }
 
 /** The same request, for targets that do not wait. */
