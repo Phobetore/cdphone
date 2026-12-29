@@ -3,7 +3,7 @@
 The versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version can change how a command
 behaves: it is then written here.
 
-## Unreleased
+## 0.2.0
 
 - `type` puts a text in a field, which `--into` touches first so that the keyboard of the phone opens.
 - `key` presses a key of the page, such as `enter` or `ctrl+a`, or one of Android: `back`, `home-screen`, `recents`.
