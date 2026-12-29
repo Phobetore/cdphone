@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../cdp/client.js';
-import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isTimeout, settlesWithin, ToolError, toToolError } from '../core/errors.js';
 import { isFile, realPathOf } from '../core/files.js';
 import { isAlive } from '../core/state.js';
 
@@ -180,10 +180,10 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
   let stopping: Promise<void> | undefined;
   const kill = () => stopping ??= stop(child, exited, profile, { isApart: browserPid !== child.pid });
 
-  const deadline = Date.now() + opts.timeoutMs;
+  const deadline = performance.now() + opts.timeoutMs;
   // The caller has a first answer to get in the same time.
-  const atMost = (ms: number) => Math.min(ms, (deadline - Date.now()) / 2);
-  while (failure === undefined && Date.now() < deadline) {
+  const atMost = (ms: number) => Math.min(ms, (deadline - performance.now()) / 2);
+  while (failure === undefined && performance.now() < deadline) {
     const active = await readActivePort(profile);
     if (active) {
       const { port, path } = active;
@@ -230,7 +230,7 @@ export async function launchChrome(opts: LaunchOptions): Promise<LaunchedChrome>
  * not answer in time may still load pages.
  */
 async function waitForNetwork(wsUrl: string, timeoutMs: number): Promise<number | undefined> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   let client: CdpClient;
   try {
     client = await CdpClient.connect(wsUrl, { timeoutMs });
@@ -239,7 +239,7 @@ async function waitForNetwork(wsUrl: string, timeoutMs: number): Promise<number 
   }
   let isGone = false;
   void client.closed.then(() => { isGone = true; });
-  const limits = () => ({ timeoutMs: Math.max(1, deadline - Date.now()) });
+  const limits = () => ({ timeoutMs: Math.max(1, deadline - performance.now()) });
   const pid = askPid(client, limits()).catch(() => undefined);
   let timer: NodeJS.Timeout | undefined;
   await new Promise<void>((resolve) => {
@@ -356,7 +356,7 @@ type Outcome = 'absent' | 'closed' | 'stuck';
  * profile.
  */
 async function sweepProfile(profile: string, timeoutMs: number, lateMs = 0): Promise<Outcome> {
-  const removeFrom = Date.now() + lateMs;
+  const removeFrom = performance.now() + lateMs;
   const removeBy = removeFrom + REMOVE_LIMIT_MS;
   for (;;) {
     const active = await readActivePort(profile);
@@ -366,7 +366,7 @@ async function sweepProfile(profile: string, timeoutMs: number, lateMs = 0): Pro
       if (outcome !== 'stuck') await removeProfile(profile);
       return outcome;
     }
-    const now = Date.now();
+    const now = performance.now();
     if (now >= removeFrom && (await isRemoved(profile) || now >= removeBy)) return 'absent';
     await sleep(POLL_MS);
   }
@@ -387,7 +387,7 @@ async function closeBrowser(wsUrl: string, timeoutMs: number): Promise<Outcome> 
     client = await CdpClient.connect(wsUrl, { timeoutMs });
   } catch (e) {
     // A port that is open but silent may be that of a frozen browser.
-    return toToolError(e).code === 'timeout' ? 'stuck' : 'absent';
+    return isTimeout(e) ? 'stuck' : 'absent';
   }
   try {
     // Browser.close is the second choice: a browser that is still starting may ignore it, or disconnect and never
@@ -426,8 +426,8 @@ async function readActivePort(profile: string): Promise<{ port: number; path: st
 // Windows keeps the files locked for a moment after the browser has exited. A profile that still cannot
 // be removed is only a leftover temporary directory, not worth failing for.
 async function removeProfile(profile: string): Promise<void> {
-  const deadline = Date.now() + REMOVE_LIMIT_MS;
-  while (!await isRemoved(profile) && Date.now() < deadline) await sleep(REMOVE_RETRY_MS);
+  const deadline = performance.now() + REMOVE_LIMIT_MS;
+  while (!await isRemoved(profile) && performance.now() < deadline) await sleep(REMOVE_RETRY_MS);
 }
 
 /**
@@ -446,8 +446,4 @@ async function isRemoved(profile: string): Promise<boolean> {
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT';
   }
-}
-
-function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
-  return withTimeout(p, ms, '').then(() => true, () => false);
 }

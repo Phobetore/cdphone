@@ -33,10 +33,9 @@ export interface Flags {
   times?: number;
   dialogs?: string;
   currentTab?: boolean;
-  [k: string]: unknown;
 }
 
-export interface Parsed { command: string; positionals: string[]; flags: Flags }
+export interface Parsed { command: CommandName; positionals: string[]; flags: Flags }
 
 const OPTIONS = {
   target: { type: 'string', short: 't' },
@@ -106,7 +105,7 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
   },
   info: { usage: ['info'], options: ['target', 'dialogs', 'current-tab'] },
   type: {
-    usage: ['type <text> | --file <path|->  [--into <selector>] [--clear]'],
+    usage: ['type <text> | --file <path|->  [--into <css>] [--clear]'],
     options: ['target', 'file', 'into', 'clear', 'dialogs', 'current-tab'],
   },
   key: { usage: ['key <name> [--times <n>]'], options: ['target', 'times', 'dialogs', 'current-tab'] },
@@ -139,7 +138,7 @@ const EXAMPLES = `Examples:
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".';
 
-const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page, and no otherwise.';
+const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page. By default, the answer is no.';
 
 const KEYS_HELP = `The keys are ${KEY_NAMES.join(', ')} and any character, alone or as in ctrl+a. Those of Android are `
   + `${ANDROID_KEYS.join(', ')}. For several characters, use "cdphone type".`;
@@ -215,20 +214,21 @@ export function plainAnswer(question: Question): string {
 export function parseCli(argv: string[]): Parsed {
   const { values, positionals: [command, ...positionals] } = split(argv);
   if (command === undefined) throw misused('No command was given');
-  const { usage, options } = COMMANDS[commandNamed(command)];
+  const name = commandNamed(command);
+  const { usage, options } = COMMANDS[name];
   // Node takes the sign of "-t=local" for a part of the value.
   if (values.target?.startsWith('=')) values.target = values.target.slice(1);
 
-  for (const [name, value] of Object.entries(values)) {
-    if (![...COMMON, ...options].includes(name as Option)) {
-      throw misused(`"cdphone ${command}" has no option --${name}`, usage);
+  for (const [option, value] of Object.entries(values)) {
+    if (![...COMMON, ...options].includes(option as Option)) {
+      throw misused(`"cdphone ${command}" has no option --${option}`, usage);
     }
     // Often a variable that has no value in a script.
-    if (value === '') throw misused(`--${name} has an empty value`, usage);
+    if (value === '') throw misused(`--${option} has an empty value`, usage);
   }
   const { timeout, json = false, since, ms, times, ...others } = values;
   const flags: Flags = { json };
-  for (const [name, value] of Object.entries(others)) flags[camelCase(name)] = value;
+  for (const [option, value] of Object.entries(others)) Object.assign(flags, { [camelCase(option)]: value });
   if (timeout !== undefined) flags.timeoutMs = parseDuration(timeout);
   if (since !== undefined) flags.since = toNumber('--since', since, AMOUNT, usage, AMOUNTS.since);
   if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage, AMOUNTS.ms);
@@ -246,8 +246,8 @@ export function parseCli(argv: string[]): Parsed {
   if (source === 'screen' && currentTab) throw misused('Give either --source screen or --current-tab, not both', usage);
   // Behind another application, no tab is shown.
   if (background && currentTab) throw misused('Give either --background or --current-tab, not both', usage);
-  checkArguments(command, positionals, flags, usage);
-  return { command, positionals, flags };
+  checkArguments(name, positionals, flags, usage);
+  return { command: name, positionals, flags };
 }
 
 function commandNamed(name: string): CommandName {
@@ -322,7 +322,7 @@ function camelCase(name: string): string {
   return name.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase());
 }
 
-function checkArguments(command: string, args: string[], flags: Flags, usage: string[]): void {
+function checkArguments(command: CommandName, args: string[], flags: Flags, usage: string[]): void {
   if (command === 'touch') {
     checkGesture(args, flags, usage);
     return;
@@ -405,7 +405,8 @@ function usageText(usage?: string[]): string {
     lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this '
       + 'computer.');
     lines.push('From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".');
-    lines.push('Those that act on a page take --dialogs accept, which answers yes to its questions, and no otherwise.');
+    lines.push('Those that act on a page take --dialogs accept, to answer yes to its questions. By default, the answer '
+      + 'is no.');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

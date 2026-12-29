@@ -1,7 +1,8 @@
-import { request, type ClientRequest } from 'node:http';
+import type { ClientRequest } from 'node:http';
 import { text } from 'node:stream/consumers';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
-import { addressForMessage } from '../core/text.js';
+import { request } from '../core/http.js';
+import { addressForMessage, excerptOf } from '../core/text.js';
 
 export interface CdpTargetInfo { id: string; type: string; title: string; url: string; webSocketDebuggerUrl: string }
 
@@ -14,6 +15,11 @@ export interface CdpVersion {
 }
 
 export interface HttpAnswer { status: number; type: string; body: string }
+
+/** Where a browser takes WebSocket connections, given the address where it answers and the path of a target. */
+export function socketAt(base: string, path: string): string {
+  return base.replace(/^http/, 'ws') + path;
+}
 
 export async function getVersion(base: string, timeoutMs: number): Promise<CdpVersion> {
   return parse(base, await call(base, 'GET', '/json/version', timeoutMs));
@@ -54,8 +60,8 @@ async function call(
   if (status === 200) return body;
   throw new ToolError(
     status === 404 ? 'target_not_found' : 'browser_not_running',
-    `${nameOf(base, method, path)} answered ${status}: ${body.trim().slice(0, 200)}`,
-    status === 404 ? { hint: 'The page may have been closed. Open it again with "cdphone open".' } : {},
+    `${nameOf(base, method, path)} answered ${status}: ${excerptOf(body.trim())}`,
+    status === 404 ? { hint: 'The page may have been closed. Open it again with "cdphone open <url>".' } : {},
   );
 }
 
@@ -117,6 +123,6 @@ function parse<T>(base: string, body: string): T {
   try {
     return JSON.parse(body) as T;
   } catch {
-    throw new ToolError('browser_not_running', `${base} did not answer like a browser: ${body.trim().slice(0, 200)}`);
+    throw new ToolError('browser_not_running', `${base} did not answer like a browser: ${excerptOf(body.trim())}`);
   }
 }

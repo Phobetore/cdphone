@@ -1,5 +1,5 @@
 import { shellArgument } from '../../core/shell.js';
-import { BROWSER_HERE, type CheckResult } from '../../doctor/checks.js';
+import { becauseOf, BROWSER_HERE, NOT_NEEDED, type CheckResult } from '../../doctor/checks.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { onOneLine, widthOf } from '../ui/text.js';
@@ -52,11 +52,12 @@ export function checkLines(result: CheckResult, style: Style): string[] {
 }
 
 function detailOf({ id, ok, skipped, detail }: CheckResult): string {
-  const text = onOneLine(detail);
   // The checks that this one needs come before it.
-  const shown = text.replace(/ because of the problem with "\w+"/, ' because of the problem above');
+  const shown = Object.keys(CHECKS).reduce((text, known) => (
+    text.replace(becauseOf(known), ' because of the problem above')
+  ), onOneLine(detail));
   // This one is about the browser of this computer.
-  const isElsewhere = skipped && detail.startsWith('Not needed');
+  const isElsewhere = skipped && detail.startsWith(NOT_NEEDED);
   if (id !== 'browsers' || isElsewhere || !(ok || skipped)) return shown;
   // The browser that a phone does not use only helps with a problem here.
   return shown.split(BROWSER_HERE)[0]!;

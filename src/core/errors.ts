@@ -97,7 +97,7 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
   page_crashed: {
     exitCode: 6,
-    hint: 'Open the page again with "cdphone open". If it keeps crashing, it may be running out of memory.',
+    hint: 'Open the page again with "cdphone open <url>". If it keeps crashing, it may be running out of memory.',
   },
   navigation_failed: {
     exitCode: 6,
@@ -116,6 +116,8 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   },
 };
 
+interface ErrorFields { hint?: string; retryable?: boolean; details?: unknown; target?: string }
+
 export class ToolError extends Error {
   override readonly name = 'ToolError';
   readonly code: ErrorCode;
@@ -125,17 +127,26 @@ export class ToolError extends Error {
   /** The phone or the browser that it is about, by its serial number or its id, when no target could be used. */
   readonly target?: string;
 
-  constructor(
-    code: ErrorCode,
-    message: string,
-    opts: { hint?: string; retryable?: boolean; details?: unknown; target?: string } = {},
-  ) {
+  constructor(code: ErrorCode, message: string, opts: ErrorFields = {}) {
     super(message);
     this.code = code;
     this.hint = opts.hint || catalogue[code].hint;
     this.retryable = opts.retryable ?? false;
     this.details = opts.details;
     this.target = opts.target;
+  }
+
+  /** The error that another process has given as this. */
+  static from(body: ErrorBody): ToolError {
+    return new ToolError(body.code, body.message, body);
+  }
+
+  /** The same error, except for what is given. */
+  with({ message = this.message, ...changes }: ErrorFields & { message?: string }): ToolError {
+    const { code, hint, retryable, details, target, cause } = this;
+    const error = new ToolError(code, message, { hint, retryable, details, target, ...changes });
+    if (cause !== undefined) error.cause = cause;
+    return error;
   }
 
   toBody(): ErrorBody {
@@ -168,6 +179,16 @@ export function toToolError(e: unknown): ToolError {
   return wrapped;
 }
 
+/** What has failed, and what to do about it. */
+export function explain({ message, hint }: { message: string; hint: string }): string {
+  return `${message}. ${hint}`;
+}
+
+/** Whether the time was up. */
+export function isTimeout(e: unknown): boolean {
+  return e instanceof ToolError && e.code === 'timeout';
+}
+
 function describe(e: unknown): string {
   if (!(e instanceof Error)) return typeof e === 'string' ? e : inspect(e);
   if (e.message) return e.message;
@@ -198,4 +219,9 @@ export async function withTimeout<T>(p: Promise<T>, ms: number, what: string, si
     clearTimeout(timer);
     signal?.removeEventListener('abort', giveUp);
   }
+}
+
+/** For a wait whose end does not matter: whether it is over by then, even with a failure. */
+export function settlesWithin(p: Promise<unknown>, ms: number, signal?: AbortSignal): Promise<boolean> {
+  return withTimeout(p, ms, '', signal).then(() => true, () => false);
 }

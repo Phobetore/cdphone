@@ -3,20 +3,22 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
 import { closeTarget, newTarget } from '../src/cdp/http.js';
-import type { ConsoleEntry } from '../src/pages/page-session.js';
+import { Budget } from '../src/core/budget.js';
+import type { ConsoleEntry } from '../src/pages/console.js';
+import { Dialogs } from '../src/service/dialogs.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { html } from './helpers/page.js';
 import { localService, phoneService } from './helpers/service.js';
+import { until } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
 /** Waits until the console of the page in use has this text. */
 async function untilSaid(call: Ask, text: string, target?: string): Promise<void> {
-  for (const deadline = Date.now() + 30_000; ; await sleep(20)) {
+  await until(async () => {
     const { entries } = await call('console', { target });
-    if (entries.some((entry: ConsoleEntry) => entry.text === text)) return;
-    assert.ok(Date.now() < deadline, `never said: ${text}`);
-  }
+    return entries.some((entry: ConsoleEntry) => entry.text === text);
+  }, `the page says ${text}`);
 }
 
 type Ask = (command: string, body?: object) => Promise<any>;
@@ -113,6 +115,12 @@ test('a command that is told what to answer also does it for what the page asks 
     await run('key', { key: 'enter' }, [true]);
     await run('type', { text: 'a', into: '#other' }, [true]);
   }
+});
+
+test('a command that is not told what to answer does not wait for a question', async () => {
+  const startedAt = performance.now();
+  await new Dialogs(() => {}, undefined, 'dismiss').awaitQuestions(startedAt, new Budget('It', 60_000));
+  assert.ok(performance.now() - startedAt < 500);
 });
 
 test('the tab that the computer shows gets the answer of the command, whoever else is connected to it', async (t) => {
@@ -265,9 +273,7 @@ test('in the tab that a phone shows, the next command answers all that the page 
     await devtools.send('Page.enable');
     await call('eval', { ...limits, expression: 'document.readyState' });
     const seen = async (question: string) => {
-      for (const end = Date.now() + 30_000; asked.at(-1) !== question; await sleep(20)) {
-        assert.ok(Date.now() < end, `never asked: ${question}`);
-      }
+      await until(() => asked.at(-1) === question, `the page asks ${question}`);
       asked.length = 0;
       // For cdphone to get it too.
       await sleep(500);

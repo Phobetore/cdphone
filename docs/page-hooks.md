@@ -28,8 +28,8 @@ Set `window.__cdphone` before the load event, from a script of the page. If the 
 ## diagnostics
 
 Returns what is worth knowing about the state of the page, as JSON data: the quality level it chose, the size of its
-buffers, the errors of its shaders. `cdphone info` calls it and gives the answer in `diagnostics`, or `null` if the
-page has no such function.
+buffers, the errors of its shaders. `cdphone info` calls it and gives the answer in `data.page.diagnostics`, or `null`
+if the page has no such function.
 
 If the function throws, or if its promise rejects, `cdphone info` fails with `page_exception` and the message of the
 error.

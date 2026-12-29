@@ -4,20 +4,16 @@ import { Script } from 'node:vm';
 import { CdpClient, tooLarge, whenCrashed } from '../cdp/client.js';
 import { askPage, displayOf, type Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
-import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
+import { hintFor, isTimeout, LESS_DATA, settlesWithin, ToolError, withTimeout } from '../core/errors.js';
 import { cropPng, pngSize } from '../core/png.js';
-import { addressForMessage, ENCODE_LOGIN, excerptOf, withoutLogins } from '../core/text.js';
+import { addressForMessage, ENCODE_LOGIN, excerptOf } from '../core/text.js';
+import { ConsoleLog, consoleKind, type ConsoleEntry } from './console.js';
+import { gestureSteps, type Gesture, type TouchStep } from './gestures.js';
 import { keyEvents, type KeyStroke } from './keys.js';
-
-export interface ConsoleEntry {
-  seq: number;
-  /** Milliseconds since the epoch, by the clock of the device, or of this computer for a dialog box. */
-  ts: number;
-  kind: 'log' | 'debug' | 'info' | 'warning' | 'error' | 'exception' | 'browser';
-  text: string;
-  url?: string;
-  line?: number;
-}
+import {
+  describe, exceptionPlace, exceptionText, isFaithful, isTruthy, notSerializable, pageException, tooLong, topFrame,
+  type ExceptionDetails, type RemoteObject,
+} from './remote.js';
 
 /** How long an operation can take, and what ends it before that. It then fails with the reason of the signal. */
 export interface Limits { timeoutMs: number; signal?: AbortSignal }
@@ -48,34 +44,6 @@ interface SessionOptions {
   onMove?: (url: string) => void;
 }
 
-/** Coordinates and distances are in CSS pixels. */
-export type Gesture =
-  | { kind: 'tap'; x: number; y: number }
-  | { kind: 'hold'; x: number; y: number; ms: number }
-  | { kind: 'swipe'; from: [number, number]; to: [number, number]; ms: number }
-  | { kind: 'pinch'; center: [number, number]; startDistance: number; endDistance: number; ms: number };
-
-/** A gesture of one finger on an element, whose place is only known by the page. */
-export type Press = { kind: 'tap' } | { kind: 'hold'; ms: number };
-
-export interface TouchStep {
-  type: 'touchStart' | 'touchMove' | 'touchEnd';
-  touchPoints: { x: number; y: number; id: number }[];
-  /** Time between the previous step and this one. */
-  delayMs: number;
-}
-
-interface RemoteObject {
-  type: string;
-  subtype?: string;
-  className?: string;
-  value?: unknown;
-  unserializableValue?: string;
-  description?: string;
-  objectId?: string;
-  preview?: { overflow: boolean; properties: { name: string; type: string; value?: string }[] };
-}
-
 /** "unreachableUrl" is there when the browser shows an error in place of this address. */
 interface Frame { id: string; loaderId: string; url: string; urlFragment?: string; unreachableUrl?: string }
 
@@ -91,27 +59,11 @@ interface Frames {
   stop(): void;
 }
 
-interface StackTrace { callFrames: { url: string; lineNumber: number }[] }
-
-interface ExceptionDetails {
-  text: string;
-  lineNumber: number;
-  url?: string;
-  stackTrace?: StackTrace;
-  exception?: RemoteObject;
-}
-
 interface Evaluation { result: RemoteObject; exceptionDetails?: ExceptionDetails }
 
-const CONSOLE_LIMIT = 5000;
-/** How many characters the entries can have together: a page can log an image for each frame that it draws. */
-const CONSOLE_LENGTH = 25_000_000;
-/** The longest text of a page that is kept as it is. */
-const TEXT_LENGTH = 100_000;
 const POLL_MS = 100;
 const ANCHOR_LIMIT_MS = 1000;
 const MEASURE_LIMIT_MS = 1000;
-const MOVE_MS = 16;
 const RELEASE_MS = 100;
 const SCRIPT_STOP_MARGIN_MS = 100;
 /** For the commands whose reply still matters after the budget is spent. */
@@ -148,11 +100,7 @@ export class PageSession {
   readonly tabId: string;
   readonly #client: CdpClient;
   readonly #disconnected = new AbortController();
-  #entries: ConsoleEntry[] = [];
-  /** The characters of these entries. */
-  #length = 0;
-  #lastSeq: number;
-  #start = 0;
+  readonly #console: ConsoleLog;
   /** The page that "navigate" has asked for last. */
   #asked: string | undefined;
   /** The last document that "navigate" has got, by its loader. It never comes from a form, unlike the others. */
@@ -201,8 +149,11 @@ export class PageSession {
       await session.#run(budget, async () => {
         // Chrome then tells at once that the page has crashed. It would never answer the next ones.
         session.#client.send('Inspector.enable').catch(() => {});
-        for (const method of ['Page.enable', 'Runtime.enable', 'Log.enable']) await session.#send(budget, method);
-        session.#sortEntries();
+        // At once, as each answer takes a while to come from a phone. Chrome handles them in the order they are sent:
+        // once they have answered, all that was said before is there, to be sorted.
+        const methods = ['Page.enable', 'Runtime.enable', 'Log.enable'];
+        await Promise.all(methods.map((method) => session.#send(budget, method)));
+        session.#console.sort();
       });
     } catch (e) {
       await session.close();
@@ -218,7 +169,7 @@ export class PageSession {
   ) {
     this.tabId = tabId;
     this.#client = client;
-    this.#lastSeq = firstSeq - 1;
+    this.#console = new ConsoleLog(firstSeq);
     this.#isAlone = isAlone;
     void client.closed.then(() => {
       this.#disconnected.abort();
@@ -226,15 +177,16 @@ export class PageSession {
     });
 
     client.on('Runtime.consoleAPICalled', ({ type, args, timestamp, stackTrace }) => {
-      this.#note(consoleKind(type), timestamp, args.map(describe).join(' '), topFrame(stackTrace));
+      const text = args.map(describe).join(' ');
+      this.#console.note(consoleKind(type), timestamp, text, topFrame(stackTrace));
       this.#release(args);
     });
     client.on('Runtime.exceptionThrown', ({ timestamp, exceptionDetails }) => {
-      this.#note('exception', timestamp, exceptionText(exceptionDetails), exceptionPlace(exceptionDetails));
+      this.#console.note('exception', timestamp, exceptionText(exceptionDetails), exceptionPlace(exceptionDetails));
       if (exceptionDetails.exception) this.#release([exceptionDetails.exception]);
     });
     client.on('Log.entryAdded', ({ entry }) => {
-      this.#note('browser', entry.timestamp, entry.text, entry);
+      this.#console.note('browser', entry.timestamp, entry.text, entry);
       if (entry.args) this.#release(entry.args);
     });
 
@@ -243,7 +195,7 @@ export class PageSession {
       if (frame.parentId) return;
       mainFrameId = frame.id;
       onMove(frame.unreachableUrl ?? addressOf(frame));
-      this.#arrivals?.set(frame.loaderId, this.#lastSeq);
+      this.#arrivals?.set(frame.loaderId, this.#console.lastSeq);
       this.#startAgain();
     });
     client.on('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === mainFrameId) onMove(url); });
@@ -263,7 +215,7 @@ export class PageSession {
       if (this.#crashed) return;
       this.#crashed = true;
       if (!this.#isEnding) {
-        this.#note('browser', Date.now(), 'The page has crashed');
+        this.#console.note('browser', Date.now(), 'The page has crashed');
         onCrash();
       }
       // Chrome never answers the calls in progress. Closing the connection makes them fail now.
@@ -309,7 +261,7 @@ export class PageSession {
           // The browser can show an error in its place, which only a navigation explains.
           if (!loaderId || (await this.#mainFrame(budget)).unreachableUrl) ({ loaderId } = await go());
         }
-        if (loaderId) await withTimeout(frames.load(loaderId), budget.left, budget.step, signal);
+        if (loaderId) await budget.wait(() => frames.load(loaderId));
         if (waitFor) await this.#waitFor(waitFor, budget);
         return { url: frames.address(frameId) ?? url };
       } finally {
@@ -431,12 +383,12 @@ export class PageSession {
 
   /** The number of the last entry before the page loaded by "navigate", or 0. The entries up to it are forgotten. */
   get start(): number {
-    return this.#start;
+    return this.#console.start;
   }
 
   /** The entries noted after the one numbered "since", and the number of the last one. */
   console(since = 0): { entries: ConsoleEntry[]; cursor: number } {
-    return { entries: this.#entries.filter(({ seq }) => seq > since), cursor: this.#lastSeq };
+    return { entries: this.#console.since(since), cursor: this.#console.lastSeq };
   }
 
   /** Ends as soon as the page has taken it, or shows a dialog box that is not answered here. */
@@ -459,8 +411,7 @@ export class PageSession {
           due += delayMs;
           const wait = due - performance.now();
           if (wait > 0) await this.#pause(wait, budget, ended);
-          const { left } = budget;
-          await withTimeout(this.#untilTaken(this.#sendTouch(type, touchPoints)), left, budget.step, signal);
+          await budget.wait(() => this.#untilTaken(this.#sendTouch(type, touchPoints)));
           if (type === 'touchStart') due = performance.now();
         }
       } catch (e) {
@@ -513,7 +464,7 @@ export class PageSession {
     this.#isEnding = true;
     // Chrome does not answer this command.
     this.#client.send('Page.crash').catch(() => {});
-    await withTimeout(this.#client.closed, timeoutMs, 'Ending the page').catch(() => {});
+    await settlesWithin(this.#client.closed, timeoutMs);
   }
 
   close(): Promise<void> {
@@ -551,8 +502,7 @@ export class PageSession {
   async #leaveOnceQuiet(quietMs: number): Promise<void> {
     const { signal } = this.#disconnected;
     for (const domain of ['Runtime', 'Log']) this.#client.send(`${domain}.disable`).catch(() => {});
-    this.#entries = [];
-    this.#length = 0;
+    this.#console.clear();
     while (this.isWaiting && !signal.aborted) {
       const wasHeld = this.#isHeld;
       if (wasHeld || this.#dialogRules.length > 0) {
@@ -570,8 +520,7 @@ export class PageSession {
       return await work();
     } catch (e) {
       if (this.#crashed) throw new ToolError('page_crashed', `${budget.step} failed: the page has crashed`);
-      if (isTimeout(e)) throw budget.spent();
-      throw e;
+      throw budget.reasonFor(e);
     }
   }
 
@@ -633,7 +582,7 @@ export class PageSession {
   }
 
   #noteDialog({ type, message, url }: Dialog, state: string): void {
-    this.#note('browser', Date.now(), `${type} dialog ${state}${message && `: ${message}`}`, { url });
+    this.#console.note('browser', Date.now(), `${type} dialog ${state}${message && `: ${message}`}`, { url });
   }
 
   async #pause(ms: number, budget: Budget, ended = this.#disconnected.signal): Promise<void> {
@@ -703,20 +652,20 @@ export class PageSession {
     frames: Frames,
     budget: Budget,
   ): Promise<string | undefined> {
-    const { signal } = budget;
     if ((await this.#mainFrame(budget)).loaderId !== this.#loaded) {
       // It can be the answer to a form, which a reload would send a second time without a word.
       const { loaderId: blank = '' } = await this.#go('about:blank', budget);
-      await withTimeout(frames.load(blank), budget.left, budget.step, signal);
+      await budget.wait(() => frames.load(blank));
       return undefined;
     }
     const limit = Math.min(ANCHOR_LIMIT_MS, budget.left / 2);
-    await withTimeout(frames.anchor(url, frameId), limit, budget.step, signal).catch((e: unknown) => {
+    await budget.wait(() => frames.anchor(url, frameId), budget.step, limit).catch((e: unknown) => {
       // The page may refuse to move there, and no event tells it.
       if (!isTimeout(e)) throw e;
     });
-    const reloading = Promise.all([frames.nextDocument(frameId), this.#sendOnceActive(budget, 'Page.reload')]);
-    const [loaderId] = await withTimeout(reloading, budget.left, budget.step, signal);
+    const [loaderId] = await budget.wait(() => (
+      Promise.all([frames.nextDocument(frameId), this.#sendOnceActive(budget, 'Page.reload')])
+    ));
     return loaderId;
   }
 
@@ -897,33 +846,7 @@ export class PageSession {
     const seq = this.#asked === undefined ? undefined : this.#arrivals?.get(this.#asked);
     if (seq === undefined) return;
     this.#arrivals = undefined;
-    this.#start = seq;
-    while (this.#entries[0] && this.#entries[0].seq <= seq) this.#dropFirst();
-  }
-
-  #dropFirst(): void {
-    this.#length -= lengthOf(this.#entries.shift()!);
-  }
-
-  /** Of what was said before the session, Chrome gives the part of the scripts first, then its own. */
-  #sortEntries(): void {
-    const start = this.#lastSeq - this.#entries.length;
-    this.#entries.sort((a, b) => a.ts - b.ts).forEach((entry, i) => { entry.seq = start + i + 1; });
-  }
-
-  #note(
-    kind: ConsoleEntry['kind'],
-    ts: number,
-    text: string,
-    { url, lineNumber }: { url?: string; lineNumber?: number } = {},
-  ): void {
-    // Chrome gives the address of the page with each message, and in each stack.
-    const entry: ConsoleEntry = { seq: ++this.#lastSeq, ts, kind, text: kept(text) };
-    if (url) entry.url = kept(url);
-    if (lineNumber !== undefined) entry.line = lineNumber + 1;
-    this.#entries.push(entry);
-    this.#length += lengthOf(entry);
-    while (this.#entries.length > CONSOLE_LIMIT || this.#length > CONSOLE_LENGTH) this.#dropFirst();
+    this.#console.startAfter(seq);
   }
 
   /** The page cannot free an object that came with a message until this session lets go of it. */
@@ -942,72 +865,6 @@ function addressOf({ url, urlFragment = '' }: Frame): string {
   return url + urlFragment;
 }
 
-/** The last of these entries, as many as the console keeps. */
-export function latest(entries: ConsoleEntry[]): ConsoleEntry[] {
-  let start = entries.length;
-  let length = 0;
-  while (start > 0 && entries.length - start < CONSOLE_LIMIT) {
-    length += lengthOf(entries[start - 1]!);
-    if (length > CONSOLE_LENGTH) break;
-    start--;
-  }
-  return entries.slice(start);
-}
-
-function lengthOf({ text, url = '' }: ConsoleEntry): number {
-  return text.length + url.length;
-}
-
-/** What is kept of a text of the page: not more than a console can hold, and no login. */
-function kept(text: string): string {
-  if (text.length <= TEXT_LENGTH) return withoutLogins(text);
-  const beginning = withoutLogins(text.slice(0, TEXT_LENGTH), { isCut: true });
-  // A copy, as the beginning of a text otherwise keeps all of it in memory.
-  const start = Buffer.from(beginning, 'utf16le').toString('utf16le');
-  return `${start}... (cut by cdphone, ${text.length} characters in all)`;
-}
-
-export function gestureSteps(g: Gesture): TouchStep[] {
-  switch (g.kind) {
-    case 'tap':
-    case 'hold':
-      return [
-        { type: 'touchStart', touchPoints: fingers([g.x, g.y]), delayMs: 0 },
-        { type: 'touchEnd', touchPoints: [], delayMs: g.kind === 'hold' ? g.ms : 0 },
-      ];
-    case 'swipe':
-      return movement(g.ms, (progress) => fingers([
-        between(g.from[0], g.to[0], progress),
-        between(g.from[1], g.to[1], progress),
-      ]));
-    case 'pinch':
-      return movement(g.ms, (progress) => {
-        const [x, y] = g.center;
-        const reach = between(g.startDistance, g.endDistance, progress) / 2;
-        return fingers([x - reach, y], [x + reach, y]);
-      });
-  }
-}
-
-function movement(ms: number, at: (progress: number) => TouchStep['touchPoints']): TouchStep[] {
-  const steps: TouchStep[] = [{ type: 'touchStart', touchPoints: at(0), delayMs: 0 }];
-  let elapsed = 0;
-  do {
-    const next = Math.min(elapsed + MOVE_MS, ms);
-    steps.push({ type: 'touchMove', touchPoints: at(ms > 0 ? next / ms : 1), delayMs: next - elapsed });
-    elapsed = next;
-  } while (elapsed < ms);
-  return [...steps, { type: 'touchEnd', touchPoints: [], delayMs: 0 }];
-}
-
-function fingers(...points: [number, number][]): TouchStep['touchPoints'] {
-  return points.map(([x, y], id) => ({ x, y, id }));
-}
-
-function between(start: number, end: number, progress: number): number {
-  return start + (end - start) * progress;
-}
-
 function cannotLoad(url: string, reason: string): ToolError {
   // With "http://name:12#34@example.com", the browser looks for the site "name".
   const place = addressForMessage(url, { isWrong: /ERR_(?:NAME|DNS|INTERNET)_/.test(reason) });
@@ -1018,51 +875,6 @@ function cannotLoad(url: string, reason: string): ToolError {
 /** True when Chrome answered with an error, as opposed to a lost connection or a lack of time. */
 function isRefusal(e: unknown): e is ToolError {
   return e instanceof ToolError && e.code === 'internal';
-}
-
-function isTimeout(e: unknown): boolean {
-  return e instanceof ToolError && e.code === 'timeout';
-}
-
-function isTruthy({ objectId, unserializableValue, value }: RemoteObject): boolean {
-  if (objectId) return true;
-  return unserializableValue ? !['NaN', '-0', '0n'].includes(unserializableValue) : Boolean(value);
-}
-
-/** Chrome copies what it cannot read, such as a DOMRect, as {}, and a list of nodes as an object full of them. */
-function isFaithful({ subtype, className }: RemoteObject, copy: unknown): boolean {
-  if (subtype === 'array' || subtype === 'typedarray') return Array.isArray(copy);
-  return className === 'Object' || Object.keys(copy as object).length > 0;
-}
-
-function notSerializable(result: RemoteObject, cause?: string): ToolError {
-  const isBytes = result.subtype === 'arraybuffer' || result.subtype === 'dataview';
-  return new ToolError(
-    'page_exception',
-    `The expression gave ${excerptOf(describe(result))}, which cannot be sent as JSON${cause ? `: ${cause}` : ''}`,
-    {
-      hint: isBytes
-        ? 'Return the bytes as an array: Array.from(new Uint8Array(buffer)). For a DataView, the buffer is view.buffer.'
-        : 'Make the expression return JSON-serializable data, for example the properties you need from the object.',
-    },
-  );
-}
-
-function tooLong(result: RemoteObject): ToolError {
-  const message = `The expression gave ${excerptOf(describe(result))}, which is too long to copy`;
-  return new ToolError('page_exception', message, { hint: LESS_DATA });
-}
-
-function pageException(details: ExceptionDetails): ToolError {
-  const text = kept(exceptionText(details));
-  const { url, lineNumber } = exceptionPlace(details);
-  // Not \s, which also stands for a line break: a text full of them would then take minutes.
-  const [message = text] = text.split(/\n[ \t]+at /);
-  // In REPL mode, nothing tells where a value that is not an Error was thrown.
-  const hasPlace = details.stackTrace || details.exception?.subtype === 'error';
-  return new ToolError('page_exception', message, {
-    details: { text, ...(hasPlace && { line: lineNumber + 1 }), ...(url && { url: withoutLogins(url) }) },
-  });
 }
 
 /**
@@ -1082,47 +894,4 @@ function declaresNames(script: string): boolean {
   } catch {
     return true;
   }
-}
-
-function exceptionText({ text, exception }: ExceptionDetails): string {
-  return exception ? `Uncaught ${describe(exception)}` : text;
-}
-
-function exceptionPlace(details: ExceptionDetails): { url?: string; lineNumber: number } {
-  // For a rejected promise, only the stack gives the right line.
-  return topFrame(details.stackTrace) ?? details;
-}
-
-function topFrame(stack?: StackTrace): { url: string; lineNumber: number } | undefined {
-  return stack?.callFrames[0];
-}
-
-function consoleKind(type: string): ConsoleEntry['kind'] {
-  switch (type) {
-    case 'debug':
-    case 'info':
-    case 'warning':
-    case 'error':
-      return type;
-    case 'assert':
-      return 'error';
-    default:
-      return 'log';
-  }
-}
-
-function describe(object: RemoteObject): string {
-  const { type, subtype, className, value, unserializableValue, description, preview } = object;
-  if (type === 'string') return String(value);
-  const isArray = subtype === 'array';
-  if (preview && (isArray || subtype === undefined) && type === 'object') {
-    const items = preview.properties.map((p) => {
-      const text = p.type === 'string' ? JSON.stringify(p.value) : p.value ?? p.type;
-      return isArray ? text : `${p.name}: ${text}`;
-    });
-    if (preview.overflow) items.push('...');
-    if (isArray) return `[${items.join(', ')}]`;
-    return `${className === 'Object' ? '' : `${description} `}{${items.join(', ')}}`;
-  }
-  return unserializableValue ?? description ?? (type === 'undefined' ? type : String(value));
 }

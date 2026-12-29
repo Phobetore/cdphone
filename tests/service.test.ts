@@ -1,23 +1,24 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createSite, type RequestListener } from 'node:http';
-import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../src/adb/adb.js';
+import { connectToBrowser } from '../src/cdp/browser.js';
 import { CdpClient } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
 import type { Fail } from '../src/core/envelope.js';
 import { ToolError } from '../src/core/errors.js';
 import { decodePng, pngSize } from '../src/core/png.js';
-import { isTaken } from '../src/core/ports.js';
+import { isTaken, listenOnLocalhost } from '../src/core/ports.js';
 import { readState, writeState } from '../src/core/state.js';
 import { createAndroidDriver } from '../src/drivers/android.js';
 import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
-import type { ConsoleEntry } from '../src/pages/page-session.js';
-import type { ListedTarget } from '../src/service/registry.js';
+import type { ConsoleEntry } from '../src/pages/console.js';
+import type { ListedTarget } from '../src/service/answers.js';
 import { startService } from '../src/service/server.js';
 import {
   chromeOrSkip, firstTabs, hidesWindows, hideWindow, listTabs, openInBackground, sharedChrome, watchBrowsers,
@@ -31,7 +32,7 @@ import { fakeBrowser } from './helpers/fake-browser.js';
 import { freePort, hasIpv6, send } from './helpers/network.js';
 import { html, serve } from './helpers/page.js';
 import { localService, PHONE, phoneService, runService, SERIAL, testConfig } from './helpers/service.js';
-import { profilesAreGone, setEnv, tempDir } from './helpers/system.js';
+import { profilesAreGone, setEnv, tempDir, until } from './helpers/system.js';
 
 // Far more than needed, except on a busy computer.
 const timeoutMs = 30_000;
@@ -50,11 +51,9 @@ async function openTab(
 
 /** Waits until the browser has loaded a page with this title, in the given tab or in any of them. */
 async function tabTitled(base: string, title: string, id?: string): Promise<CdpTargetInfo> {
-  for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
-    const tab = (await listTabs(base)).find((known) => known.title === title && (!id || known.id === id));
-    if (tab) return tab;
-    assert.ok(Date.now() < deadline, `the tab "${title}" did not load`);
-  }
+  return until(async () => (
+    (await listTabs(base)).find((known) => known.title === title && (!id || known.id === id))
+  ), `the tab "${title}" loads`);
 }
 
 /** Closes tabs, and waits until the browser no longer lists them. */
@@ -302,7 +301,7 @@ test('a directory served later is told even when its page does not open, and rea
 
   const { serve: { port } } = await call('status');
   const reverse = `${SERIAL} tcp:${port} tcp:${port}`;
-  // The page would otherwise be asked for before the phone can reach it.
+  await until(() => fake.reverses.size > 0, 'the phone opens the port');
   assert.deepEqual([...fake.reverses], [reverse]);
   await call('open', body);
   assert.equal(await valueOf('document.title'), 'on the phone');
@@ -313,6 +312,18 @@ test('a directory served later is told even when its page does not open, and rea
   assert.deepEqual([...fake.reverses], [reverse]);
   await service.stop();
   assert.deepEqual([...fake.reverses], []);
+});
+
+test('the first file to be opened does not wait for a phone that is not concerned', async (t) => {
+  const never = () => new Promise<never>(() => {});
+  const phone = await phoneService(t, { drivers: [{ ...driverThatStops(async () => {}), reverse: never }] });
+  if (!phone) return;
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'page.html'), '<title>served</title>');
+  const startedAt = performance.now();
+  await phone.call('open', { file: join(dir, 'page.html'), serve: { dir, port: 0 }, timeoutMs });
+  assert.ok(performance.now() - startedAt < 3000);
+  assert.equal(await phone.valueOf('document.title'), 'served');
 });
 
 /** Where a port of the phone leads on this computer. */
@@ -448,20 +459,6 @@ test('info returns device and page.webgl2.renderer', async (t) => {
   assert.match(page.userAgent, /Chrome/);
 });
 
-test('touch tap is observed by the page', async (t) => {
-  const running = await localService(t);
-  if (!running) return;
-  const { call, target, valueOf } = running;
-  await call('open', { target, url: html(`<script>
-    window.taps = [];
-    addEventListener('touchstart', ({ changedTouches: [p] }) => taps.push([p.clientX, p.clientY]));
-  </script>`) });
-  assert.deepEqual(await call('touch', { target, gesture: { kind: 'tap', x: 40, y: 50 }, timeoutMs }), {
-    hit: { tag: 'body', text: '', selector: 'body' },
-  });
-  assert.deepEqual(await valueOf('taps'), [[40, 50]]);
-});
-
 test('the other commands do not disturb a gesture in progress', async (t) => {
   const running = await localService(t);
   if (!running) return;
@@ -519,14 +516,9 @@ test('a gesture stops once its client has gone', async (t) => {
     for (const type of ['touchstart', 'touchend', 'touchcancel']) addEventListener(type, () => seen.push(type));
   </script>`) });
   const holding = begin('touch', { target, gesture: { kind: 'hold', x: 40, y: 50, ms: 50_000 }, timeoutMs: 60_000 });
-  const until = async (count: number) => {
-    for (const deadline = Date.now() + timeoutMs; await valueOf('seen.length') < count; await sleep(20)) {
-      assert.ok(Date.now() < deadline);
-    }
-  };
-  await until(1);
+  await until(async () => await valueOf('seen.length') >= 1, 'the gesture begins');
   holding.leave();
-  await until(2);
+  await until(async () => await valueOf('seen.length') >= 2, 'the gesture stops');
   assert.deepEqual(await valueOf('seen'), ['touchstart', 'touchcancel']);
 });
 
@@ -645,10 +637,9 @@ test('open gets out of a tab blocked by a script that never ends', async (t) => 
 
   const { targets: [{ gatewayPort }] } = await call('status');
   const base = `http://127.0.0.1:${gatewayPort}`;
-  const isOpen = async () => (await listTabs(base)).some(({ url }) => url.endsWith('/stuck'));
-  for (const deadline = Date.now() + timeoutMs; await isOpen(); await sleep(50)) assert.ok(Date.now() < deadline);
+  await until(async () => !(await listTabs(base)).some(({ url }) => url.endsWith('/stuck')), 'the blocked tab closes');
   // Closing the tab is not enough: its script could go on, and keep a processor of the phone busy.
-  const browser = await CdpClient.connect((await getVersion(base, timeoutMs)).webSocketDebuggerUrl!, { timeoutMs });
+  const browser = await connectToBrowser(base, timeoutMs);
   cleanUp(t, () => browser.close());
   const timesOfPages = async () => {
     type Info = { processInfo: { id: number; type: string; cpuTime: number }[] };
@@ -991,8 +982,9 @@ test('once the opened page is gone, no command touches a tab of the user', async
     else {
       const devtools = await CdpClient.connect(tab!.webSocketDebuggerUrl, { timeoutMs });
       devtools.send('Page.crash').catch(() => {});
-      const isTold = async () => (await call('console')).entries.at(-1)?.text === 'The page has crashed';
-      for (const deadline = Date.now() + timeoutMs; !await isTold(); await sleep(20)) assert.ok(Date.now() < deadline);
+      await until(async () => (
+        (await call('console')).entries.at(-1)?.text === 'The page has crashed'
+      ), 'the console tells the crash');
       await devtools.close();
     }
     for (const [command, body] of Object.entries(COMMANDS)) {
@@ -1486,8 +1478,7 @@ test('the browser of this computer comes back after it has died, with the same p
   const { call, failure, target, valueOf } = running;
   await call('open', { target, url: html('<script>console.log("before")</script>') });
   const { targets: [{ gatewayPort }] } = await call('status');
-  const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
-  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const browser = await connectToBrowser(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
   cleanUp(t, () => browser.close());
   type Info = { processInfo: { id: number; type: string }[] };
   const { processInfo } = await browser.send<Info>('SystemInfo.getProcessInfo');
@@ -1518,15 +1509,6 @@ test('the first command says why the browser of this computer did not start, eve
   assert.equal(code, 'timeout');
   assert.equal(message, `${process.execPath} did not open its debugging port within 15000 ms`);
   assert.match(hint, /Check that this program is a Chromium-based browser/);
-});
-
-test('gateway port answers /json/version', async (t) => {
-  const running = await localService(t);
-  if (!running) return;
-  const { targets: [{ gatewayPort, browser }] } = await running.call('status');
-  const { Browser, webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
-  assert.ok(Browser.endsWith(browser.version));
-  assert.equal(new URL(webSocketDebuggerUrl!).port, String(gatewayPort));
 });
 
 /** Asks for another page size through the gateway of a target, and tells whether the page has changed. */
@@ -1637,8 +1619,7 @@ test('one failed command of adb cuts off neither the gateway nor the command in 
   if (!running) return;
   const { call, fake, lines, phone, until, valueOf } = running;
   const { devices: healthy, targets: [{ gatewayPort }] } = await call('devices');
-  const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
-  const client = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const client = await connectToBrowser(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
   cleanUp(t, () => client.close());
   await call('open', { url: 'about:blank', timeoutMs });
   const pending = valueOf('new Promise((resolve) => { window.finish = resolve; })');
@@ -1684,9 +1665,8 @@ async function cableTo(t: TestContext, port: number): Promise<{ port: number; cu
     pipeline(socket, browser, socket).catch(() => {});
   });
   cleanUp(t, () => cable.close());
-  await new Promise<void>((resolve) => cable.listen(0, '127.0.0.1', resolve));
   return {
-    port: (cable.address() as AddressInfo).port,
+    port: await listenOnLocalhost(cable, 0),
     cut: () => { for (const link of links.splice(0)) link.destroy(); },
   };
 }
@@ -1800,8 +1780,7 @@ test('the phone is woken when nothing has used it for a while, and to capture it
   // A script that uses the phone through its port spares the next command from waking it, and the other way round.
   now += 20_000;
   const [{ gatewayPort }] = await targets() as [ListedTarget];
-  const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
-  const script = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const script = await connectToBrowser(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
   cleanUp(t, () => script.close());
   await script.send('Browser.getVersion');
   assert.equal(woken(), 4);
@@ -1890,7 +1869,7 @@ test('type and key act on the page in use, and refuse what makes no sense', asyn
     assert.equal((await failure(command, body)).message, 'No page was opened in Chrome on SM-S901U yet');
   }
   await call('open', { url, timeoutMs });
-  assert.match((await failure('type', { text: 'x', timeoutMs })).hint, /--into <selector>/);
+  assert.match((await failure('type', { text: 'x', timeoutMs })).hint, /--into <css>/);
   const field = { tag: 'input', text: '', selector: '#a' };
   assert.deepEqual(await call('type', { text: 'one', into: '#a', timeoutMs }), { field, length: 3 });
   const cut = await ask('type', { text: 'secret', clear: true, currentTab: true, timeoutMs });
@@ -2143,7 +2122,8 @@ test('open never advises to run itself when its tab or the browser of the phone 
     isInApp = slug.startsWith('webview:');
     onTab = () => { running!.phone.sockets = socketsOf(stay); };
     const target = `${SERIAL}:${slug}`;
-    const { code, message, hint, retryable } = await running!.failure('open', { target, url: 'about:blank', timeoutMs });
+    const body = { target, url: 'about:blank', timeoutMs };
+    const { code, message, hint, retryable } = await running!.failure('open', body);
     // The same command would fail again as long as cdphone cannot open this browser.
     assert.deepEqual([code, retryable], ['browser_not_running', advice !== byHand], `${what}: ${message}`);
     assert.match(message, expected, what);
@@ -2277,6 +2257,40 @@ test('a browser that is slow, or that Android has frozen, gives its tab back to 
   const freeze = () => { isInFront = new Promise((resolve) => { thaw = resolve; }); };
   assert.deepEqual(await openInService('frozen', freeze), [[id, 'frozen']]);
   await closeTabs(base, await newTabs());
+});
+
+test('a browser that open starts gives its tab back too, even when it has none at first', async (t) => {
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const { base } = chrome;
+  let listsFrom = 0;
+  const relay: RequestListener = async ({ url, method }, res) => {
+    const isEmpty = url === '/json/list' && performance.now() < listsFrom;
+    res.end(isEmpty ? '[]' : await (await fetch(`${base}${url}`, { method })).text());
+  };
+  const browser = await serve(t, {
+    '/json/version': JSON.stringify({ Browser: 'Chrome/120.0.6099.43', 'Android-Package': CHROME_APP }),
+    '/json/list': relay,
+    '/json/new?about%3Ablank': relay,
+  });
+  const sockets: FakePhone['sockets'] = {};
+  const begin = () => {
+    sockets.chrome_devtools_remote = Number(new URL(browser).port);
+    listsFrom = performance.now() + 1000;
+  };
+  const fake = new FakeAdb({ [SERIAL]: { sockets, browsers: { [CHROME_APP]: begin } } });
+  const home = tempDir(t);
+  const before = (await listTabs(base)).map(({ id }) => id);
+  for (const title of ['first', 'second']) {
+    delete sockets.chrome_devtools_remote;
+    const drivers = [createAndroidDriver({ adb: new Adb(fake.exec, 5000), reversePorts: [] })];
+    const { call, service } = await runService(t, await testConfig(undefined), { drivers, home });
+    await call('open', { url: html(`<title>${title}</title>`), timeoutMs });
+    await service.stop();
+  }
+  const opened = (await listTabs(base)).filter(({ id }) => !before.includes(id));
+  assert.deepEqual(opened.map(({ title }) => title), ['second']);
+  await closeTabs(base, opened);
 });
 
 test('a tab opened for a client that has gone is not left behind', async (t) => {

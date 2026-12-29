@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
-import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { ToolError, toToolError } from '../core/errors.js';
 import { textOf } from '../core/files.js';
 import type { Flags } from './args.js';
 import type { Output } from './commands.js';
@@ -63,8 +63,8 @@ async function readStandardInput(limit: Budget | undefined, usualMs: number, { n
       + 'Node.js. To allow more time, use --timeout.',
   });
   try {
-    return await withTimeout(buffer(stdin), budget.left, budget.step);
+    return await budget.wait(() => buffer(stdin));
   } catch (e) {
-    throw toToolError(e).code === 'timeout' ? budget.spent() : e;
+    throw budget.reasonFor(e);
   }
 }

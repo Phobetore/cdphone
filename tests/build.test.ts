@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { tempDir } from './helpers/system.js';
 
 const ROOT = join(import.meta.dirname, '..');
 
@@ -15,6 +18,27 @@ test('dist holds nothing but what comes from the sources', () => {
     return !existsSync(source) && !existsSync(source.replace(/\.js$/, '.ts'));
   });
   assert.deepEqual(leftovers, []);
+});
+
+/** Makes a program say at its end whether it has loaded the "fetch" of Node. */
+const PROBE = `data:text/javascript,${encodeURIComponent(`process.on('exit', () => {
+  console.error(process.moduleLoadList.includes('NativeModule internal/deps/undici/undici'));
+})`)}`;
+
+test('neither a command nor the service loads the "fetch" of Node, which takes a while', (t) => {
+  const loadsFetch = (...args: string[]) => {
+    const env = { ...process.env, CDPHONE_HOME: tempDir(t) };
+    const { stderr } = spawnSync(process.execPath, ['--import', PROBE, ...args], { encoding: 'utf8', env });
+    return stderr.trim().split('\n').at(-1);
+  };
+  const whenImported = (module: string) => (
+    loadsFetch('--input-type=module', '--eval', `import ${JSON.stringify(module)}`)
+  );
+  if (whenImported('node:http') !== 'true') return t.skip('importing node:http does not load it in this version');
+  assert.equal(loadsFetch(join(ROOT, 'dist', 'cli', 'main.js'), 'status'), 'false');
+  for (const file of ['cli/views/result.js', 'cli/doctor.js', 'service/server.js']) {
+    assert.equal(whenImported(pathToFileURL(join(ROOT, 'dist', file)).href), 'false', file);
+  }
 });
 
 test('the command that "npm link" has linked can still be run after a build', {

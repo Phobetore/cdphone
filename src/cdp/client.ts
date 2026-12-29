@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { debuglog } from 'node:util';
 import WebSocket from 'ws';
-import { LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { LESS_DATA, settlesWithin, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isObject, parseJson } from '../core/values.js';
 
 // Screenshots and large evaluation results exceed the 100 MiB that ws accepts by default.
 export const MAX_PAYLOAD = 256 * 1024 * 1024;
@@ -65,7 +66,7 @@ export class CdpClient {
       socket.on('unexpected-response', (_req, res) => reject(new ToolError(
         'target_not_found',
         `${wsUrl} refused the connection with status ${res.statusCode}`,
-        { hint: 'The page may have been closed. Open it again with "cdphone open".' },
+        { hint: 'The page may have been closed. Open it again with "cdphone open <url>".' },
       )));
     });
     try {
@@ -134,34 +135,28 @@ export class CdpClient {
 
   async close(): Promise<void> {
     this.#socket.close();
-    try {
-      await withTimeout(this.closed, CLOSE_LIMIT_MS, 'Closing the connection');
-    } catch {
-      this.#socket.terminate();
-      await this.closed;
-    }
+    if (await settlesWithin(this.closed, CLOSE_LIMIT_MS)) return;
+    this.#socket.terminate();
+    await this.closed;
   }
 
   #receive(text: string): void {
-    let message: Message | null;
-    try {
-      message = JSON.parse(text) as Message | null;
-    } catch {
+    const message = parseJson(text);
+    if (message === undefined) {
       this.#socket.close(1003, 'not a DevTools message');
       return;
     }
-    if (typeof message !== 'object' || message === null) return;
-    if (message.id === undefined) {
-      const { method, params } = message;
+    if (!isObject(message)) return;
+    const { id, method, params, result, error } = message as Message;
+    if (id === undefined) {
       // An EventEmitter throws an event named "error" that nobody listens to.
       if (method && this.#events.listenerCount(method) > 0) this.#events.emit(method, params);
       return;
     }
-    const call = this.#pending.get(message.id);
+    const call = this.#pending.get(id);
     if (!call) return;
-    const { error } = message;
     if (error) call.reject(new ToolError('internal', `${call.method}: ${error.message}`, { details: error }));
-    else call.resolve(message.result);
+    else call.resolve(result);
   }
 
   #closedError(method: string): ToolError {

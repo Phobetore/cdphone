@@ -1,9 +1,12 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { hintFor, MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import {
+  hintFor, isTimeout, MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode,
+} from '../core/errors.js';
 import { isFile } from '../core/files.js';
 import { PNG_SIGNATURE } from '../core/png.js';
+import { excerptOf, withoutLogins } from '../core/text.js';
 import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
 import { NoAnswer, Refusal, reverseOnLocalhost, type ServerAddress } from './server.js';
 
@@ -18,7 +21,6 @@ const OUTPUT_LENGTH = 2000;
 const SERVER_LIMIT_MS = 3000;
 /** It can still be busy for a moment, and what adb does without it opens the port to every network of the phone. */
 const SERVER_ATTEMPTS = 2;
-const COMMAND_LENGTH = 200;
 /** Where Android Studio installs the SDK, in the home directory. It sets no variable that tells it. */
 const SDK_AT_HOME: { [platform in NodeJS.Platform]?: string[] } = {
   darwin: ['Library', 'Android', 'sdk'], linux: ['Android', 'Sdk'],
@@ -92,10 +94,10 @@ export function realExec(adbPath: string): Exec {
   };
 
   return async (args, { timeoutMs }) => {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
     try {
       const start = await waitForServer(timeoutMs);
-      const result = await run(adbPath, args, deadline - Date.now());
+      const result = await run(adbPath, args, deadline - performance.now());
       if (result) return result;
       // The server may be what did not answer, or be stopped by the user as advised below.
       forget(start);
@@ -132,11 +134,12 @@ function startServer(adbPath: string): ServerStart {
 
 /** The command as it appears in messages. An address to open can be very long. */
 function commandLine(args: string[]): string {
-  return `adb ${args.join(' ')}`.slice(0, COMMAND_LENGTH);
+  return excerptOf(`adb ${args.join(' ')}`);
 }
 
-function isTimeout(e: unknown): boolean {
-  return e instanceof ToolError && e.code === 'timeout';
+/** What is kept of an output, for the details of an error. Nothing else looks for a login there. */
+function outputOf(text: string): string {
+  return withoutLogins(text.slice(0, OUTPUT_LENGTH), { isCut: text.length > OUTPUT_LENGTH });
 }
 
 function cannotRun(adbPath: string, args: string[], { code, message }: NodeJS.ErrnoException): ToolError {
@@ -157,7 +160,7 @@ function run(adbPath: string, args: string[], timeoutMs: number): Promise<ExecRe
       encoding: 'buffer',
       maxBuffer: Infinity,
       windowsHide: true,
-      timeout: Math.min(timeoutMs, MAX_DELAY_MS),
+      timeout: Math.min(Math.ceil(timeoutMs), MAX_DELAY_MS),
       killSignal: 'SIGKILL',
     }, (error, stdout, stderr) => {
       if (typeof error?.code === 'string') return reject(error);
@@ -179,8 +182,7 @@ const FAILURES: [pattern: RegExp, code: ErrorCode][] = [
 
 function failure(args: string[], result: ExecResult, otherwise = `exit code ${result.code}`): ToolError {
   const command = commandLine(args);
-  const stdout = result.stdout.toString().slice(0, OUTPUT_LENGTH);
-  const stderr = result.stderr.slice(0, OUTPUT_LENGTH);
+  const [stdout, stderr] = [outputOf(result.stdout.toString()), outputOf(result.stderr)];
   const details = { exitCode: result.code, stdout, stderr };
   for (const [pattern, code] of FAILURES) {
     const line = pattern.exec(result.stderr)?.[0];
@@ -310,7 +312,7 @@ export class Adb {
     if (start === -1) throw failure(args, result, 'no image');
     const end = output.lastIndexOf(PNG_END);
     if (end === -1) {
-      const message = `adb ${args.join(' ')}: the image stops before its end`;
+      const message = `${commandLine(args)}: the image stops before its end`;
       throw new ToolError('device_offline', message, { retryable: true });
     }
     return output.subarray(start, end + PNG_END.length);

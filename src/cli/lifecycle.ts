@@ -3,22 +3,21 @@ import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Budget } from '../core/budget.js';
 import { loadConfig, type Config } from '../core/config.js';
-import { ToolError, toToolError, withTimeout, type ErrorBody } from '../core/errors.js';
+import { explain, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { realPathOf } from '../core/files.js';
 import { connectedPorts } from '../core/ports.js';
 import {
-  cannotWrite, isAlive, isInUse, openStateDir, PHONE_RECORDS, readScreenSettings, readState, retryWhileInUse, stateDir,
+  cannotWrite, isAlive, isInUse, LOG_FILE, openStateDir, PHONE_RECORDS, readState, retryWhileInUse, stateDir,
   type State,
 } from '../core/state.js';
 import { version } from '../core/version.js';
 import type { Driver } from '../drivers/types.js';
+import type { Answers, ServiceStatus } from '../service/answers.js';
 import { callService } from '../service/client.js';
-import { startedWithout } from '../service/registry.js';
-import type { ServiceStatus } from '../service/server.js';
+import { startedWithout } from '../service/selector.js';
 import type { Flags } from './args.js';
 import type { Output } from './commands.js';
 
@@ -40,7 +39,6 @@ interface StartOptions {
 const STARTING = 'Starting the service';
 const SERVICE = fileURLToPath(new URL('../service/main.js', import.meta.url));
 const LOCK_FILE = 'starting.lock';
-const LOG_FILE = 'service.log';
 const LOG_LIMIT = 5_000_000;
 const POLL_MS = 50;
 // A phone that no longer answers can hold the service for 30 seconds, and a browser of this computer for 20 on Windows.
@@ -59,7 +57,7 @@ export async function up(flags: Flags, out: Pick<Output, 'note' | 'warn' | 'wait
   // Otherwise, the service writes its log here.
   if (!foreground) out.wait(STARTING);
   const left = await replaceOldService(config, flags, out);
-  if (left) out.warn(`${left.message}. ${left.hint}`);
+  if (left) out.warn(explain(left));
   const started = await findOrStart(config, startBudget(config, flags.timeoutMs), { foreground });
   if (started.data.alreadyRunning) for (const warning of checkRequest(started.data, flags, config)) out.warn(warning);
   return started;
@@ -83,7 +81,7 @@ export async function replaceOldService(
   const budget = new Budget('Stopping the service of another version', timeoutMs);
   const lock = join(await openStateDir(), LOCK_FILE);
   // Another command can be doing the same, and the next service is not to be stopped.
-  while (await takeLock(lock) !== 'taken') await sleep(Math.min(POLL_MS, budget.left));
+  while (await takeLock(lock) !== 'taken') await budget.pause(POLL_MS);
   try {
     const running = await isOld() ? await findService(budget) : undefined;
     // The file can be that of a service that is gone.
@@ -156,7 +154,7 @@ export async function findOrStart(
     } finally {
       if (isLocked) await releaseLock(lock, process.pid, budget);
     }
-    await sleep(Math.min(POLL_MS, budget.left));
+    await budget.pause(POLL_MS);
   }
 }
 
@@ -172,7 +170,7 @@ export async function findRunning(budget: Budget): Promise<ServiceStatus | undef
     const isStarting = await stateOf(lock) === 'held';
     const running = await findService(budget);
     if (running || !isStarting) return running;
-    await sleep(Math.min(POLL_MS, budget.left));
+    await budget.pause(POLL_MS);
   }
 }
 
@@ -197,22 +195,20 @@ export async function down(flags: Flags): Promise<Stopped> {
     if (!isStarting && warnings) {
       if (warnings.length > 0) return { wasRunning: true, warnings };
       // One that was started without the phones, or without adb, knows nothing of those that are still changed.
-      const rest = await giveBack(budget).catch((e: unknown) => ({ warnings: [warningOf(toToolError(e))] }));
+      const rest = await giveBack(budget).catch((e: unknown) => ({ warnings: [explain(toToolError(e))] }));
       return { wasRunning: true, warnings, ...rest };
     }
     if (!isStarting) return { wasRunning: false, ...await giveBack(budget) };
     budget.hint = 'The service is still starting: run "cdphone down" again to wait for it.';
-    await sleep(Math.min(POLL_MS, budget.left));
+    await budget.pause(POLL_MS);
     // Looked at before the state: a start that ends in between has written its state by then.
     isStarting = await currentStart(lock) === start;
   }
 }
 
-const warningOf = ({ message, hint }: ToolError) => `${message}. ${hint}`;
-
 /** Gives the phones back what a service has changed there and left so, or says which ones are still to be. */
 async function giveBack(budget: Budget): Promise<Pick<Stopped, 'restored' | 'warnings'>> {
-  if (Object.keys(await readScreenSettings()).length === 0) return {};
+  if (Object.keys(await PHONE_RECORDS.savedSettings.read()).length === 0) return {};
   const lock = join(stateDir(), LOCK_FILE);
   // The service that another command starts meanwhile does it.
   if (await takeLock(lock) !== 'taken') return {};
@@ -230,10 +226,9 @@ async function giveBack(budget: Budget): Promise<Pick<Stopped, 'restored' | 'war
       });
     } : realExec(path);
     const adb = new Adb(exec, timeouts.adbMs);
-    const giving = giveBackPhones({ adb, ...PHONE_RECORDS });
-    const { restored, problems } = await withTimeout(giving, budget.left, budget.step)
-      .catch((e: unknown) => { throw toToolError(e).code === 'timeout' ? budget.spent() : e; });
-    return { restored, warnings: problems.map(warningOf) };
+    const { restored, problems } = await budget.wait(() => giveBackPhones({ adb, ...PHONE_RECORDS }))
+      .catch((e: unknown) => { throw budget.reasonFor(e); });
+    return { restored, warnings: problems.map(explain) };
   } finally {
     await releaseLock(lock, process.pid, budget);
   }
@@ -244,14 +239,13 @@ async function stopService({ pid }: State, budget: Budget): Promise<string[] | u
   budget.hint = 'The service may still be stopping: run "cdphone down" again to wait for it. '
     + `If it never ends, end the process ${pid}.`;
   try {
-    const answer = await callService<{ warnings: string[] }>('shutdown', {}, { timeoutMs: budget.left });
-    if (!answer.ok) throw new ToolError(answer.error.code, answer.error.message, answer.error);
-    while (isAlive(pid)) await sleep(Math.min(POLL_MS, budget.left));
+    const answer = await callService<Answers['shutdown']>('shutdown', {}, { timeoutMs: budget.left });
+    if (!answer.ok) throw ToolError.from(answer.error);
+    while (isAlive(pid)) await budget.pause(POLL_MS);
     return answer.data.warnings;
   } catch (e) {
-    const { code } = toToolError(e);
-    if (code === 'service_not_running') return undefined;
-    throw code === 'timeout' ? budget.spent() : e;
+    if (toToolError(e).code === 'service_not_running') return undefined;
+    throw budget.reasonFor(e);
   }
 }
 
@@ -259,15 +253,14 @@ async function stopService({ pid }: State, budget: Budget): Promise<string[] | u
 async function findService(budget: Budget): Promise<ServiceStatus | undefined> {
   for (;;) {
     try {
-      const answer = await callService<ServiceStatus>('status', {}, { timeoutMs: budget.left });
+      const answer = await callService<Answers['status']>('status', {}, { timeoutMs: budget.left });
       if (answer.ok) return answer.data;
     } catch (e) {
-      const { code } = toToolError(e);
-      if (code === 'service_not_running') return undefined;
-      throw code === 'timeout' ? budget.spent() : e;
+      if (toToolError(e).code === 'service_not_running') return undefined;
+      throw budget.reasonFor(e);
     }
     // It is stopping, and still has its ports and its browsers.
-    await sleep(Math.min(POLL_MS, budget.left));
+    await budget.pause(POLL_MS);
   }
 }
 
@@ -289,10 +282,7 @@ function checkRequest(status: ServiceStatus, flags: Flags, config: Config): stri
   if (flags.serve !== undefined && serve?.isImplicit) refuse(`serves ${serve.dir} without what is hidden in it`);
   if (flags.noLocal && drivers.includes('local')) refuse('uses the browser of this computer');
   if (flags.noAndroid && drivers.includes('android')) refuse('uses the phones');
-  return leftOut(status, config).map((name) => {
-    const { message, hint } = startedWithout(name);
-    return `${message}. ${hint}`;
-  });
+  return leftOut(status, config).map((name) => explain(startedWithout(name)));
 }
 
 /** What the running service does not look at, although the configuration asks for it. */
@@ -304,13 +294,13 @@ async function startHere({ config, cwd, budget }: Start): Promise<Started> {
   const { launchService } = await import('../service/launch.js');
   const starting = launchService({ config, cwd });
   try {
-    const { stopped } = await withTimeout(starting, budget.left, budget.step);
+    const { stopped } = await budget.wait(() => starting);
     const data = await findService(budget);
     if (!data) throw stoppedEarly();
     return { data: { alreadyRunning: false, ...data }, stopped };
   } catch (e) {
     await starting.then((service) => service.stop(), () => {});
-    throw toToolError(e).code === 'timeout' ? budget.spent() : e;
+    throw budget.reasonFor(e);
   }
 }
 
@@ -329,7 +319,7 @@ async function startApart({ config, cwd, budget }: Start): Promise<Started> {
         await releaseLock(lock, child.pid, budget);
         return { data: { alreadyRunning: false, ...running } };
       }
-      const error = await Promise.race([failure, sleep(Math.min(POLL_MS, budget.left))]);
+      const error = await Promise.race([failure, budget.pause(POLL_MS)]);
       if (error) throw error;
     }
   } catch (e) {
@@ -363,7 +353,7 @@ function spawnService({ config, cwd, dir }: { config: Config; cwd: string; dir: 
   const failure = new Promise<ToolError>((resolve) => {
     let reason: ToolError | undefined;
     const hint = `Read ${logPath} to see what happened.`;
-    child.on('message', (body: ErrorBody) => { reason = new ToolError(body.code, body.message, body); });
+    child.on('message', (body: ErrorBody) => { reason = ToolError.from(body); });
     child.on('error', ({ message }) => {
       resolve(new ToolError('internal', `The service cannot be started: ${message}`, { hint }));
     });
@@ -400,7 +390,7 @@ function stoppedEarly(): ToolError {
 async function letGo(child: ChildProcess, budget: Budget): Promise<void> {
   const parted = once(child, 'disconnect');
   child.send('ready');
-  await withTimeout(parted, budget.left, budget.step);
+  await budget.wait(() => parted).catch((e: unknown) => { throw budget.reasonFor(e); });
   child.unref();
 }
 

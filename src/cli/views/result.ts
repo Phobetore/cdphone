@@ -1,26 +1,26 @@
-import { STATUS_CODES } from 'node:http';
 import { relative } from 'node:path';
 import type { Envelope } from '../../core/envelope.js';
 import type { ErrorBody } from '../../core/errors.js';
 import { isInside } from '../../core/files.js';
+import { STATUS_CODES } from '../../core/http.js';
+import { shellArgument } from '../../core/shell.js';
 import type { DeviceStatus } from '../../drivers/types.js';
 import { nameOf, type ElementInfo } from '../../pages/elements.js';
-import type { ConsoleEntry, Gesture, Press } from '../../pages/page-session.js';
-import type { ListedTarget } from '../../service/registry.js';
-import type { ServiceStatus } from '../../service/server.js';
+import type { ElementGesture, Gesture } from '../../pages/gestures.js';
+import type { Answers, ServiceStatus } from '../../service/answers.js';
 import { advice, headline, paragraph } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { cutMiddle, onOneLine, printable, printableColours, widthOf } from '../ui/text.js';
 import { entryLines } from './console.js';
 import { deviceLines } from './devices.js';
 import { infoLines, type Info } from './info.js';
-import { dayOf, gestureText, isPress, pressText, sizeText, timeOf, valueText } from './values.js';
+import { dayOf, elementGestureText, gestureText, isElementGesture, sizeText, timeOf, valueText } from './values.js';
 
 /** What a result says in a terminal besides its data. A program only gets the data. */
 export interface Details {
   /** Where the command took place, such as "Chrome on Pixel 8". */
   place?: string;
-  gesture?: Gesture | Press;
+  gesture?: Gesture | ElementGesture;
   /** Whether there was a text to type, and not only a field to empty. */
   hasText?: boolean;
   key?: string;
@@ -37,20 +37,12 @@ export interface Details {
 
 interface View { details: Details; style: Style; durationMs: number }
 
-/** The "data" of the commands that have a view. */
-interface Results {
+/** The "data" of the commands that have a view: that of the service, or what the command line makes of it. */
+interface Results extends Omit<Answers, 'shot' | 'shutdown'> {
   up: ServiceStatus & { alreadyRunning: boolean };
   down: { wasRunning: boolean; restored?: string[] };
-  status: ServiceStatus;
-  devices: { devices: DeviceStatus[]; targets: ListedTarget[] };
-  open: { url: string; status: number | null };
-  eval: { type: string; value: unknown };
   shot: { path: string; width: number; height: number; bytes: number };
-  console: { entries: ConsoleEntry[] };
   info: Info;
-  type: { field: ElementInfo; length: number };
-  key: object;
-  touch: { hit?: ElementInfo | null };
 }
 
 const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] } = {
@@ -83,13 +75,12 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
     }
     return done(style, `Typed ${length} character${length === 1 ? '' : 's'}`, [elementText(field), place]);
   },
-  key: (_, { details: { key = 'the key', times = 1, place = '' }, style }) => (
+  key: (_, { details: { key = '', times = 1, place = '' }, style }) => (
     done(style, `Pressed ${onOneLine(key)}${times === 1 ? '' : ` ${times} times`}`, [place])
   ),
-  touch: ({ hit }, { details: { gesture, place = '' }, style }) => {
+  touch: ({ hit }, { details: { gesture = { kind: 'tap' }, place = '' }, style }) => {
     const name = hit ? elementText(hit) : hit === null ? 'nothing there' : '';
-    if (!gesture) return done(style, 'Done', [name, place]);
-    if (isPress(gesture)) return done(style, pressText(gesture, name), [place]);
+    if (isElementGesture(gesture)) return done(style, elementGestureText(gesture, name), [place]);
     return done(style, gestureText(gesture), [name, place]);
   },
 };
@@ -135,7 +126,8 @@ function openLines({ url, status }: Results['open'], { details, style, durationM
   const address = cutMiddle(onOneLine(url), columns - 2, signs.cut);
   const about = [place, `${Math.max(0.1, durationMs / 1000).toFixed(1)} s`];
   const look = unseen === undefined ? [] : paragraph(
-    `This browser has no window: "cdphone shot -t ${unseen}" shows the page.`, columns, 2, style.cyan,
+    `This browser has no window: "cdphone shot -t ${shellArgument(onOneLine(unseen))}" shows the page.`,
+    columns, 2, style.cyan,
   );
   if (status === null) return [...done(style, address, about), ...look];
   if (status < 400) return [...done(style, address, [String(status), ...about]), ...look];
@@ -159,7 +151,7 @@ function serviceLines(title: string, status: ServiceStatus, { details, style }: 
     const dir = cutMiddle(onOneLine(serve.dir), columns - site.length - 13, signs.cut);
     lines.push(`  ${dim('Serves')} ${dir} ${dim('at')} ${site}`);
   }
-  // A service that has run since an earlier version does not give them.
+  // The service may not have said it in time.
   if (!devices) return lines;
   return [...lines, '', ...deviceLines({ devices, targets, drivers, usual, usualProblem }, style), ''];
 }

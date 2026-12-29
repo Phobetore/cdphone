@@ -121,6 +121,16 @@ test('in a terminal, a result says where the command took place', async (t) => {
   assert.match(stdout, /^\{"ok":true/);
 });
 
+test('in a terminal, what was done is told even when the service no longer says where', async (t) => {
+  const { runInTerminal } = await projectWithPhone(t, { status: (_req, res) => {
+    res.end(JSON.stringify(fail(new ToolError('internal', 'busy'), { startedAt: Date.now() })));
+  } });
+  const show = async (...args: string[]) => (await runInTerminal({}, ...args)).stdout;
+  assert.equal(await show('touch', 'tap', '10', '20.5'), `✓ Tapped at 10, 20.5   button "Envoyé"   ${id}\n`);
+  assert.equal(await show('key', 'tab', '--times', '2'), `✓ Pressed tab 2 times   ${id}\n`);
+  assert.equal(await show('type', 'Zoé'), `✓ Typed 3 characters   input "Nom"   ${id}\n`);
+});
+
 test('shot draws the image in a terminal that has every colour, unless it is told not to', async (t) => {
   const { dir, runInTerminal } = await projectWithPhone(t);
   const shot = async (colours: number, ...args: string[]) => (await runInTerminal({ colours }, 'shot', ...args)).stdout;
@@ -158,7 +168,7 @@ test('shot tells where the image is before it draws it', async (t) => {
 
 test('an image that cannot be drawn is saved all the same', async (t) => {
   const { runInTerminal } = await projectWithPhone(t, { shot: (_req, res) => {
-    const data = { pngBase64: Buffer.from('not a PNG').toString('base64'), width: 3, height: 4 };
+    const data = { pngBase64: Buffer.from('not a PNG').toString('base64'), width: 3, height: 4, name: id };
     res.end(JSON.stringify(ok(data, { target: id, startedAt: Date.now() })));
   } });
   const { code, stdout, stderr } = await runInTerminal({ colours: 2 ** 24 }, 'shot', '--out', 'a.png');

@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   parseActivity, parseAwake, parseDevices, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties,
-  parseReverses, parseVisibleApps, quoteForDeviceShell, VISIBLE_APPS,
+  parseReverses, parseVisibleApps, VISIBLE_APPS,
 } from '../src/adb/parse.js';
+import { quoteForPosix } from '../src/core/shell.js';
 
 // Those whose name starts with "recorded" come from a phone with Android 15. The others follow the documented formats.
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'adb', name), 'utf8');
@@ -161,10 +162,10 @@ test('parseVisibleApps gives both sides of a split screen, and tells nothing in 
   }
 });
 
-test('quoteForDeviceShell survives quotes, ampersands and spaces', () => {
-  assert.equal(quoteForDeviceShell("http://h/a?x=1&y=it's"), `'http://h/a?x=1&y=it'\\''s'`);
-  assert.equal(quoteForDeviceShell('a "b" $c `d` \\'), `'a "b" $c \`d\` \\'`);
-  assert.equal(quoteForDeviceShell(''), "''");
+test('quoteForPosix survives quotes, ampersands and spaces', () => {
+  assert.equal(quoteForPosix("http://h/a?x=1&y=it's"), `'http://h/a?x=1&y=it'\\''s'`);
+  assert.equal(quoteForPosix('a "b" $c `d` \\'), `'a "b" $c \`d\` \\'`);
+  assert.equal(quoteForPosix(''), "''");
 });
 
 test('parseActivity reads the last line, unless it is not an activity', () => {

@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { loadConfig } from '../core/config.js';
 import { decodePng } from '../core/png.js';
+import type { Answers } from '../service/answers.js';
 import { callService } from '../service/client.js';
 import { isNewAlias, KNOW_ALIAS } from '../service/selector.js';
-import type { ServiceStatus } from '../service/server.js';
 import type { Parsed } from './args.js';
 import { gestureOf } from './commands.js';
 import { drawImage } from './ui/preview.js';
@@ -50,8 +50,9 @@ export async function detailsOf({ command, positionals, flags }: Parsed, target?
   }
 }
 
+/** Where the command took place, or the id of the target when the service does not say more in time. */
 async function findPlace(id: string | undefined): Promise<string | undefined> {
-  const { targets, devices = [] } = await askStatus();
+  const { targets, devices = [] } = await askStatus().catch(() => ({ targets: [], devices: [] }));
   const target = targets.find((listed) => listed.id === id);
   return target ? placeOf(target, devices) : id;
 }
@@ -62,8 +63,10 @@ export async function findSelector(): Promise<string | undefined> {
   return neededSelector(targets, devices);
 }
 
-async function askStatus(usual?: string): Promise<ServiceStatus> {
-  const answer = await callService<ServiceStatus>('status', { devices: true, usual }, { timeoutMs: ANSWER_LIMIT_MS });
+async function askStatus(usual?: string): Promise<Answers['status']> {
+  const answer = await callService<Answers['status']>(
+    'status', { devices: true, usual }, { timeoutMs: ANSWER_LIMIT_MS },
+  );
   if (answer.ok) return answer.data;
   throw new Error(answer.error.message);
 }

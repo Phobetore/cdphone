@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createContext, runInContext, type Context } from 'node:vm';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { listenOnLocalhost } from '../../src/core/ports.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
 
 /** An image of 3 × 2 pixels. */
@@ -204,7 +205,7 @@ export async function coveredBrowser(t: Cleanable, app: string) {
       socket.send(JSON.stringify({ id: message.id, ...answer }));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = await listenOnLocalhost(server, 0);
   cleanUp(t, () => {
     for (const client of sockets.clients) client.terminate();
     server.close();
@@ -213,7 +214,7 @@ export async function coveredBrowser(t: Cleanable, app: string) {
 
   addTab('https://user.example/', 'the first tab');
   return {
-    port: (server.address() as AddressInfo).port,
+    port,
     tooEarly,
     touches,
     get questions() { return questions; },

@@ -7,11 +7,12 @@ import { text } from 'node:stream/consumers';
 import type { Config } from '../../src/core/config.js';
 import type { Envelope, Fail, Ok } from '../../src/core/envelope.js';
 import { withTimeout } from '../../src/core/errors.js';
+import { isAlive } from '../../src/core/state.js';
 import { version as ownVersion } from '../../src/core/version.js';
 import { sweepOrphanBrowsers } from '../../src/drivers/local-chrome.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
 import { freePort } from './network.js';
-import { isRunning, stopsWithin, tempDir } from './system.js';
+import { stopsWithin, tempDir } from './system.js';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const MAIN = join(ROOT, 'dist', 'cli', 'main.js');
@@ -140,7 +141,7 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
     if (abandoned !== undefined) await stopsWithin(abandoned, RUN_LIMIT_MS);
     const { code } = await run('down');
     const pid = servicePid();
-    if (code !== 0 && pid !== undefined && pid !== process.pid && isRunning(pid)) {
+    if (code !== 0 && pid !== undefined && pid !== process.pid && isAlive(pid)) {
       process.kill(pid, 'SIGKILL');
       await stopsWithin(pid, 10_000);
     }

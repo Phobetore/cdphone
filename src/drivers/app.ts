@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { isWebView, placeOf } from './names.js';
@@ -76,7 +75,7 @@ export async function showApp(
     }
     // Nothing comes in front of the lock screen: waiting would be for nothing.
     if (isFirst && await isLocked(handle, budget)) throw lockedScreen(handle);
-    await sleep(POLL_MS, undefined, { signal }).catch(() => {});
+    await budget.pause(POLL_MS);
   }
 }
 

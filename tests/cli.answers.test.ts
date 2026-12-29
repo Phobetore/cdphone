@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { version } from '../src/core/version.js';
 import { newProject, type Result } from './helpers/cli.js';
 import { FakeAdb, type FakePhone } from './helpers/fake-adb.js';
 import { freePort } from './helpers/network.js';
@@ -26,7 +27,7 @@ Usage:
   cdphone shot [--out <file.png>] [--source page|screen] [--no-preview]
   cdphone console [--since <seq>] [--follow]
   cdphone info
-  cdphone type <text> | --file <path|->  [--into <selector>] [--clear]
+  cdphone type <text> | --file <path|->  [--into <css>] [--clear]
   cdphone key <name> [--times <n>]
   cdphone touch tap <x> <y>
   cdphone touch hold <x> <y> --ms <n>
@@ -38,11 +39,11 @@ Usage:
   From "devices" to "touch", they start the service when it is not running.
   From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this computer.
   From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".
-  Those that act on a page take --dialogs accept, which answers yes to its questions, and no otherwise.
+  Those that act on a page take --dialogs accept, to answer yes to its questions. By default, the answer is no.
 `;
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.\n';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".\n';
-const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page, and no otherwise.\n';
+const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page. By default, the answer is no.\n';
 
 const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this computer';
 const NOT_STARTED = '"ok":false,"skipped":true,"detail":"Not checked, because the service is not running"}';
@@ -93,7 +94,9 @@ test('without a service, a program gets these answers to the letter', async (t) 
   const project = await newProject(t);
   const tap = 'cdphone touch tap <x> <y>';
   await checkAnswers(project, [
+    [[], HELP, 0],
     [['--help'], HELP, 0],
+    [['--version'], `${version}\n`, 0],
     [['doctor', '--help'], `Usage: cdphone doctor [--target <id|alias|serial>]\n${TARGET_HELP}`, 0],
     [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}${CURRENT_TAB_HELP}${DIALOGS_HELP}`, 0],
     [['touch', 'tap', '1'], misused('\\"touch tap\\" takes <x> <y>', `Usage: ${tap}`), 2],

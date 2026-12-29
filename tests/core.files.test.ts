@@ -16,7 +16,9 @@ test('a file is in its directory and in those above, however they are written', 
   symlinkSync(site, join(root, 'link'), 'junction');
   symlinkSync(away, join(site, 'out'), 'junction');
 
-  for (const dir of [join(site, 'a'), site, join(root, 'link'), join(site, 'a', '..')]) assert.ok(holds(dir, page), dir);
+  for (const dir of [join(site, 'a'), site, join(root, 'link'), join(site, 'a', '..')]) {
+    assert.ok(holds(dir, page), dir);
+  }
   for (const dir of [away, join(root, 'sit'), join(root, 'missing')]) assert.equal(holds(dir, page), false, dir);
   assert.equal(holds(site, join(site, 'out', 'page.html')), false, 'the link leads out of it');
   assert.equal(folderOf(join(site, 'out', 'page.html')), join(site, 'out'));

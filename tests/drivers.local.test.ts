@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
 import { ask as request, getVersion } from '../src/cdp/http.js';
 import { DEFAULTS, type Config } from '../src/core/config.js';
+import { listenOnLocalhost } from '../src/core/ports.js';
+import { isAlive } from '../src/core/state.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
 import { createLocalDriver } from '../src/drivers/local.js';
 import type { Driver } from '../src/drivers/types.js';
@@ -15,7 +16,7 @@ import { chromeOrSkip, replacePorts, useLauncher, watchBrowsers } from './helper
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeOrphan } from './helpers/fake-browser.js';
-import { hasEnded, isRunning, profilesAreGone, stopsWithin, tempDir } from './helpers/system.js';
+import { hasEnded, profilesAreGone, stopsWithin, tempDir, until } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
@@ -134,7 +135,7 @@ test('stop kills every launched Chrome', async (t) => {
   assert.equal(readdirSync(profileRoot).length, 2);
 
   await driver.stop();
-  assert.deepEqual(pids.map(isRunning), [false, false]);
+  assert.deepEqual(pids.map(isAlive), [false, false]);
   await profilesAreGone(profileRoot);
   assert.deepEqual(await driver.scan(), { devices: [], targets: [] });
   await profilesAreGone(profileRoot);
@@ -191,8 +192,7 @@ async function silenceable(t: TestContext) {
     front.close();
     front.closeAllConnections();
   });
-  await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve));
-  const { port } = front.address() as AddressInfo;
+  const port = await listenOnLocalhost(front, 0);
   const restore = replacePorts(t, (opened) => {
     if (Number.isNaN(opened)) throw new Error('not yet');
     realPort = opened;
@@ -248,7 +248,7 @@ test('a browser started by a program that has ended is kept, and stopped with th
   assert.deepEqual(started().slice(1), [await pidOf(await baseOf(driver))]);
 
   await driver.stop();
-  assert.deepEqual(started().map(isRunning), [false, false]);
+  assert.deepEqual(started().map(isAlive), [false, false]);
   await profilesAreGone(profileRoot);
 });
 
@@ -287,7 +287,7 @@ test('stop waits for the end of a browser whose program has failed', async (t) =
   await driver.start();
   await driver.stop();
   // At once: left alone, this browser would end a little later in any case, as long as this process runs.
-  assert.deepEqual(started().map(isRunning), [false]);
+  assert.deepEqual(started().map(isAlive), [false]);
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
@@ -308,8 +308,8 @@ test('a browser that cannot start is reported, then tried again after 30 seconds
   cfg.chromePath = chromePath;
   assert.equal((await driver.scan()).devices[0]?.state, 'unavailable');
   // The clock goes on: a launch would otherwise never reach its time limit.
-  const { now } = Date;
-  const clock = t.mock.method(Date, 'now', () => now() + 30_000);
+  const { now } = performance;
+  const clock = t.mock.method(performance, 'now', () => now.call(performance) + 30_000);
   const later = await driver.scan();
   clock.mock.restore();
   assert.equal(later.devices[0]?.state, 'ready');
@@ -328,8 +328,8 @@ test('a browser that has used the time of its launch to open its port still has 
     slow.close();
     slow.closeAllConnections();
   });
-  await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
-  replacePorts(t, () => (slow.address() as AddressInfo).port);
+  const port = await listenOnLocalhost(slow, 0);
+  replacePorts(t, () => port);
   await driver.start();
   assert.equal((await driver.scan()).targets[0]?.browser.version, '120.0.6099.43');
 });
@@ -344,12 +344,11 @@ test('a browser that opens its port and never answers is given up soon after the
     silent.closeAllConnections();
   };
   cleanUp(t, close);
-  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
-  const { port } = silent.address() as AddressInfo;
+  const port = await listenOnLocalhost(silent, 0);
 
   // The browser seems to take 2 seconds to open its port, where it then never answers.
   const opensAt = performance.now() + 2000;
-  replacePorts(t, () => {
+  const restore = replacePorts(t, () => {
     if (performance.now() < opensAt) throw new Error('not yet');
     return port;
   });
@@ -364,6 +363,8 @@ test('a browser that opens its port and never answers is given up soon after the
   // The browser is ended afterwards: with a port that does not answer, this takes 10 more seconds.
   assert.ok(elapsedMs < 10_000, `${elapsedMs} ms`);
   close();
+  // The real port tells whether the browser still runs.
+  restore();
   await profilesAreGone(profileRoot);
 });
 
@@ -376,7 +377,7 @@ test('start keeps the browsers that a scan has launched before it', async (t) =>
   const pid = await pidOf(base);
   await driver.start();
   await sleep(500);
-  assert.ok(isRunning(pid), 'the driver closed its own browser');
+  assert.ok(isAlive(pid), 'the driver closed its own browser');
   assert.equal(await baseOf(driver), base);
 });
 
@@ -417,16 +418,12 @@ test('start does not wait for an orphan browser that is frozen, stop does', asyn
   // The sweep asks another question once it gives up on this one.
   assert.ok(!asked.includes('Browser.close'), 'the start waited for the sweep');
   assert.equal((await driver.scan()).targets.length, 1);
-  assert.ok(isRunning(pid));
+  assert.ok(isAlive(pid));
 
   let stopped = false;
   const stop = driver.stop().then(() => { stopped = true; });
   // A busy Windows PC is slow to release the files of a browser.
-  const deadline = Date.now() + 30_000;
-  while (readdirSync(profileRoot).length > 1) {
-    assert.ok(Date.now() < deadline, 'the profile of the driver is still there');
-    await sleep(20);
-  }
+  await until(() => readdirSync(profileRoot).length <= 1, 'the profile of the driver is removed');
   await sleep(100);
   assert.ok(!stopped, 'stop did not wait for the sweep');
 

@@ -143,9 +143,9 @@ test('a text that no field can take is refused, with the reason', async (t) => {
       return true;
     })
   );
-  await refused(/^No field has the focus$/, /"cdphone touch".*--into <selector>/, type('private'));
+  await refused(/^No field has the focus$/, /--into <css>.*"cdphone touch tap <x> <y>"/, type('private'));
   await focus('send');
-  await refused(/^button "Send" has the focus, and takes no text$/, /--into <selector>/, type('private'));
+  await refused(/^button "Send" has the focus, and takes no text$/, /--into <css>/, type('private'));
   await focus('fixed');
   await refused(/^input "Total" is read-only$/, /./, type('private'));
   await focus('age');

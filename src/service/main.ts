@@ -1,6 +1,6 @@
 // The entry point of the service when it runs in a process of its own.
 import type { Config } from '../core/config.js';
-import { exitCodeFor, ToolError, toToolError } from '../core/errors.js';
+import { exitCodeFor, explain, ToolError, toToolError } from '../core/errors.js';
 import { launchService, log } from './launch.js';
 
 const starter = new AbortController();
@@ -26,8 +26,8 @@ try {
   process.exit(0);
 } catch (e) {
   const error = toToolError(e);
-  const { code, message, hint } = error;
-  log(`the service could not start (${code}): ${message}. ${hint}`);
+  const { code } = error;
+  log(`the service could not start (${code}): ${explain(error)}`);
   if (process.connected) {
     await new Promise((sent) => { process.send!(error.toBody(), undefined, undefined, sent); });
   }

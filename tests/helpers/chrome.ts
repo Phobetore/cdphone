@@ -1,17 +1,16 @@
-import assert from 'node:assert/strict';
 import childProcess, { type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { after, type TestContext } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
-import { CdpClient } from '../../src/cdp/client.js';
-import { getVersion, listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
+import { connectToBrowser } from '../../src/cdp/browser.js';
+import { listTargets, type CdpTargetInfo } from '../../src/cdp/http.js';
 import { ToolError } from '../../src/core/errors.js';
+import { isAlive } from '../../src/core/state.js';
 import { findChrome, launchChrome, type LaunchedChrome } from '../../src/drivers/local-chrome.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
-import { isRunning, tempDir } from './system.js';
+import { tempDir, until } from './system.js';
 
 // The first answer of a browser can be slow on a busy computer.
 const timeoutMs = 30_000;
@@ -37,17 +36,15 @@ export async function listTabs(base: string): Promise<CdpTargetInfo[]> {
 
 /** The tabs of a browser that has just started: its first one can come a little after its port. */
 export async function firstTabs(base: string): Promise<CdpTargetInfo[]> {
-  for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
+  return until(async () => {
     const tabs = await listTabs(base);
-    if (tabs.length > 0) return tabs;
-    assert.ok(Date.now() < deadline, 'the browser has no tab');
-  }
+    return tabs.length > 0 ? tabs : undefined;
+  }, 'the browser has a tab');
 }
 
 /** Opens a tab and leaves the one in front where it is, as the menu of a link does. Gives its id. */
 export async function openInBackground(base: string, url: string): Promise<string> {
-  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
-  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const browser = await connectToBrowser(base, timeoutMs);
   try {
     const { targetId } = await browser.send<{ targetId: string }>('Target.createTarget', { url, background: true });
     return targetId;
@@ -66,9 +63,8 @@ export const hidesWindows = {
  * even when their tab is in front, and draws nothing. Gives what shows it again.
  */
 export async function hideWindow(t: Cleanable, base: string): Promise<() => Promise<void>> {
-  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
   const put = async (windowState: 'minimized' | 'normal') => {
-    const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+    const browser = await connectToBrowser(base, timeoutMs);
     try {
       for (const { id: targetId } of await listTabs(base)) {
         const { windowId } = await browser.send<{ windowId: number }>('Browser.getWindowForTarget', { targetId });
@@ -85,8 +81,7 @@ export async function hideWindow(t: Cleanable, base: string): Promise<() => Prom
 
 /** Notes the tabs that get a DevTools session from now on, and tells which ones have one at this moment. */
 export async function watchSessions(t: TestContext, base: string) {
-  const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
-  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const browser = await connectToBrowser(base, timeoutMs);
   cleanUp(t, () => browser.close());
   const visited = new Set<string>();
   browser.on('Target.targetInfoChanged', ({ targetInfo: { targetId, attached } }) => {
@@ -108,7 +103,9 @@ let ready: Promise<unknown> | undefined;
 export async function sharedChrome(t: Skippable): Promise<LaunchedChrome | undefined> {
   const chromePath = chromeOrSkip(t);
   if (!chromePath) return undefined;
-  shared ??= launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs });
+  // These names, which nobody can have, are then not asked to the network.
+  const switches = ['--host-resolver-rules=MAP *.invalid ~NOTFOUND'];
+  shared ??= launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, switches });
   const chrome = await shared;
   ready ??= firstTabs(chrome.base);
   await ready;
@@ -189,7 +186,7 @@ export function useLauncher(
     process.exitCode = ${exitCode};
     setTimeout(() => {}, ${staysMs});`);
   const started = () => readFileSync(file, 'utf8').split(' ').filter(Boolean).map(Number);
-  cleanUp(t, () => { for (const pid of started().filter(isRunning)) process.kill(pid, 'SIGKILL'); });
+  cleanUp(t, () => { for (const pid of started().filter(isAlive)) process.kill(pid, 'SIGKILL'); });
   return { started, launchers };
 }
 

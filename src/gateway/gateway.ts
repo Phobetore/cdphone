@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createServer, STATUS_CODES, type IncomingMessage } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import { connect, createServer as createTcpServer, type Server, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { text } from 'node:stream/consumers';
@@ -7,19 +7,27 @@ import { pipeline } from 'node:stream/promises';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { createTab } from '../cdp/browser.js';
 import { MAX_PAYLOAD } from '../cdp/client.js';
-import { ask, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
+import { ask, socketAt, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
 import { DRAWS, VISIBILITY } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
-import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { explain, settlesWithin, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { createServer } from '../core/http.js';
 import { forLog } from '../core/log.js';
 import { listenOnLocalhost } from '../core/ports.js';
+import { Queue } from '../core/queue.js';
+import { excerptOf } from '../core/text.js';
+import { parseJson } from '../core/values.js';
 import { isOnScreen, showApp } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { Attachments, Makers } from './attachments.js';
 import {
   interceptClientMessage, pageToShow, SHOWS_TAB, withoutDownloadDir, type MetricsPolicy, type PageMessage,
 } from './client-messages.js';
-import { explain, openOnDevice } from './opening.js';
+import { holdBack } from './hold-back.js';
+import { openOnDevice } from './opening.js';
+import {
+  checkOrigin, isOutOfTime, notFound, outOfReach, Refusal, refusalLog, refusalOf, reply, TEXT, toAnswer,
+} from './refusals.js';
 import { Announcements, SilentPages } from './silent-pages.js';
 import { headOf, TargetMessages, type Ask } from './target-messages.js';
 
@@ -48,18 +56,11 @@ interface GatewayOptions {
 
 /** Where Chrome keeps the pages of its own DevTools. */
 const DEVTOOLS = 'devtools://devtools/bundled';
-const TEXT = 'text/plain; charset=utf-8';
 // The limit of Chrome itself. The address of a new page can be a whole page, as a data: address.
 const MAX_HEADERS = 1024 * 1024;
 const ANSWER_LIMIT_MS = 10_000;
 const CLOSE_LIMIT_MS = 1000;
-/** How much of what one side says can wait for the other side to take it. A single message can be larger. */
-const WAITING_LIMIT = 4 * 1024 * 1024;
-/** What a message that waits takes in memory, besides its content. */
-const MESSAGE_COST = 512;
 const PRESENCE_CHECK_MS = 2000;
-/** How long a client can take nothing before what waits for it goes on. It may be paused in a debugger. */
-const STALL_MS = 1000;
 /** How long the browser can take to let go what waited for a client that has left. */
 const LEAVE_LIMIT_MS = 1000;
 /** How long a page can take to say whether it is shown. */
@@ -77,16 +78,6 @@ const REFUSED_LOOK_MS = 500;
 const GIVEN_UP = 'the connection ended while the browser was behind another application';
 /** The questions of the gateway go from this number down, where no client goes. */
 const FIRST_QUESTION = -1_000_000_000;
-const REFUSAL_LOG_INTERVAL_MS = 60_000;
-/** How much of what a client has sent, or of an answer, goes in the log. */
-const LOG_LENGTH = 200;
-
-/** An answer that is not the one hoped for. */
-class Refusal extends Error {
-  constructor(readonly answer: HttpAnswer) {
-    super(answer.body);
-  }
-}
 
 /**
  * Gives a browser a port of this computer that stays the same, where it answers like a Chrome started on this computer.
@@ -106,12 +97,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     const closed = new Promise<void>((done) => { server.close(() => done()); });
     if (webSockets.clients.size > 0) {
       for (const client of webSockets.clients) client.close(1001, 'the gateway is closing');
-      await withTimeout(closed, CLOSE_LIMIT_MS, 'Closing the connections').catch(() => {});
+      await settlesWithin(closed, CLOSE_LIMIT_MS);
     }
     for (const socket of sockets) socket.destroy();
     // What waits for these clients is let go first.
     const ends = [...upstreams].map((upstream) => once(upstream, 'close').catch(() => {}));
-    await withTimeout(Promise.all(ends), CLOSE_LIMIT_MS, 'Leaving the browser').catch(() => {});
+    await settlesWithin(Promise.all(ends), CLOSE_LIMIT_MS);
     for (const upstream of upstreams) upstream.terminate();
     await closed;
   };
@@ -137,7 +128,7 @@ function createPipe({ handle, log }: GatewayOptions): Server {
       await pipeline(client, upstream, client).catch(() => {});
     } catch (e) {
       client.destroy();
-      log(`${handle.descriptor.id}: a connection could not reach the browser: ${explain(e)}`);
+      log(`${handle.descriptor.id}: a connection could not reach the browser: ${explain(toToolError(e))}`);
     }
   });
 }
@@ -156,7 +147,7 @@ function createProxy(
   /** Why it did not come there, until when this is the answer, and when the phone has last confirmed it. */
   let refusal: { reason: string; until: number; seenAt: number } | undefined;
   /** The phone is asked once for all the messages that wait for it, whatever their connection. */
-  let phoneTurn: Promise<unknown> = Promise.resolve();
+  const phoneTurns = new Queue();
   const isOnPhone = handle.descriptor.driver !== 'local';
   const silentPages = new SilentPages(() => handle.cdpBase());
   const makers = new Makers();
@@ -180,7 +171,7 @@ function createProxy(
     link(req, socket, head).catch((e: unknown) => {
       if (socket.destroyed) return;
       const refusal = toAnswer(e);
-      logRefusal(`a connection to ${req.url?.slice(0, LOG_LENGTH)}`, refusal);
+      logRefusal(`a connection to ${excerptOf(req.url ?? '')}`, refusal);
       reply(socket, refusal);
     });
   });
@@ -206,7 +197,7 @@ function createProxy(
     const relayed = command === 'new' ? await openPage(req.socket, path, query) : await relay(method, path);
     if (command === 'new' || command === 'activate') inFrontUntil = -Infinity;
     if (relayed.status !== 200) return relayed;
-    let given = parse(relayed.body);
+    let given = parseJson(relayed.body);
     // Chrome confirms some commands with a sentence, which it also declares as JSON.
     if (given === undefined) return relayed;
     if (Array.isArray(given)) given = await silentPages.without(given as CdpTargetInfo[], (page) => page);
@@ -227,7 +218,7 @@ function createProxy(
     const given = (page: CdpTargetInfo): HttpAnswer => (
       { status: 200, type: 'application/json; charset=utf-8', body: JSON.stringify(page) }
     );
-    let reason = `${direct.status}, ${direct.body.trim().slice(0, LOG_LENGTH)}`;
+    let reason = `${direct.status}, ${excerptOf(direct.body.trim())}`;
     if (!isOutOfTime(direct) && !client.destroyed) {
       try {
         return given(await createTab(await handle.cdpBase(), address, answerTimeoutMs));
@@ -242,7 +233,7 @@ function createProxy(
       log(`${problem}: ${outcome}`);
       if (page) return given(page);
     } catch (e) {
-      log(forLog(`${problem}, and the device could not open it either: ${explain(e)}`));
+      log(forLog(`${problem}, and the device could not open it either: ${explain(toToolError(e))}`));
     }
     return direct;
   }
@@ -253,7 +244,7 @@ function createProxy(
     // Chrome for Android gives its own address without an identifier, as /devtools/browser.
     if (!/^\/devtools\/(?:page|browser)(?:\/|$)/.test(path)) notFound(path);
     // Connected first, so that the client gets the refusal of the browser when there is one.
-    const upstream = await connectTo(`${(await handle.cdpBase()).replace(/^http/, 'ws')}${path}`);
+    const upstream = await connectTo(socketAt(await handle.cdpBase(), path));
     let isLinked = false;
     webSockets.handleUpgrade(req, socket, head, (client) => {
       isLinked = true;
@@ -287,12 +278,6 @@ function createProxy(
     return upstream;
   }
 
-  function inPhoneTurn<T>(work: () => Promise<T>): Promise<T> {
-    const result = phoneTurn.then(work);
-    phoneTurn = result.catch(() => {});
-    return result;
-  }
-
   /** The reason of the last refusal, as long as it holds. */
   async function lastRefusal(): Promise<string | undefined> {
     const now = performance.now();
@@ -323,7 +308,7 @@ function createProxy(
     const announcements = new Announcements(silentPages, messages, ask);
     const fromClient = holdBack(client);
     const fromBrowser = holdBack(upstream, {
-      onStall: () => withTimeout(attachments.letGo(), LEAVE_LIMIT_MS, 'Letting the new pages go').catch(() => {}),
+      onStall: () => settlesWithin(attachments.letGo(), LEAVE_LIMIT_MS),
       onEnd: () => attachments.holdAgain(),
     });
     /** Whether the log has said it. Playwright asks it again for each context. */
@@ -354,7 +339,7 @@ function createProxy(
      */
     const show = async ({ method, sessionId, isHover }: PageMessage): Promise<string | undefined> => {
       if (isGivenUp) return GIVEN_UP;
-      const known = await inPhoneTurn(lastRefusal);
+      const known = await phoneTurns.add(lastRefusal);
       if (known !== undefined) return known;
       // A script can move the mouse by hundreds of steps: even the page is not asked for each of them.
       if (isHover && performance.now() < inFrontUntil) return undefined;
@@ -366,7 +351,7 @@ function createProxy(
         !mustAsk && performance.now() < (isHidden ? behindTabUntil.get(sessionId) ?? -Infinity : inFrontUntil)
       );
       if (isKnown()) return undefined;
-      return inPhoneTurn(async () => {
+      return phoneTurns.add(async () => {
         // Another connection may have had the answer meanwhile.
         const reason = await lastRefusal();
         if (reason !== undefined || isKnown()) return reason;
@@ -399,7 +384,7 @@ function createProxy(
           return undefined;
         }
         // This advice is for someone who types commands.
-        const reason = explain(e).replace('run the command again', 'try again');
+        const reason = explain(toToolError(e)).replace('run the command again', 'try again');
         const now = performance.now();
         refusal = { reason, until: now + REFUSED_MS, seenAt: now };
         log(`${method} was refused: ${reason}`);
@@ -455,9 +440,7 @@ function createProxy(
       clearInterval(check);
       turn = turn.then(async () => {
         const leaving = attachments.leave();
-        if (upstream.readyState === WebSocket.OPEN) {
-          await withTimeout(leaving, LEAVE_LIMIT_MS, 'Letting go what waited').catch(() => {});
-        }
+        if (upstream.readyState === WebSocket.OPEN) await settlesWithin(leaving, LEAVE_LIMIT_MS);
         upstream.close();
       });
     });
@@ -483,143 +466,9 @@ function createProxy(
     try {
       await handle.wake();
     } catch (e) {
-      log(`the device could not be woken: ${explain(e)}`);
+      log(`the device could not be woken: ${explain(toToolError(e))}`);
     }
   }
-}
-
-/**
- * Writes each reason to refuse a request once per minute, then how many times it came back. Any site open on this
- * computer can send such requests without end, and the log only starts again with the service.
- */
-function refusalLog(log: (line: string) => void): (what: string, refusal: HttpAnswer) => void {
-  const counts = new Map<string, number>();
-  let endsAt = -Infinity;
-  return (what, { status, body }) => {
-    const now = performance.now();
-    if (now >= endsAt) {
-      for (const [reason, count] of counts) if (count > 1) log(`refused ${count - 1} more times with ${reason}`);
-      counts.clear();
-      endsAt = now + REFUSAL_LOG_INTERVAL_MS;
-    }
-    const reason = `status ${status}: ${body.trim().slice(0, LOG_LENGTH)}`;
-    const count = counts.get(reason) ?? 0;
-    counts.set(reason, count + 1);
-    if (count === 0) log(`${what} was refused with ${reason}`);
-  };
-}
-
-/**
- * Stops reading one side while too much of what it has said waits for the other one, which may have stopped reading.
- * All of it would otherwise pile up in the memory that every target shares. To be called with each message, it gives
- * what to call once the message has left.
- */
-function holdBack(
-  sender: WebSocket,
-  { onStall, onEnd = () => {} }: StallOptions = {},
-): (message: RawData) => () => void {
-  let waiting = 0;
-  let timer: NodeJS.Timeout | undefined;
-  let isStalled = false;
-  /** Whether what is said is taken all the same, until "onStall" has ended. */
-  let isEnding = false;
-  const stall = async () => {
-    isStalled = true;
-    isEnding = true;
-    sender.resume();
-    await onStall?.();
-    isEnding = false;
-    if (waiting > WAITING_LIMIT) sender.pause();
-  };
-  return (message) => {
-    const cost = (message as Buffer).length + MESSAGE_COST;
-    waiting += cost;
-    if (waiting > WAITING_LIMIT && !isEnding) {
-      sender.pause();
-      if (onStall && !isStalled) timer ??= setTimeout(() => void stall(), STALL_MS);
-    }
-    return () => {
-      waiting -= cost;
-      if (waiting > WAITING_LIMIT) return;
-      sender.resume();
-      clearTimeout(timer);
-      timer = undefined;
-      if (isStalled) onEnd();
-      isStalled = false;
-    };
-  };
-}
-
-interface StallOptions {
-  /** Called when this side has been held back for a while. It is listened to again until this has ended. */
-  onStall?(): Promise<void>;
-  /** Called when it no longer is. */
-  onEnd?(): void;
-}
-
-/**
- * Chrome refuses web pages by the headers of their requests, but here it only sees those of the gateway. Without the
- * same checks, any web site open on this computer could drive the phone.
- */
-function checkOrigin({ headers }: IncomingMessage, port: number): void {
-  const { host = '', origin, 'sec-fetch-site': site } = headers;
-  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  // A web site can make its own name lead to this computer. Some programs, such as VS Code, leave out the port.
-  if (![...hosts, '127.0.0.1', 'localhost'].includes(host.toLowerCase())) {
-    forbid(`the Host header must be ${hosts.join(' or ')}`);
-  }
-  if (origin !== undefined && !origin.startsWith('devtools://')) forbid('the Origin header shows a web page');
-  if (site !== undefined && site !== 'none' && site !== 'same-origin') {
-    forbid('the Sec-Fetch-Site header shows another web site');
-  }
-}
-
-function forbid(reason: string): never {
-  throw new Refusal({ status: 403, type: TEXT, body: `This request is refused: ${reason}.` });
-}
-
-function notFound(path: string): never {
-  const body = `There is nothing at ${path.slice(0, 200)}. The gateway answers at /json and /devtools only.`;
-  throw new Refusal({ status: 404, type: TEXT, body });
-}
-
-/** What to answer to a request that Node could not read. By itself, it would not say why. */
-function refusalOf({ code = '', message }: NodeJS.ErrnoException): HttpAnswer {
-  const status = { HPE_HEADER_OVERFLOW: 431, ERR_HTTP_REQUEST_TIMEOUT: 408 }[code] ?? 400;
-  const body = `This request cannot be read: ${message}.`;
-  // A space ends the address: what follows it is then not the version of HTTP.
-  const isAboutAddress = code === 'HPE_INVALID_URL' || code === 'HPE_INVALID_CONSTANT';
-  const advice = ' Encode the address after /json/new?, as encodeURIComponent does in JavaScript: '
-    + 'an accent or a space cannot be sent as it is.';
-  return { status, type: TEXT, body: isAboutAddress ? body + advice : body };
-}
-
-/** Node only gives the reason of a failed connection, such as ECONNREFUSED. */
-function outOfReach(e: unknown): ToolError {
-  return new ToolError('browser_not_running', `Cannot connect to the browser: ${toToolError(e).message}`, {
-    retryable: true,
-  });
-}
-
-/** Whether the browser gave no answer at all, in which case it would not answer another question either. */
-const isOutOfTime = ({ status }: HttpAnswer) => status === 504;
-
-function toAnswer(e: unknown): HttpAnswer {
-  if (e instanceof Refusal) return e.answer;
-  return { status: toToolError(e).code === 'timeout' ? 504 : 502, type: TEXT, body: explain(e) };
-}
-
-function reply(socket: Duplex, { status, type, body }: HttpAnswer): void {
-  // Not at once: when the end of a request has not been read yet, its client would lose the answer.
-  socket.once('finish', () => setTimeout(() => socket.destroy(), CLOSE_LIMIT_MS).unref());
-  socket.end([
-    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ''}`,
-    'Connection: close',
-    `Content-Type: ${type}`,
-    `Content-Length: ${Buffer.byteLength(body)}`,
-    '',
-    body,
-  ].join('\r\n'));
 }
 
 /** Accepts an address that is not encoded, as long as Node can read it, and leaves what cannot be decoded as it is. */
@@ -628,14 +477,6 @@ function decode(query: string): string {
     return decodeURIComponent(query);
   } catch {
     return query;
-  }
-}
-
-function parse(body: string): unknown {
-  try {
-    return JSON.parse(body);
-  } catch {
-    return undefined;
   }
 }
 

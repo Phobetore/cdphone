@@ -212,9 +212,13 @@ test('a variable of the environment goes before the files', async () => {
   assert.deepEqual([local.chromePath, android.adbPath], [null, null]);
 });
 
-test('a file saved with a byte order mark is accepted', async () => {
-  writeText('\uFEFF{ "serve": { "port": 5000 } }');
-  assert.equal((await loadConfig(tmp)).serve.port, 5000);
+test('a file saved with a byte order mark, or in UTF-16 as Windows PowerShell does, is accepted', async () => {
+  const text = '\uFEFF{ "serve": { "port": 5000 }, "aliases": { "t\u00e9l": "A:chrome" } }';
+  for (const encoding of ['utf8', 'utf16le'] as const) {
+    writeFileSync(join(tmp, 'cdphone.config.json'), text, encoding);
+    const { serve, aliases } = await loadConfig(tmp);
+    assert.deepEqual([serve.port, aliases], [5000, { 't\u00e9l': 'A:chrome' }], encoding);
+  }
 });
 
 test('invalid JSON is reported with the path of the file', async () => {

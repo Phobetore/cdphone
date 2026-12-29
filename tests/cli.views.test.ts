@@ -10,10 +10,12 @@ import { activityOf, checkLines, verdictLines } from '../src/cli/views/doctor.js
 import { resultText, type Details } from '../src/cli/views/result.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError } from '../src/core/errors.js';
-import { BROWSER_HERE, type CheckResult } from '../src/doctor/checks.js';
+import { shellArgument } from '../src/core/shell.js';
+import { becauseOf, BROWSER_HERE, NOT_NEEDED, type CheckResult } from '../src/doctor/checks.js';
 import type { DeviceStatus } from '../src/drivers/types.js';
-import type { ConsoleEntry, Gesture } from '../src/pages/page-session.js';
-import type { ListedTarget } from '../src/service/registry.js';
+import type { ConsoleEntry } from '../src/pages/console.js';
+import type { Gesture } from '../src/pages/gestures.js';
+import type { ListedTarget } from '../src/service/answers.js';
 
 const styleOf = (look: Partial<Look> = {}) => (
   createStyle({ columns: 100, rows: 30, hasColors: false, hasImages: false, hasUnicode: true, ...look })
@@ -232,6 +234,8 @@ test('down, open, touch and shot take one line, or two when the terminal is narr
   assert.equal(show('open', { url, status: 200 }, { place }, { columns: 40 }), `✓ ${url}\n  200   ${place}   0.4 s`);
   assert.equal(show('open', { url, status: 200 }, { place, unseen: 'local' }), `✓ ${url}   200   ${place}   0.4 s\n`
     + '  This browser has no window: "cdphone shot -t local" shows the page.');
+  const withAlias = show('open', { url, status: 200 }, { unseen: 'my pc' });
+  assert.ok(withAlias.endsWith(`"cdphone shot -t ${shellArgument('my pc')}" shows the page.`), withAlias);
   assert.equal(show('open', { url: `${url}${'a'.repeat(50)}/end`, status: null }, {}, { columns: 32 }), [
     '✓ https://example…aaaaaaaaaa/end', '  0.4 s',
   ].join('\n'));
@@ -441,9 +445,10 @@ test('doctor names each check, tells its result with a sign, and puts the advice
 test('doctor keeps its two columns when a path is long, and leaves out what only helps with a problem', () => {
   const path = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
   const columns = 79;
-  assert.equal(lines(check('browsers', { skipped: true, detail: `Not needed${BROWSER_HERE}${path}` }), { columns }), [
-    '– Browser of the phone             Not needed. On this computer, cdphone uses',
-    '                                   C:\\Program',
+  const notNeeded = `${NOT_NEEDED}${BROWSER_HERE}${path}`;
+  assert.equal(lines(check('browsers', { skipped: true, detail: notNeeded }), { columns }), [
+    '– Browser of the phone             Not needed for the browser of this computer.',
+    '                                   On this computer, cdphone uses C:\\Program',
     '                                   Files\\Google\\Chrome\\Application\\chrome.exe',
   ].join('\n'));
   assert.equal(lines(check('adb', { detail: `There is no adb at C:\\${'folder\\'.repeat(7)}adb.exe` }), { columns }), [
@@ -456,13 +461,13 @@ test('doctor keeps its two columns when a path is long, and leaves out what only
   assert.equal(lines(check('browsers', { ok: true, detail }), { columns: 120 }), (
     '✓ A browser is open on the phone   Redmi A5: Brave, WebView of com.example.shop; R6: no browser is open'
   ));
-  const blocked = `Not checked, because of the problem with "adb"${BROWSER_HERE}${path}`;
+  const blocked = `Not checked,${becauseOf('adb')}${BROWSER_HERE}${path}`;
   assert.equal(lines(check('browsers', { skipped: true, detail: blocked }), { columns }), (
     '– Browser of the phone             Not checked, because of the problem above'
   ));
-  const closed = `No browser is open yet. "cdphone open" opens Brave on Pixel 8${BROWSER_HERE}${path}`;
+  const closed = `No browser is open yet. "cdphone open <url>" opens Brave on Pixel 8${BROWSER_HERE}${path}`;
   assert.equal(lines(check('browsers', { skipped: true, detail: closed }), { columns: 120 }), (
-    '– Browser of the phone             No browser is open yet. "cdphone open" opens Brave on Pixel 8'
+    '– Browser of the phone             No browser is open yet. "cdphone open <url>" opens Brave on Pixel 8'
   ));
   // A problem is told in full.
   assert.match(lines(check('browsers', { detail })), /Redmi A5: Brave[^]*On this computer, cdphone uses/);
@@ -647,6 +652,6 @@ test('the help of a command gives its options with their meaning, and two exampl
   );
   assert.match(helpOf('shot'), /--no-preview/);
   // It is about browsers and not about phones, which can have several of them.
-  assert.match(helpOf('shot'), /-t, --target <browser> .*Not needed when a single phone .* a single browser ready\./);
+  assert.match(helpOf('shot'), /-t, --target <browser> .*Not needed with CDPHONE_TARGET, .* a single browser ready\./);
   assert.match(helpOf('doctor'), /-t, --target <browser> Only check this browser, .*By default, all those of the/);
 });

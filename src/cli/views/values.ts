@@ -1,5 +1,5 @@
 import { inspect } from 'node:util';
-import type { Gesture, Press } from '../../pages/page-session.js';
+import type { ElementGesture, Gesture } from '../../pages/gestures.js';
 import type { Style } from '../ui/style.js';
 import { printable } from '../ui/text.js';
 
@@ -33,11 +33,11 @@ export function gestureText(gesture: Gesture): string {
 }
 
 /** The same for an element that was found by its name. */
-export function pressText(press: Press, name: string): string {
-  return press.kind === 'tap' ? `Tapped ${name}` : `Held ${name} for ${time(press.ms)}`;
+export function elementGestureText(gesture: ElementGesture, name: string): string {
+  return gesture.kind === 'tap' ? `Tapped ${name}` : `Held ${name} for ${time(gesture.ms)}`;
 }
 
-export function isPress(gesture: Gesture | Press): gesture is Press {
+export function isElementGesture(gesture: Gesture | ElementGesture): gesture is ElementGesture {
   return (gesture.kind === 'tap' || gesture.kind === 'hold') && !('x' in gesture);
 }
 

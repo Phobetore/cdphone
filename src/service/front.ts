@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
-import { ToolError, toToolError } from '../core/errors.js';
+import { explain, isTimeout, toToolError, type ToolError } from '../core/errors.js';
 import { absenceOf, isOnScreen, notShown, showApp, type AppState } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
 import type { DialogRule, Limits, PageSession } from '../pages/page-session.js';
@@ -41,13 +41,9 @@ export interface UseOptions {
   onHide?: () => void;
   /** How to answer the dialog boxes of the page during the work. Without it, they are for whoever sees them. */
   dialogs?: DialogRule;
-  /** Whether the page can ask something because of the work, even a moment after it. */
-  canAskLater?: boolean;
-  /** Whether the work asks nothing of the page, and can be done while a dialog box holds it back. */
-  canBeHeld?: boolean;
 }
 
-interface ShowOptions extends UseOptions {
+interface ShowOptions extends Omit<UseOptions, 'dialogs'> {
   /** What is known already of the application, when the phone has just been asked. */
   app?: AppState;
   /** Whether the page is that of the tab that the browser shows. The tabs are then left as they are. */
@@ -119,7 +115,7 @@ export async function showPage(
       log(problem.message);
       return problem;
     }
-    await sleep(POLL_MS, undefined, { signal }).catch(() => {});
+    await budget.pause(POLL_MS);
     state = await displayOf(page, budget);
   }
   return undefined;
@@ -141,9 +137,9 @@ export async function workOnShown<T>(
   try {
     return await work(page);
   } catch (e) {
-    const { code, message, details } = toToolError(e);
-    if (!problem || code !== 'timeout') throw e;
-    throw new ToolError(code, message, { hint: `${problem.message}. ${problem.hint}`, details });
+    const error = toToolError(e);
+    if (!problem || error.code !== 'timeout') throw e;
+    throw error.with({ hint: explain(problem) });
   }
 }
 
@@ -249,7 +245,7 @@ async function unlessSilent<T>(answer: Promise<T>, signal: AbortSignal | undefin
   try {
     return await answer;
   } catch (e) {
-    if (signal?.aborted || toToolError(e).code !== 'timeout') throw e;
+    if (signal?.aborted || !isTimeout(e)) throw e;
     return 'silent';
   }
 }

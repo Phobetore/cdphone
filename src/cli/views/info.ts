@@ -1,4 +1,4 @@
-import type { ListedTarget } from '../../service/registry.js';
+import type { Answers, ListedTarget } from '../../service/answers.js';
 import { paragraph } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { onOneLine, widthOf } from '../ui/text.js';
@@ -8,9 +8,7 @@ interface Size { width: number; height: number }
 interface Floats { precision: number }
 
 /** The page can change what its browser tells: it can put anything in place of a number or of a list. */
-export interface Info {
-  target: ListedTarget;
-  device: Record<string, unknown>;
+export type Info = Answers['info'] & {
   page: {
     userAgent: string;
     devicePixelRatio: number;
@@ -30,7 +28,7 @@ export interface Info {
     webgl1: { supported: boolean };
     diagnostics: unknown;
   };
-}
+};
 
 /** The sign comes before the value. */
 type Fact = [label: string, value: string, sign?: string];

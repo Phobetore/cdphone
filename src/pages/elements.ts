@@ -38,7 +38,7 @@ interface Problem {
 
 /** What the page keeps for itself of the time limit, to say what is wrong before nobody listens any more. */
 const ANSWER_MS = 200;
-const LOOK = '"cdphone shot" shows the page as it is now.';
+export const LOOK = '"cdphone shot" shows the page as it is now.';
 const MAY_BE_CLOSED = 'Something may have to be opened first, such as a menu.';
 
 /**

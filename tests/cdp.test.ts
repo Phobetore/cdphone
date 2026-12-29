@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { pbkdf2 } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { connect, createServer, type AddressInfo, type Server } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type WebSocket from 'ws';
 import { promisify } from 'node:util';
+import { connectToBrowser } from '../src/cdp/browser.js';
 import { CdpClient, whenCrashed } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
+import { listenOnLocalhost } from '../src/core/ports.js';
+import { isAlive } from '../src/core/state.js';
 import {
   findChrome, launchChrome, nameOfBrowser, sweepOrphanBrowsers, type LaunchOptions,
 } from '../src/drivers/local-chrome.js';
@@ -18,7 +21,8 @@ import { chromeOrSkip, replacePorts, sharedChrome, useLauncher, watchBrowsers } 
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser, fakeOrphan } from './helpers/fake-browser.js';
-import { hasEnded, isRunning, profilesAreGone, setEnv, stopsWithin, tempDir } from './helpers/system.js';
+import { serve } from './helpers/page.js';
+import { hasEnded, profilesAreGone, setEnv, stopsWithin, tempDir, until } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
@@ -31,16 +35,11 @@ async function openPage(t: TestContext) {
   return { base: chrome.base, target, client };
 }
 
-async function listen(server: Server): Promise<number> {
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return (server.address() as AddressInfo).port;
-}
-
 /** Accepts connections and never answers, like a forwarded port whose phone is gone. */
 async function silentPort(t: TestContext): Promise<number> {
   const server = createServer((socket) => socket.on('error', () => {}).resume());
   cleanUp(t, () => server.close());
-  return listen(server);
+  return listenOnLocalhost(server, 0);
 }
 
 /**
@@ -76,11 +75,7 @@ test('newTarget then listTargets then closeTarget', async (t) => {
 
   await activateTarget(base, created.id, timeoutMs);
   await closeTarget(base, created.id, timeoutMs);
-  const deadline = Date.now() + timeoutMs;
-  while ((await ids()).includes(created.id)) {
-    assert.ok(Date.now() < deadline, 'the closed target is still listed');
-    await sleep(20);
-  }
+  await until(async () => !(await ids()).includes(created.id), 'the closed target leaves the list');
   await assert.rejects(closeTarget(base, created.id, timeoutMs), failsWith('target_not_found'));
 });
 
@@ -93,7 +88,7 @@ test('newTarget keeps the query, the fragment and the special characters of an a
   assert.equal(created.url, url);
 });
 
-test('HTTP calls fail clearly when the port is closed or silent', async (t) => {
+test('HTTP calls fail clearly when the port is closed, silent, or that of another program', async (t) => {
   // "localhost" has an IPv4 and an IPv6 address on most computers.
   for (const host of ['127.0.0.1', 'localhost']) {
     await assert.rejects(
@@ -102,6 +97,14 @@ test('HTTP calls fail clearly when the port is closed or silent', async (t) => {
     );
   }
   await assert.rejects(getVersion(`http://127.0.0.1:${await silentPort(t)}`, 200), failsWith('timeout'));
+  const site = await serve(t, { '/json/version': 'Hello' });
+  await assert.rejects(
+    getVersion(site, timeoutMs), failsWith('browser_not_running', / did not answer like a browser: Hello$/),
+  );
+  // Nothing would tell that this is a password, once it is cut.
+  const start = 'x'.repeat(170);
+  const page = await serve(t, { '/json/list': `${start} http://ann:${'S3cret'.repeat(10)}@example.com/` });
+  await assert.rejects(listTargets(page, timeoutMs), failsWith('browser_not_running', / x+ http:\/\/example\.com\/$/));
 });
 
 test('an invalid address is refused as bad_usage', async () => {
@@ -450,9 +453,9 @@ test('launchChrome applies the backend, and kill stops the process and removes t
   });
   assert.match(result.value, /SwiftShader/);
 
-  assert.ok(isRunning(chrome.pid));
+  assert.ok(isAlive(chrome.pid));
   await Promise.all([chrome.kill(), chrome.kill()]);
-  assert.ok(!isRunning(chrome.pid));
+  assert.ok(!isAlive(chrome.pid));
   await profilesAreGone(profileRoot);
   await client.closed;
 });
@@ -498,15 +501,15 @@ test('a launch that runs out of time also closes the browser that the program ha
       const profileRoot = join(tempDir(t), 'profiles');
       const { started, launchers } = useLauncher(t, launcher);
       // The time is up when the browser has just been started, before its port is open.
-      const { now } = Date;
+      const { now } = performance;
       let isLate = false;
       replacePorts(t, (port) => {
         if (!isLate) throw new Error('not yet');
         return port;
       });
-      const clock = t.mock.method(Date, 'now', () => {
+      const clock = t.mock.method(performance, 'now', () => {
         isLate ||= started().length > 0 && (code === 'timeout' || launchers()[0]?.exitCode === 0);
-        return now() + (isLate ? 60_000 : 0);
+        return now.call(performance) + (isLate ? 60_000 : 0);
       });
       await launchFails({ chromePath, timeoutMs: 30_000, profileRoot }, failsWith(code));
       clock.mock.restore();
@@ -637,8 +640,8 @@ async function launchScript(t: TestContext, lines: string[], port = 1) {
   const chrome = await launchChrome({ chromePath, headless: true, backend: 'default', timeoutMs, profileRoot });
   cleanUp(t, () => chrome.kill());
   const helper = Number(readFileSync(join(profileRoot, 'helper'), 'utf8'));
-  cleanUp(t, () => { if (isRunning(helper)) process.kill(helper, 'SIGKILL'); });
-  assert.ok(isRunning(helper));
+  cleanUp(t, () => { if (isAlive(helper)) process.kill(helper, 'SIGKILL'); });
+  assert.ok(isAlive(helper));
   return { chrome, helper, profileRoot };
 }
 
@@ -658,7 +661,7 @@ test('after kill, a program that the browser leaves behind holds nothing of this
   const { chrome, helper } = await launchScript(t, [`'${process.execPath}' -e '${start}' > helper`]);
   assert.equal(pipes(), before + 1);
   await chrome.kill();
-  assert.ok(isRunning(helper));
+  assert.ok(isAlive(helper));
   for (const end = Date.now() + 5000; pipes() > before; await sleep(20)) assert.ok(Date.now() < end, 'a pipe is left');
 });
 
@@ -703,8 +706,7 @@ test('a page that crashes does not hand its memory to another program, which wou
   cleanUp(t, () => chrome.kill());
   assert.equal(filterOf('self'), before);
   await newTarget(chrome.base, 'about:blank', timeoutMs);
-  const { webSocketDebuggerUrl } = await getVersion(chrome.base, timeoutMs);
-  const browser = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  const browser = await connectToBrowser(chrome.base, timeoutMs);
   cleanUp(t, () => browser.close());
   type Info = { processInfo: { id: number; type: string }[] };
   const { processInfo } = await browser.send<Info>('SystemInfo.getProcessInfo');
@@ -782,7 +784,7 @@ test('sweepOrphanBrowsers keeps the profile of a browser that does not close, fo
   const profiles = readdirSync(profileRoot);
 
   assert.equal(await sweepOrphanBrowsers(profileRoot, 1000), 0);
-  assert.ok(isRunning(pid));
+  assert.ok(isAlive(pid));
   assert.deepEqual(readdirSync(profileRoot), profiles);
   assert.deepEqual(readdirSync(frozen), ['DevToolsActivePort']);
 

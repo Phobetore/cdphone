@@ -7,13 +7,15 @@ import { displayOf } from '../src/cdp/visibility.js';
 import { ToolError, withTimeout } from '../src/core/errors.js';
 import { cropPng, decodePng, pngSize } from '../src/core/png.js';
 import { launchChrome } from '../src/drivers/local-chrome.js';
-import { gestureSteps, PageSession, type Gesture } from '../src/pages/page-session.js';
+import { gestureSteps, type Gesture } from '../src/pages/gestures.js';
+import { PageSession } from '../src/pages/page-session.js';
 import { chromeOrSkip } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
 import { html, openPage, serve } from './helpers/page.js';
 import { png } from './helpers/png.js';
+import { until } from './helpers/system.js';
 
 // A slow computer can take more than 10 seconds to say that nothing answers at an address.
 const timeoutMs = 30_000;
@@ -100,11 +102,10 @@ test('navigate never sends a form again, whatever the way to the page that it ha
   };
   const send = async (action = '') => {
     await valueOf(`document.forms[0].action = "${action}"; document.forms[0].submit()`);
-    for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
+    await until(async () => {
       const title = await valueOf('document.readyState === "complete" && document.title').catch(() => undefined);
-      if (title === `POST ${methods.length}`) return;
-      assert.ok(Date.now() < deadline, 'the form was never answered');
-    }
+      return title === `POST ${methods.length}`;
+    }, 'the form is answered');
   };
   await go();
   await send();
@@ -341,9 +342,7 @@ test('evaluate that does not await leaves a promise at work in the page', async 
   assert.deepEqual(await page.evaluate('Promise.reject(new Error("later"))', once), { type: 'promise', value: null });
   assert.deepEqual(await page.evaluate('1 + 1', once), { type: 'number', value: 2 });
   assert.equal(await valueOf('typeof steps'), 'undefined');
-  for (const end = Date.now() + timeoutMs; await valueOf('window.steps') !== 2; await sleep(20)) {
-    assert.ok(Date.now() < end);
-  }
+  await until(async () => await valueOf('window.steps') === 2, 'the promises go on');
 });
 
 test('evaluate of a throwing expression → page_exception with message', async (t) => {
@@ -607,6 +606,21 @@ test('evaluate that ran out of time lets the page forget the object that comes l
   }
 });
 
+test('attach asks for all that it needs at once, without waiting for each answer', async (t) => {
+  const port = await fakeBrowser(t, (socket) => {
+    const waiting = new Map<string, number>();
+    socket.on('message', (data) => {
+      const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+      waiting.set(method, id);
+      if (!['Page.enable', 'Runtime.enable', 'Log.enable'].every((name) => waiting.has(name))) return;
+      for (const asked of waiting.values()) socket.send(JSON.stringify({ id: asked, result: {} }));
+      waiting.clear();
+    });
+  });
+  const page = await PageSession.attach(`ws://127.0.0.1:${port}`, { timeoutMs: 5000 });
+  await page.close();
+});
+
 test('evaluate that ran out of time ignores a late reply that makes no sense', async (t) => {
   const malformed = [{ result: {} }, { result: null }, {}];
   const late: object[] = [];
@@ -691,9 +705,7 @@ test('a property that never finishes computing does not outlive its session for 
 /** Nothing would start a drawing loop again once it has been stopped. */
 async function assertStillDrawing(valueOf: (expression: string) => Promise<unknown>, message: string) {
   const goal = await valueOf('framesDrawn') as number + 2;
-  for (const end = Date.now() + 5000; await valueOf('framesDrawn') as number < goal; await sleep(20)) {
-    assert.ok(Date.now() < end, `the drawing loop has stopped: ${message}`);
-  }
+  await until(async () => await valueOf('framesDrawn') as number >= goal, `the drawing goes on: ${message}`, 5000);
 }
 
 test('evaluate that runs out of time during the copy leaves the scripts of the page alone', async (t) => {
@@ -948,7 +960,7 @@ test('navigate starts the console again with the new page, while its numbers go 
 
   // An error of the browser takes the place of the page.
   await assert.rejects(page.navigate('http://127.0.0.1:1/', { timeoutMs }), failsWith('navigation_failed'));
-  for (const end = Date.now() + timeoutMs; texts().length > 0; await sleep(10)) assert.ok(Date.now() < end);
+  await until(() => texts().length === 0, 'the console starts again');
 });
 
 test('the console starts again whether the answer to the navigation comes before the new page or after', async (t) => {

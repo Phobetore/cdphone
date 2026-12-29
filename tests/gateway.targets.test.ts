@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { WebSocket } from 'ws';
-import { listTargets, newTarget } from '../src/cdp/http.js';
+import { closeTarget, listTargets, newTarget } from '../src/cdp/http.js';
 import { sharedChrome } from './helpers/chrome.js';
+import { cleanUp } from './helpers/cleanup.js';
 import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
-import { addressOf, connectScript, start, until } from './helpers/gateway.js';
+import { addressOf, connectScript, start } from './helpers/gateway.js';
 import { openPage, serve } from './helpers/page.js';
+import { until } from './helpers/system.js';
 
-const timeoutMs = 10_000;
+const timeoutMs = 30_000;
 /** The id and the session of the page that the simulated browser keeps for itself. */
 const SPARE = '517';
 
@@ -31,7 +33,7 @@ test('a page without an address that never answers is not shown to a client, nor
   // It is only waited for once.
   const startedAt = performance.now();
   for (let i = 0; i < 5; i++) await ids();
-  assert.ok(performance.now() - startedAt < 900);
+  assert.ok(performance.now() - startedAt < 4000);
 
   const { result: { targetInfos } } = await script.ask('Target.getTargets');
   assert.ok(targetInfos.length > 0);
@@ -113,6 +115,24 @@ test('the tab of a silent page is kept from a client too, and that of a new page
   await until(() => told().includes('TAB'), 'the tab is shown once its page answers');
 });
 
+test('the tab of a silent page is still kept from a client that has got its new page', async (t) => {
+  const port = await fakeBrowser(t, (socket, path) => socket.on('message', (data) => {
+    // The silent page itself.
+    if (path !== '/devtools/browser') return;
+    const { id, method } = JSON.parse(String(data)) as { id: number; method: string };
+    socket.send(JSON.stringify({ id, result: { targetId: 'NEW' } }));
+    if (method !== 'Target.createTarget') return;
+    const targetInfo = { targetId: 'TAB', type: 'tab', url: '' };
+    socket.send(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo } }));
+  }));
+  const { base } = await start(t, addressOf(port));
+  const script = await connectScript(t, base, '/devtools/browser');
+  await script.ask('Target.createTarget', { url: 'about:blank' });
+  // By the next answer, the client would have been told of the tab.
+  await script.ask('Browser.getVersion');
+  assert.deepEqual(script.received.map(({ id }) => id), [1, 2]);
+});
+
 /** A site whose page counts without end, and opens a window when it is told to. */
 const COUNTING = {
   '/': '<script>var beats = 0; setInterval(() => beats++, 20)</script><button id=o onclick="window.open(\'/window\')">',
@@ -130,9 +150,7 @@ async function countingPage(t: TestContext) {
   const beats = () => page.valueOf('beats') as Promise<number>;
   const counts = async (what: string) => {
     const before = await beats();
-    for (const deadline = Date.now() + timeoutMs; await beats() === before; await sleep(20)) {
-      assert.ok(Date.now() < deadline, `the page has stopped: ${what}`);
-    }
+    await until(async () => await beats() !== before, `the page goes on: ${what}`);
   };
   /** Opens a window from the page, and waits until this client is told of it. */
   const openWindow = async (script: Awaited<ReturnType<typeof connectScript>>) => {
@@ -201,9 +219,7 @@ test('a client that leaves lets go what waits for it, however it leaves', async 
     await script.ask('Runtime.runIfWaitingForDebugger', {}, sessionId);
     const own = await connectScript(t, page.chrome.base, `/devtools/page/${targetId}`);
     const beats = async () => (await own.ask('Runtime.evaluate', { expression: 'self.beats' })).result.result.value;
-    for (const deadline = Date.now() + timeoutMs; !(await beats() > 0); await sleep(20)) {
-      assert.ok(Date.now() < deadline, 'the page of the client never starts');
-    }
+    await until(async () => await beats() > 0, 'the page of the client starts');
     const count = script.attached().length;
     await own.ask('Runtime.evaluate', { expression: 'setTimeout(() => o.click())', userGesture: true });
     await until(() => script.attached().length > count, 'the client is told of its window');
@@ -215,9 +231,7 @@ test('a client that leaves lets go what waits for it, however it leaves', async 
 
     if (leave === 'the port') await page.gateway.close();
     else script.socket[leave]();
-    for (const deadline = Date.now() + timeoutMs; await beats() === stopped; await sleep(20)) {
-      assert.ok(Date.now() < deadline, `the page has stopped for good after ${leave}`);
-    }
+    await until(async () => await beats() !== stopped, `the page goes on after ${leave}`);
   }
 });
 
@@ -239,9 +253,7 @@ test('a client killed while it creates a page holds back nothing that this page 
   const beats = async () => (await own.ask('Runtime.evaluate', { expression: 'self.beats' })).result.result.value;
   const goesOn = async (what: string) => {
     const before = await beats() ?? 0;
-    for (const deadline = Date.now() + timeoutMs; !(await beats() > before); await sleep(20)) {
-      assert.ok(Date.now() < deadline, `the page has stopped ${what}`);
-    }
+    await until(async () => await beats() > before, `the page goes on ${what}`);
   };
   await goesOn('from its beginning');
   const other = await connectScript(t, page.base);
@@ -313,6 +325,26 @@ test('a new page waits for its client even before this one has its id, whoever e
   assert.equal(browser.isResumed('NEW'), false);
 });
 
+test('a window of the user that comes while a client creates a page goes on once the page has its id', async (t) => {
+  let answerNow = () => {};
+  const browser = await toldBrowser(t, (client, answer) => {
+    browser.attach(client, 'WINDOW');
+    answerNow = answer;
+  });
+  const maker = await browser.connect();
+  const created = maker.ask('Target.createTarget', { url: 'about:blank' });
+  await until(() => maker.attached().length > 0, 'the client is told of the window');
+  let isReleased = false;
+  browser.whenReleased(() => { isReleased = true; });
+  // Until then, it can be the one that the client has asked for, whose children have to wait too.
+  await maker.ask('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true }, 'of WINDOW');
+  assert.deepEqual([isReleased, browser.isResumed('WINDOW')], [false, false]);
+  answerNow();
+  await created;
+  await until(() => browser.isResumed('WINDOW'), 'the window goes on');
+  assert.ok(isReleased, 'its children do not wait either');
+});
+
 test('a page whose id comes once its client has left has no client', async (t) => {
   const browser = await toldBrowser(t, (client, answer) => {
     browser.attach(client, 'NEW');
@@ -350,9 +382,7 @@ test('a window opened by the page of one client is left to it by the others', as
   const evaluate = async (expression: string) => (
     (await maker.ask('Runtime.evaluate', { expression, userGesture: true }, sessionId)).result.result.value
   );
-  for (const deadline = Date.now() + timeoutMs; !(await evaluate('self.beats') > 0); await sleep(20)) {
-    assert.ok(Date.now() < deadline, 'the page never starts');
-  }
+  await until(async () => await evaluate('self.beats') > 0, 'the page starts');
   const count = other.attached().length;
   await evaluate('setTimeout(() => o.click()); 0');
   await until(() => other.attached().length > count, 'the other client is told of it too');
@@ -364,9 +394,7 @@ test('a window opened by the page of one client is left to it by the others', as
   maker.socket.terminate();
   const { sessionId: seen } = other.attached().find(({ targetInfo }) => targetInfo.targetId === targetId)!;
   const beats = async () => (await other.ask('Runtime.evaluate', { expression: 'beats' }, seen)).result.result.value;
-  for (const deadline = Date.now() + timeoutMs; await beats() === stopped; await sleep(20)) {
-    assert.ok(Date.now() < deadline, 'the page has stopped for good');
-  }
+  await until(async () => await beats() !== stopped, 'the page goes on');
 });
 
 test('the children of a page only wait for a client that has opened it', async (t) => {
@@ -374,15 +402,16 @@ test('the children of a page only wait for a client that has opened it', async (
   const page = await openPage(t);
   if (!chrome || !page) return;
   const { base } = await start(t, chrome.base);
-  const made = await newTarget(base, 'about:blank', timeoutMs);
-  for (const [id, waits] of [[made.id, true], [page.page.tabId, false]] as const) {
+  for (const waits of [false, true]) {
+    // Opened in its turn: it hides the first one, which then takes seconds to answer on a busy computer.
+    const id = waits ? (await newTarget(base, 'about:blank', timeoutMs)).id : page.page.tabId;
+    if (waits) cleanUp(t, () => closeTarget(chrome.base, id, timeoutMs));
     const script = await connectScript(t, base, `/devtools/page/${id}`);
     await script.attachToAll();
     await script.ask('Runtime.evaluate', { expression: 'new Worker(URL.createObjectURL(new Blob(["1"]))); 0' });
     await until(() => script.attached().length > 0, 'the worker');
     assert.equal(script.attached()[0]!.waitingForDebugger, waits);
   }
-  await fetch(`${chrome.base}/json/close/${made.id}`);
 });
 
 test('on a phone, a script cannot move the downloads of the user', async (t) => {

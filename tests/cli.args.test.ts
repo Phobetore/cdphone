@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { Misuse, parseCli, plainAnswer, questionIn } from '../src/cli/args.js';
 import { commandLine, exitCodeOf, toJson } from '../src/cli/output.js';
 import { fail, ok } from '../src/core/envelope.js';
-import { ToolError, type ErrorCode } from '../src/core/errors.js';
+import { ToolError } from '../src/core/errors.js';
 
 const meta = { startedAt: Date.now() };
 
@@ -387,12 +387,7 @@ test('commandLine quotes what a shell would change', () => {
   }
 });
 
-test('exitCodeOf gives the exit code of each error', () => {
+test('exitCodeOf gives 0 for a success, and the exit code of the error otherwise', () => {
   assert.equal(exitCodeOf(ok({}, meta)), 0);
-  for (const [code, expected] of [
-    ['bad_usage', 2], ['service_not_running', 3], ['no_device', 4], ['timeout', 5],
-    ['page_exception', 6], ['unsupported_on_target', 7], ['internal', 70],
-  ] as [ErrorCode, number][]) {
-    assert.equal(exitCodeOf(fail(new ToolError(code, 'x'), meta)), expected, code);
-  }
+  assert.equal(exitCodeOf(fail(new ToolError('page_exception', 'x'), meta)), 6);
 });

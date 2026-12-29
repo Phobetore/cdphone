@@ -8,6 +8,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 - [Targets](#targets)
 - [Files and the served directory](#files-and-the-served-directory)
 - [The page in use](#the-page-in-use)
+  - [The dialog boxes of the page](#the-dialog-boxes-of-the-page)
 - [Touch an element](#touch-an-element)
 - [Type a text](#type-a-text)
 - [What eval can return](#what-eval-can-return)
@@ -29,7 +30,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. Without it, the image goes in the directory `cdphone-out`, which you may want git to ignore. In a terminal with 24-bit colour, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. Use `--timeout` when another program reads them: if it stops, cdphone only notices it with the next message. |
 | `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
-| `type <text>` | Puts [a text](#type-a-text) in the field that has the focus. `--into <selector>` touches a field first. `--clear` replaces what the field holds, or only empties it when there is no text. `--file <path>` reads the text from a file, or from the standard input with `-`. |
+| `type <text>` | Puts [a text](#type-a-text) in the field that has the focus. `--into <css>` touches a field first. `--clear` replaces what the field holds, or only empties it when there is no text. `--file <path>` reads the text from a file, or from the standard input with `-`. |
 | `key <name>` | Presses a key of the page: `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown` or any character, alone or after `ctrl+`, `shift+`, `alt+` and `meta+`, as in `ctrl+a`. `--times <n>` repeats it. On a phone, `back`, `home-screen` and `recents` are the keys of Android, 100 times at most. One `back` closes the keyboard, or [a dialog box](#the-dialog-boxes-of-the-page) of the page, if one is open. Otherwise, it goes back in the browser. It is never sent to another application, even when the one before has closed the browser: the command then fails. |
 | `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. The image that `shot` takes on a phone has more: divide a place in it by `devicePixelRatio`. `tap` and `hold` also find [an element](#touch-an-element) with `--selector <css>` or `--text <words>`. A pinch goes from one distance between the fingers to another. Two gestures asked for at once are done one after the other. |
 
@@ -41,8 +42,8 @@ All commands take these options:
 
 `doctor` and the commands from `open` to `touch` also take `--target` or `-t`, which chooses the browser by its id, its
 alias, or the serial number or the name of its device. Those from `eval` to `touch` also take `--current-tab`, for
-[the tab that the browser shows](#the-page-in-use). From `open` to `touch`, all but `console` take `--dialogs accept`,
-which answers yes to [the questions of the page](#the-dialog-boxes-of-the-page).
+[the tab that the browser shows](#the-page-in-use). From `open` to `touch`, all but `console` take `--dialogs accept` or
+`--dialogs dismiss`, which answer yes or no to [the questions of the page](#the-dialog-boxes-of-the-page).
 
 After an update of cdphone, the next command stops the service of the other version, starts its own with the same
 options, and says so on the error output. The page in use then has to be opened again. When a program is connected to a
@@ -72,7 +73,8 @@ The serial number of a device is enough when it has only one browser: `-t R5CT12
 it has several, the command fails and lists them. A WebView is only used when you give its id.
 
 For a phone, a part of its name does too, or the beginning of its serial number, as long as no other phone has the same:
-`-t pixel`, or `-t pixel:brave` for one of its browsers.
+`-t pixel`, or `-t pixel:brave` for one of its browsers. The names of the browsers, which also go after a serial number,
+are `chrome`, `brave`, `samsung` and `edge`, or the package of another one.
 
 ## Files and the served directory
 
@@ -126,8 +128,9 @@ A WebView opens no tab: the commands use the page that the application shows, an
 
 A dialog box, such as that of `confirm()`, blocks its page until somebody answers it. cdphone does while a command works
 on the page: it closes an `alert`, lets a page be left, and answers no to `confirm` and `prompt`. A line on the error
-output gives the question. With `--dialogs accept`, it answers yes, and leaves the text that a `prompt` proposes. The
-console keeps them all.
+output gives the question. With `--dialogs accept`, it answers yes, and leaves the text that a `prompt` proposes.
+`--dialogs dismiss` answers no, as by default. It is of use with `--current-tab` on a phone, where nothing is answered
+otherwise. The console keeps them all.
 
 Many pages ask a moment after the click, once a request has ended. So with `--dialogs`, `touch`, `type` and `key` wait
 for a question for two seconds at most, and for another one for 0.4 seconds after each answer. A question that comes
@@ -221,10 +224,9 @@ The text is not written in the log of the service, but your shell keeps the comm
 `--file <path>`, or through a pipe with `--file -`. The end of the last line is left out.
 
 A text that starts with a dash goes last, after `--`, as in `cdphone type --into "#degrees" -- "-5"`. A shell can also
-change the text. Put it in a file, in UTF-8, if it has double quotes in
+change the text. Put it in a file, in UTF-8, if it has double quotes or goes through a pipe in
 [Windows PowerShell](troubleshooting.md#windows-powershell-changes-the-quotes-and-the-accents), or if it starts with a
-slash in [Git Bash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash). The pipe of Windows PowerShell also
-replaces the accents by question marks, unless you set `$OutputEncoding` first.
+slash in [Git Bash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash).
 
 ## What eval can return
 
@@ -246,9 +248,9 @@ $ cdphone eval "Array.from([1, NaN, Infinity], String)" -t local --json
 {"ok":true,"target":"local:default","durationMs":1,"data":{"type":"object","value":["1","NaN","Infinity"]}}
 ```
 
-Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
-single quotes, or use `--file`. Git Bash changes
-[what starts with a slash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash).
+A shell can change the code before cdphone gets it. Write its strings with single quotes, or use `--file`. See what
+[Windows PowerShell](troubleshooting.md#windows-powershell-changes-the-quotes-and-the-accents) and
+[Git Bash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash) do.
 
 ## In a terminal
 
@@ -275,7 +277,7 @@ $ cdphone eval "missing.thing" -t local --json
 |---|---|---|
 | 0 | Success | |
 | 2 | Wrong command, option or configuration | `bad_usage`, `config_invalid` |
-| 3 | The computer is not ready | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
+| 3 | The computer is not ready, or the result could not be written | `adb_not_found`, `chrome_not_found`, `service_not_running`, `port_in_use` |
 | 4 | The device or its browser cannot be used | `no_device`, `device_unauthorized`, `device_offline`, `device_locked`, `device_port_unavailable`, `browser_not_running`, `target_not_found`, `target_ambiguous` |
 | 5 | Out of time | `timeout` |
 | 6 | Error in the page | `page_exception`, `page_crashed`, `navigation_failed` |
@@ -291,8 +293,8 @@ A page that the server answers with an error, such as 404, has loaded all the sa
 
 ## What each command returns
 
-The commands that a script reads most answer like this. Before the two that read the console,
-the first message of the page had already been read, and the page had then written `low on memory`:
+The commands that a script reads most answer like this. In the last two, `--since` leaves out what was read before: the
+page has written `low on memory` after its first message.
 
 ```console
 $ cdphone devices --json

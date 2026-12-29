@@ -1,16 +1,14 @@
 import { hintFor, toToolError, ToolError } from '../core/errors.js';
-import { firstFreePort, LAST_PORT } from '../core/ports.js';
+import { firstFreePort } from '../core/ports.js';
+import { Queue } from '../core/queue.js';
 import { shellArgument } from '../core/shell.js';
+import { LAST_PORT } from '../core/values.js';
 import { browserFor, notOpen, slugForPackage } from '../drivers/browsers.js';
-import { isWebView } from '../drivers/names.js';
+import { isOn, isWebView, noTarget, slugIn } from '../drivers/names.js';
+import { isOnPhone, locked, nameAmong, unauthorized, unplugged } from '../drivers/phones.js';
 import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from '../drivers/types.js';
-import { withSerial } from './selector.js';
-
-export interface ListedTarget extends TargetDescriptor {
-  /** The port of this computer where the target answers like a local Chrome, or null as long as it has none. */
-  gatewayPort: number | null;
-  alias?: string;
-}
+import type { ListedTarget } from './answers.js';
+import { startedWithout, withSerial } from './selector.js';
 
 interface RegistryOptions {
   /** Target ids, by alias. */
@@ -55,7 +53,8 @@ export class Registry {
   /** What each phone found since the start is called, by serial number. */
   readonly #names = new Map<string, string>();
   #ports: Record<string, number>;
-  #turn: Promise<unknown> = Promise.resolve();
+  /** One port at a time, or two targets could get the same one. */
+  readonly #portTurns = new Queue();
 
   constructor(drivers: Driver[], private readonly opts: RegistryOptions) {
     this.#sources = drivers.map((driver) => ({ driver, result: NOTHING, failure: notScanned(driver), failures: 0 }));
@@ -70,11 +69,12 @@ export class Registry {
     await Promise.all(this.#sources.map((source) => this.#scan(source)));
   }
 
-  list(): { devices: DeviceStatus[]; targets: ListedTarget[] } {
+  /** The service adds the ports: one that was given to a target may not be open. */
+  list(): { devices: DeviceStatus[]; targets: Omit<ListedTarget, 'gatewayPort'>[] } {
     const aliases = Object.entries(this.opts.aliases);
     const targets = this.#targets().map((target) => {
       const [alias] = aliases.find(([, id]) => id === target.id) ?? [];
-      return { ...target, gatewayPort: this.#ports[target.id] ?? null, ...(alias !== undefined && { alias }) };
+      return { ...target, ...(alias !== undefined && { alias }) };
     });
     return { devices: this.#devices(), targets };
   }
@@ -125,11 +125,11 @@ export class Registry {
       return phone && hasNone(phone) ? { serial: phone.serial, label: phone.label } : undefined;
     }
     const id = this.#idFor(selector);
-    const phone = phones.find(({ serial }) => id === serial || id.startsWith(`${serial}:`));
+    const phone = phones.find(({ serial }) => isOn(id, serial));
     if (!phone) return undefined;
     const { serial, label } = phone;
     if (id === serial) return hasNone(phone) ? { serial, label } : undefined;
-    const slug = id.slice(serial.length + 1);
+    const slug = slugIn(id, serial);
     if (browserFor(slug)) return { serial, label, slug };
     if (isWebView(id)) return undefined;
     throw new ToolError('target_not_found', `cdphone knows no browser called "${slug}"`, {
@@ -137,11 +137,9 @@ export class Registry {
     });
   }
 
-  /** What to call a phone in a sentence, even once it is gone. Two phones can have the same name. */
+  /** What to call a phone in a sentence, even once it is gone. */
   nameOf(serial: string): string {
-    const name = this.#names.get(serial) ?? serial;
-    const isShared = [...this.#names.values()].filter((other) => other === name).length > 1;
-    return isShared && name !== serial ? `${name} (${serial})` : name;
+    return nameAmong(this.#names, serial);
   }
 
   /** Opens it. The scans that follow find its target once it is ready. */
@@ -153,10 +151,10 @@ export class Registry {
     try {
       return await source.driver.openBrowser(serial, slug);
     } catch (e) {
-      const { code, message, hint } = toToolError(e);
+      const error = toToolError(e);
       const inApplications = this.#targets().filter((target) => target.serial === serial && isWebView(target.id));
-      if (code !== 'browser_not_running' || inApplications.length === 0) throw e;
-      throw new ToolError(code, message, { hint: `${hint} ${useApplication(inApplications.map(({ id }) => id))}` });
+      if (error.code !== 'browser_not_running' || inApplications.length === 0) throw e;
+      throw error.with({ hint: `${error.hint} ${useApplication(inApplications.map(({ id }) => id))}` });
     }
   }
 
@@ -172,10 +170,7 @@ export class Registry {
    * first ones are for the browsers of the phones, even when none is there yet.
    */
   portFor(id: string): Promise<number> {
-    // One at a time, or two targets could get the same port.
-    const port = this.#turn.then(() => this.#givePort(id));
-    this.#turn = port.catch(() => {});
-    return port;
+    return this.#portTurns.add(() => this.#givePort(id));
   }
 
   async #givePort(id: string): Promise<number> {
@@ -260,7 +255,7 @@ export class Registry {
       const problem = this.#problemOf(device);
       if (problem.code !== 'adb_not_found') throw problem;
       // Whoever has no adb may well have no phone either.
-      throw new ToolError(problem.code, problem.message, { hint: problem.hint + this.#adviceForPc });
+      throw problem.with({ hint: problem.hint + this.#adviceForPc });
     }
     const lost = [...this.#seen.values()].findLast(isOnPhone);
     if (lost) throw this.disconnected(lost.serial);
@@ -304,9 +299,9 @@ export class Registry {
     const target = targets.find((found) => found.id === id) ?? this.#browserOf(id);
     if (target) return target;
 
-    const device = this.#devices().find(({ serial }) => id === serial || id.startsWith(`${serial}:`));
+    const device = this.#devices().find(({ serial }) => isOn(id, serial));
     if (device) {
-      const slug = id.slice(device.serial.length + 1);
+      const slug = slugIn(id, device.serial);
       const canOpen = isOnPhone(device) && browserFor(slug) !== undefined && this.#isClosedOn(device);
       // A computer that is ready has an error when only some of its browsers could start.
       if (!canOpen && (device.state !== 'ready' || device.error)) throw this.#problemOf(device);
@@ -320,10 +315,10 @@ export class Registry {
     } else if (!device) {
       const failure = this.#sources.find((source) => source.failure && source.driver.name !== 'local')?.failure;
       if (failure) throw failure;
-      const gone = [...this.#names.keys()].find((serial) => id === serial || id.startsWith(`${serial}:`));
+      const gone = [...this.#names.keys()].find((serial) => isOn(id, serial));
       if (gone !== undefined) throw this.disconnected(gone);
     }
-    throw new ToolError('target_not_found', `There is no target "${id}"`, {
+    throw new ToolError('target_not_found', noTarget(id), {
       details: { known: targets.map((found) => found.id) },
     });
   }
@@ -338,26 +333,24 @@ export class Registry {
 
   /** What to say of a phone that is gone. */
   disconnected(serial: string): ToolError {
-    const message = `The phone ${this.nameOf(serial)} is no longer connected`;
-    return new ToolError('device_offline', message, { retryable: true, target: serial });
+    return unplugged(serial, this.nameOf(serial));
   }
 
   #problemOf({ serial, driver, state, hint, error }: DeviceStatus): ToolError {
     if (error) {
       // Only a phone has a serial number: this computer, and what stands for the phones when adb cannot list them,
       // have the name of their driver instead.
-      const target = serial === driver ? undefined : serial;
-      return new ToolError(error.code, error.message, { ...error, target });
+      return ToolError.from(error).with({ target: serial === driver ? undefined : serial });
     }
-    const phone = `The phone ${this.nameOf(serial)}`;
+    const name = this.nameOf(serial);
     const about = { hint, target: serial };
     switch (state) {
       case 'unauthorized':
-        return new ToolError('device_unauthorized', `${phone} has not authorized this computer`, about);
+        return unauthorized(serial, name, hint);
       case 'locked':
-        return new ToolError('device_locked', `${phone} is locked`, about);
+        return locked(serial, name, hint);
       case 'offline':
-        return new ToolError('device_offline', `${phone} is offline`, { ...about, retryable: true });
+        return new ToolError('device_offline', `The phone ${name} is offline`, { ...about, retryable: true });
       default:
         return new ToolError('browser_not_running', this.#withoutBrowser(serial), about);
     }
@@ -388,8 +381,8 @@ export class Registry {
     const device = this.#devices().find((found) => found.serial === serial);
     if (target && device?.error) {
       // Another browser of this computer may start later, and the same command would then have to choose.
-      const { code, message, hint } = device.error;
-      throw new ToolError(code, message, { hint: `${hint} Or choose the one that is ready: "-t ${target.id}".` });
+      const { error } = device;
+      throw ToolError.from(error).with({ hint: `${error.hint} Or choose the one that is ready: "-t ${target.id}".` });
     }
     return target;
   }
@@ -414,10 +407,6 @@ function useApplication(ids: string[]): string {
   return `To use the page of an application instead, pass ${options.join(' or ')}.`;
 }
 
-function isOnPhone({ driver }: { driver: Driver['name'] }): boolean {
-  return driver !== 'local';
-}
-
 function notScanned({ name }: Driver): ToolError {
   const what = name === 'local' ? 'The browser of this computer has' : 'The phones have';
   return new ToolError('timeout', `${what} not answered yet`, {
@@ -425,13 +414,3 @@ function notScanned({ name }: Driver): ToolError {
     retryable: true,
   });
 }
-
-/** What to say when the service does not look at these devices at all. */
-export function startedWithout(name: Driver['name']): { message: string; hint: string } {
-  return {
-    message: `The service was started without ${name === 'local' ? 'the browser of this computer' : 'the phones'}`,
-    hint: `Run "cdphone down", then "cdphone up" without --no-${name}. If this goes on, set ${name}.enabled to true in `
-      + 'cdphone.config.json.',
-  };
-}
-

@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { withTimeout } from '../../src/core/errors.js';
+import { isAlive } from '../../src/core/state.js';
 import { chromeOrSkip, firstTabs } from './chrome.js';
 import { cleanUp } from './cleanup.js';
 import { serve } from './page.js';
-import { isRunning, stopsWithin } from './system.js';
+import { stopsWithin } from './system.js';
 
 test('firstTabs waits for a browser that has just started to have a tab', async (t) => {
   const page = { id: 'page', type: 'page' };
@@ -30,7 +31,7 @@ test('an interrupted test file stops its browser', {
   });
   cleanUp(t, () => child.kill('SIGKILL'));
   const [pid] = await withTimeout(once(child, 'message'), 60_000, 'The launch of the browser') as [number];
-  cleanUp(t, () => { if (isRunning(pid)) process.kill(pid, 'SIGKILL'); });
+  cleanUp(t, () => { if (isAlive(pid)) process.kill(pid, 'SIGKILL'); });
   child.kill('SIGINT');
   assert.ok(await stopsWithin(pid, 30_000));
 });

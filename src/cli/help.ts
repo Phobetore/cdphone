@@ -99,7 +99,7 @@ const OPTIONS: Record<KnownOption, Meaning> = {
   target: [
     '-t, --target <browser>',
     'The browser to use, as "cdphone devices" names it, or a part of the name of its phone. local is this computer. '
-      + 'Not needed when a single phone is connected, with a single browser ready.',
+      + 'Not needed with CDPHONE_TARGET, or with a single phone and a single browser ready.',
   ],
   'current-tab': [
     '--current-tab',
@@ -107,7 +107,8 @@ const OPTIONS: Record<KnownOption, Meaning> = {
   ],
   dialogs: [
     '--dialogs accept|dismiss',
-    'What to answer to the questions of the page: yes with accept, no by default.',
+    'What to answer to the questions of the page: yes with accept, no with dismiss. No by default, except with '
+      + '--current-tab on a phone, where they wait for you.',
   ],
   serve: ['--serve <dir>', 'A directory whose files the browsers can load, from http://localhost:4780/ by default.'],
   foreground: ['--foreground', 'Keep the service in this terminal, until Ctrl+C.'],
@@ -130,7 +131,7 @@ const OPTIONS: Record<KnownOption, Meaning> = {
     'Touch the element that shows these whole words, whatever their capitals. If there are several, the only button or '
       + 'link among them.',
   ],
-  into: ['--into <selector>', 'Touch the field that matches this CSS selector first.'],
+  into: ['--into <css>', 'Touch the field that matches this CSS selector first.'],
   clear: ['--clear', 'Remove what the field holds first. Without any text, only do this.'],
   times: ['--times <n>', 'How many times to press the key.'],
   timeout: ['--timeout <duration>', 'How long to wait at most: 500 for milliseconds, 30s or 2m.'],

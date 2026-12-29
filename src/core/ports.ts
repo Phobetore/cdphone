@@ -4,24 +4,28 @@ import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { ToolError } from './errors.js';
+import { LAST_PORT } from './values.js';
 
 const HOST = '127.0.0.1';
-export const LAST_PORT = 65_535;
 const PROBE_LIMIT_MS = 1000;
 const TABLE_LIMIT_MS = 5000;
 
-/** The addresses of "localhost" where a program answers on this port. */
-export async function answeringHosts(port: number): Promise<string[]> {
-  const hosts = [HOST, '::1'];
-  const answers = await Promise.all(hosts.map((host) => new Promise<boolean>((done) => {
+export function answers(host: string, port: number): Promise<boolean> {
+  return new Promise((done) => {
     const socket = connect({ host, port, timeout: PROBE_LIMIT_MS });
     const settle = (answered: boolean) => () => {
       socket.destroy();
       done(answered);
     };
     socket.on('connect', settle(true)).on('error', settle(false)).on('timeout', settle(false));
-  })));
-  return hosts.filter((_, i) => answers[i]);
+  });
+}
+
+/** The addresses of "localhost" where a program answers on this port. */
+export async function answeringHosts(port: number): Promise<string[]> {
+  const hosts = [HOST, '::1'];
+  const areTaken = await Promise.all(hosts.map((host) => answers(host, port)));
+  return hosts.filter((_, i) => areTaken[i]);
 }
 
 /**

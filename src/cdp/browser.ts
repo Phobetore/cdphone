@@ -1,8 +1,7 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { withTimeout } from '../core/errors.js';
 import { CdpClient } from './client.js';
-import { closeTarget, getVersion, listTargets, newTarget, type CdpTargetInfo } from './http.js';
+import { closeTarget, getVersion, listTargets, newTarget, socketAt, type CdpTargetInfo } from './http.js';
 
 const POLL_MS = 50;
 /** How long a tab can still come, and be closed, after the time allowed to open it. */
@@ -14,7 +13,7 @@ export async function connectToBrowser(base: string, timeoutMs: number): Promise
   const budget = new Budget('Connecting to the browser', timeoutMs);
   const { webSocketDebuggerUrl } = await getVersion(base, budget.left);
   // Older versions of Chrome do not give it.
-  const url = webSocketDebuggerUrl ?? `${base.replace('http', 'ws')}/devtools/browser`;
+  const url = webSocketDebuggerUrl ?? socketAt(base, '/devtools/browser');
   return CdpClient.connect(url, { timeoutMs: budget.left });
 }
 
@@ -45,7 +44,7 @@ export async function createTab(base: string, url: string, timeoutMs: number): P
         void browser.close();
         return tab;
       }
-      await sleep(Math.min(POLL_MS, budget.left));
+      await budget.pause(POLL_MS);
     }
   } catch (e) {
     void withTimeout(opening, LATE_LIMIT_MS, budget.step)

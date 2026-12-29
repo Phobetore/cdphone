@@ -8,9 +8,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ToolError } from '../src/core/errors.js';
 import {
-  clearState, readPorts, readScreenSettings, readState, readTabs, stateDir, writePorts, writeScreenSettings, writeState,
-  writeTabs,
-  type State,
+  clearState, PHONE_RECORDS, readState, savedPorts, savedTabs, stateDir, writeState, type State,
 } from '../src/core/state.js';
 import { failsWith } from './helpers/errors.js';
 import { holdFile, windowsOnly } from './helpers/system.js';
@@ -87,12 +85,12 @@ test('readState returns null on corrupt file', async () => {
 
 test('ports book round-trips and survives clearState', async () => {
   const ports = { 'R5CT1234:chrome': 9222, 'local:default': 9223 };
-  await writePorts(ports);
+  await savedPorts.write(ports);
   await writeState(alive);
   await clearState();
   assert.equal(await readState(), null);
   assert.equal(existsSync(join(home, 'state.json')), false);
-  assert.deepEqual(await readPorts(), ports);
+  assert.deepEqual(await savedPorts.read(), ports);
 });
 
 test('clearState succeeds when there is nothing to clear', async () => {
@@ -100,33 +98,34 @@ test('clearState succeeds when there is nothing to clear', async () => {
   assert.equal(existsSync(home), false);
 });
 
-test('readTabs ignores what is not a tab', async () => {
-  assert.deepEqual(await readTabs(), {});
+test('savedTabs ignores what is not a tab', async () => {
+  assert.deepEqual(await savedTabs.read(), {});
   const tabs = { 'A:chrome': { id: '12', digest: 'ab' } };
   writeRaw('tabs.json', JSON.stringify({ ...tabs, b: null, c: '12', d: { id: 12, digest: 'ab' }, e: { id: '12' } }));
-  assert.deepEqual(await readTabs(), tabs);
-  await writeTabs({});
-  assert.deepEqual(await readTabs(), {});
+  assert.deepEqual(await savedTabs.read(), tabs);
+  await savedTabs.write({});
+  assert.deepEqual(await savedTabs.read(), {});
 });
 
-test('readPorts ignores what is not a port', async () => {
-  assert.deepEqual(await readPorts(), {});
+test('savedPorts ignores what is not a port', async () => {
+  assert.deepEqual(await savedPorts.read(), {});
   for (const text of ['', '{"a": 92', 'null', '[9222]']) {
     writeRaw('ports.json', text);
-    assert.deepEqual(await readPorts(), {}, text);
+    assert.deepEqual(await savedPorts.read(), {}, text);
   }
   writeRaw('ports.json', '{ "a": 9222, "b": "9223", "c": 0, "d": 70000, "e": null }');
-  assert.deepEqual(await readPorts(), { a: 9222 });
+  assert.deepEqual(await savedPorts.read(), { a: 9222 });
 });
 
 test('the screen settings of the phones are kept in device-settings.json', async () => {
-  assert.deepEqual(await readScreenSettings(), {});
-  await writeScreenSettings({ a1b2: '0', c3d4: 'null' });
+  const { savedSettings } = PHONE_RECORDS;
+  assert.deepEqual(await savedSettings.read(), {});
+  await savedSettings.write({ a1b2: '0', c3d4: 'null' });
   assert.ok(existsSync(join(home, 'device-settings.json')));
-  assert.deepEqual(await readScreenSettings(), { a1b2: '0', c3d4: 'null' });
+  assert.deepEqual(await savedSettings.read(), { a1b2: '0', c3d4: 'null' });
   for (const [content, kept] of [['{"a": 3, "b": "7"}', { b: '7' }], ['[]', {}], ['null', {}], ['{', {}]] as const) {
     writeRaw('device-settings.json', content);
-    assert.deepEqual(await readScreenSettings(), kept, content);
+    assert.deepEqual(await savedSettings.read(), kept, content);
   }
 });
 
@@ -166,8 +165,8 @@ test('a directory that cannot be written to is reported with its name and CDPHON
 });
 
 test('simultaneous writes do not collide', async () => {
-  await Promise.all(Array.from({ length: 20 }, (_, i) => writePorts({ a: 9222 + i })));
-  const { a } = await readPorts();
+  await Promise.all(Array.from({ length: 20 }, (_, i) => savedPorts.write({ a: 9222 + i })));
+  const { a } = await savedPorts.read();
   assert.ok(a !== undefined && a >= 9222 && a < 9242);
   assert.deepEqual(readdirSync(home), ['ports.json']);
 });

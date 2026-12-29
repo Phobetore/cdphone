@@ -1,4 +1,4 @@
-import type { ConsoleEntry } from '../../pages/page-session.js';
+import type { ConsoleEntry } from '../../pages/console.js';
 import type { Style } from '../ui/style.js';
 import { cutMiddle, onOneLine, printable, widthOf, wrap } from '../ui/text.js';
 import { timeOf } from './values.js';

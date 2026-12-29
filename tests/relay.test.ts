@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { text } from 'node:stream/consumers';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { withTimeout } from '../src/core/errors.js';
 import { isTaken } from '../src/core/ports.js';
 import { startRelay } from '../src/serve/relay.js';
@@ -48,6 +51,22 @@ test('a relay reaches a server on either address of localhost, even one that has
     assert.equal(String(await say(relay.port, 'hello')), `${host}: hello`);
     await new Promise((resolve) => { server.close(resolve); });
   }
+});
+
+test('a relay loses nothing of what a client has said and ended before the server is reached', async (t) => {
+  const { port } = await listen(t, '127.0.0.1', 0, answerAs('server'));
+  const relay = await relayTo(t, port);
+  const client = spawn(process.execPath, ['-e', `
+    const socket = require('node:net').connect({ port: ${relay.port}, host: '127.0.0.1', allowHalfOpen: true });
+    socket.end('hello');
+    socket.pipe(process.stdout);
+  `], { stdio: ['ignore', 'pipe', 'inherit'] });
+  cleanUp(t, () => client.kill());
+  const answer = text(client.stdout);
+  await sleep(5);
+  // Meanwhile, the client connects and says everything: the relay then finds it all at once.
+  for (const end = performance.now() + 600; performance.now() < end;);
+  assert.equal(await withTimeout(answer, timeoutMs, 'The answer'), 'server: hello');
 });
 
 test('without a server, a relay ends the connection, and reaches the server that comes later', async (t) => {

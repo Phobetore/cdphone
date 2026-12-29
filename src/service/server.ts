@@ -1,27 +1,34 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, findAdb, realExec, withoutAdb, type Exec } from '../adb/adb.js';
 import { serverAddress, type ServerAddress } from '../adb/server.js';
 import type { Config } from '../core/config.js';
 import { fail, ok, type Ok } from '../core/envelope.js';
-import { hintFor, LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { hintFor, LESS_DATA, settlesWithin, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { createServer } from '../core/http.js';
 import { listenOnLocalhost } from '../core/ports.js';
+import { Queue } from '../core/queue.js';
 import {
-  clearState, PHONE_RECORDS, readPorts, readState, readTabs, stateDir, writePorts, writeState, writeTabs, type KnownTab,
+  clearState, PHONE_RECORDS, readState, savedPorts, savedTabs, stateDir, writeState, type KnownTab,
 } from '../core/state.js';
+import { excerptOf } from '../core/text.js';
+import { isObject } from '../core/values.js';
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
 import { createLocalDriver, START_LIMIT_MS } from '../drivers/local.js';
-import type { DeviceStatus, Driver } from '../drivers/types.js';
+import type { Driver } from '../drivers/types.js';
 import { startGateway, type Gateway } from '../gateway/gateway.js';
 import { startRelay, type Relay } from '../serve/relay.js';
 import { startStaticServer, type StaticServer } from '../serve/static.js';
+import type { Answers, ListedTarget, ServiceStatus } from './answers.js';
+import type { Body, ToServe } from './body.js';
 import { STOPPING } from './client.js';
-import { createTargetCommands, type Body, type Call, type Command, type ToServe } from './commands.js';
+import { createTargetCommands, type Command } from './commands.js';
 import { CurrentPage } from './current-page.js';
-import { Registry, type ListedTarget } from './registry.js';
+import type { Call } from './on-target.js';
+import { Registry } from './registry.js';
 
 export interface RunningService {
   controlPort: number;
@@ -30,23 +37,6 @@ export interface RunningService {
   stopped: Promise<void>;
   /** Never rejects: what went wrong is in the log. */
   stop(): Promise<void>;
-}
-
-/** What the command "status" gives. */
-export interface ServiceStatus {
-  version: string;
-  pid: number;
-  startedAt: string;
-  controlPort: number;
-  /** "isImplicit" is set when the directory is only that of a file to open. What is hidden in it is then refused. */
-  serve: { dir: string; port: number; isImplicit?: true } | null;
-  /** What it looks at, even when it finds nothing there. */
-  drivers: Driver['name'][];
-  targets: ListedTarget[];
-  /** As the last scan has found them. Only given to a client that asks for them. */
-  devices?: DeviceStatus[];
-  /** Why no command can use the target that the client has given as its usual one, if so. */
-  usualProblem?: string;
 }
 
 interface ServiceOptions {
@@ -83,7 +73,7 @@ export async function startService(opts: ServiceOptions): Promise<RunningService
   const { dir, ...how } = config.serve;
   const files = dir === null ? undefined : await startStaticServer({ root: dir, ...how });
   const drivers = opts.drivers ?? createDrivers(opts, files ? [files.port] : []);
-  const service = new Service({ ...opts, drivers }, files, await readPorts(), await readTabs());
+  const service = new Service({ ...opts, drivers }, files, await savedPorts.read(), await savedTabs.read());
   try {
     await service.start();
   } catch (e) {
@@ -140,9 +130,9 @@ class Service implements RunningService {
   readonly #relays = new Map<number, Promise<Relay>>();
   readonly #ending = new AbortController();
   #files: StaticServer | undefined;
-  #serving: Promise<unknown> = Promise.resolve();
-  #savingTabs: Promise<void> = Promise.resolve();
-  #reconciling: Promise<void> = Promise.resolve();
+  readonly #serving = new Queue();
+  readonly #savingTabs = new Queue();
+  readonly #reconciling = new Queue();
   #release: Promise<string[]> | undefined;
   #closing: Promise<void> | undefined;
   #noteStopped = () => {};
@@ -161,10 +151,10 @@ class Service implements RunningService {
       aliases: config.aliases,
       basePort: config.gateway.basePort,
       ports,
-      savePorts: writePorts,
+      savePorts: savedPorts.write,
     });
     const listTargets = () => this.#listTargets();
-    const commands: Record<string, Command> = {
+    const commands: { [C in keyof Answers]: Command<C> } = {
       ...createTargetCommands({
         config,
         cwd,
@@ -180,7 +170,7 @@ class Service implements RunningService {
         isStopping: () => this.#isStopping,
         log,
       }),
-      status: async ({ devices, usual }): Promise<ServiceStatus> => ({
+      status: async ({ devices, usual }) => ({
         version,
         pid: process.pid,
         startedAt: this.#startedAt,
@@ -228,9 +218,8 @@ class Service implements RunningService {
   /** Never rejects. What a device says after the limit is taken into account the next time. */
   async #refresh(limitMs: number): Promise<void> {
     if (this.#isStopping) return;
-    await withTimeout(this.#registry.refresh(), limitMs, 'The scan').catch(() => {});
-    this.#reconciling = this.#reconciling.then(() => this.#reconcile());
-    await this.#reconciling;
+    await settlesWithin(this.#registry.refresh(), limitMs);
+    await this.#reconciling.add(() => this.#reconcile());
   }
 
   /** Opens a gateway for each target found, and closes what belongs to the targets that are gone. Never rejects. */
@@ -271,10 +260,12 @@ class Service implements RunningService {
   }
 
   #listTargets(): ListedTarget[] {
-    return this.#registry.list().targets.map((target) => (
+    return this.#registry.list().targets.map(({ alias, ...target }) => ({
+      ...target,
       // The port given to a target does not lead to it as long as another program uses it.
-      { ...target, gatewayPort: this.#gateways.get(target.id)?.port ?? null }
-    ));
+      gatewayPort: this.#gateways.get(target.id)?.port ?? null,
+      ...(alias !== undefined && { alias }),
+    }));
   }
 
   get #served(): ServiceStatus['serve'] {
@@ -286,7 +277,7 @@ class Service implements RunningService {
   /** Never replaces what is served: a page may still be loading files from there. */
   #serve(wanted: ToServe | undefined, call: Call): Promise<StaticServer | undefined> {
     // One at a time: two commands can each bring a directory.
-    const files = this.#serving.then(async () => {
+    return this.#serving.add(async () => {
       if (this.#files || !wanted) return this.#files;
       if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
       const { dir, ...how } = wanted;
@@ -295,12 +286,10 @@ class Service implements RunningService {
       const { root, port } = started;
       this.opts.log(`${root} is served at http://localhost:${port}/`);
       call.note(`The service now serves ${root}, until "cdphone down".`);
-      const opened = Promise.all(this.opts.drivers.map((driver) => driver.reverse?.(port)));
-      await withTimeout(opened, REFRESH_LIMIT_MS, 'Opening the port on the phones').catch(() => {});
+      // This makes every phone open the port, even those that come later. "open" only waits for its own.
+      for (const driver of this.opts.drivers) driver.reverse?.(port).catch(() => {});
       return started;
     });
-    this.#serving = files.catch(() => {});
-    return files;
   }
 
   async #openConfiguredPorts(): Promise<void> {
@@ -338,7 +327,7 @@ class Service implements RunningService {
   #saveTab(id: string, tab: KnownTab): void {
     if (this.tabs[id]?.id === tab.id && this.tabs[id].digest === tab.digest) return;
     this.tabs[id] = tab;
-    this.#savingTabs = this.#savingTabs.then(() => writeTabs(this.tabs)).catch((e: unknown) => {
+    this.#savingTabs.add(() => savedTabs.write(this.tabs)).catch((e: unknown) => {
       this.opts.log(`${id}: the next service will not find its tab again: ${toToolError(e).message}`);
     });
   }
@@ -363,13 +352,13 @@ class Service implements RunningService {
       }
     };
     this.#ending.abort();
-    await this.#reconciling;
+    await this.#reconciling.idle;
     // Their pages can have changed address by themselves since they were opened.
     await Promise.all([...this.#pages.values()].map((page) => page.remember()));
     await Promise.all([...this.#pages.values()].map((page) => page.release()));
-    await this.#savingTabs;
+    await this.#savingTabs.idle;
     await Promise.all([...this.#gateways.values()].map((gateway) => gateway.close()));
-    await this.#serving;
+    await this.#serving.idle;
     await this.#files?.close();
     await Promise.allSettled([...this.#relays.values()].map(async (relay) => (await relay).close()));
     await Promise.all(this.opts.drivers.map((driver) => attempt(() => (
@@ -385,7 +374,7 @@ class Service implements RunningService {
   async #close(): Promise<void> {
     await this.#releaseAll();
     const closed = new Promise<void>((resolve) => { this.#server.close(() => resolve()); });
-    await withTimeout(closed, CLOSE_LIMIT_MS, 'Closing the connections').catch(() => {});
+    await settlesWithin(closed, CLOSE_LIMIT_MS);
     this.#server.closeAllConnections();
     await closed;
     this.#noteStopped();
@@ -411,7 +400,7 @@ class Service implements RunningService {
       const { url = '', method } = req;
       const [, name = ''] = /^\/v1\/(\w+)$/.exec(url) ?? [];
       const command = this.#commands.get(name);
-      if (!command) throw new Refusal(404, `There is no command at ${url.slice(0, 200)}`);
+      if (!command) throw new Refusal(404, `There is no command at ${excerptOf(url)}`);
       if (method !== 'POST') throw new Refusal(405, 'A command must be sent with the method POST');
       const body = await readBody(req);
       // The service ends once this answer is sent, or its client gone.
@@ -478,6 +467,6 @@ async function readBody(req: IncomingMessage): Promise<Body> {
     // The reason that Node gives quotes a part of it, which can be a text to type.
     throw new Refusal(400, 'The command is not valid JSON');
   }
-  if (typeof body === 'object' && body !== null && !Array.isArray(body)) return body as Body;
+  if (isObject(body)) return body;
   throw new Refusal(400, 'The command must be a JSON object');
 }

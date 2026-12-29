@@ -683,7 +683,7 @@ test('a tab behind another one is not a browser behind another application', asy
 });
 
 test('a command that hides the tab of a script says so once, and only then', async (t) => {
-  const { ask, browser, call, script, show, targets } = await phoneToLeave(t);
+  const { ask, browser, call, script, targets } = await phoneToLeave(t);
   await call('open', { url, timeoutMs });
   const { connect, page } = await script();
   const client = await connect('browser');

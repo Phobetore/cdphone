@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isObject } from '../core/values.js';
 import type { Limits, PageSession } from '../pages/page-session.js';
 import type { LoadedTrial, ParamSpec, TrialMeta, TrialResult } from './types.js';
 
@@ -36,9 +37,6 @@ const READ_EXPORTS = `
 `;
 
 interface Exports { meta?: unknown; runType?: string; problem?: string }
-
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 const accepts: Record<ParamSpec['type'], (value: unknown) => boolean> = {
   string: (v) => typeof v === 'string',

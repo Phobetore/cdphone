@@ -63,25 +63,22 @@ export async function findInstalled(
 /** Whether Firefox is installed on a phone and not disabled. cdphone only says so: it has another protocol. */
 export async function hasFirefox(adb: Adb, serial: string): Promise<boolean> {
   const found = await listPackages(adb, serial, 'org.mozilla');
-  return ['firefox', 'firefox_beta', 'fenix'].some((name) => found?.includes(`org.mozilla.${name}`));
+  return ['firefox', 'firefox_beta', 'fenix'].some((name) => found.includes(`org.mozilla.${name}`));
 }
 
-/** Whether "open" can open a browser on a phone. True when the phone does not tell. */
+/** Whether "open" can open a browser on a phone. */
 export async function hasBrowser(adb: Adb, serial: string): Promise<boolean> {
   const found = await listPackages(adb, serial);
-  return !found || BROWSERS.some((browser) => found.includes(browser.package));
+  return BROWSERS.some((browser) => found.includes(browser.package));
 }
 
-/** The applications that are installed and not disabled, all of them or those whose package has this text. */
-async function listPackages(adb: Adb, serial: string, text?: string): Promise<string[] | undefined> {
-  try {
-    const list = await adb.shell(serial, ['cmd package list packages -e', ...text ? [text] : []].join(' '));
-    return [...list.matchAll(/^package:([\w.]+)\r?$/gm)].map(([, pkg]) => pkg!);
-  } catch (e) {
-    // The oldest versions of Android do not have this command either.
-    if (toToolError(e).code === 'internal') return undefined;
-    throw e;
-  }
+/**
+ * The applications that are installed and not disabled, all of them or those whose package has this text. Rejects on
+ * the oldest versions of Android, which do not have this command.
+ */
+async function listPackages(adb: Adb, serial: string, text?: string): Promise<string[]> {
+  const list = await adb.shell(serial, ['cmd package list packages -e', ...text ? [text] : []].join(' '));
+  return [...list.matchAll(/^package:([\w.]+)\r?$/gm)].map(([, pkg]) => pkg!);
 }
 
 /** What opens an application, or brings it back to the front, as its icon does. */

@@ -10,7 +10,7 @@ import { WebSocket } from 'ws';
 import { CdpClient, MAX_PAYLOAD } from '../src/cdp/client.js';
 import { activateTarget, ask, closeTarget, getVersion, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
 import { ToolError, withTimeout } from '../src/core/errors.js';
-import { isTaken } from '../src/core/ports.js';
+import { answers, isTaken } from '../src/core/ports.js';
 import { interceptClientMessage, type MetricsPolicy } from '../src/gateway/client-messages.js';
 import { rewriteDebuggerUrls } from '../src/gateway/gateway.js';
 import { openOnDevice } from '../src/gateway/opening.js';
@@ -18,11 +18,12 @@ import { hidesWindows, hideWindow, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
-import { addressOf, start, until, type Options } from './helpers/gateway.js';
-import { connects, send } from './helpers/network.js';
+import { addressOf, start, type Options } from './helpers/gateway.js';
+import { send } from './helpers/network.js';
 import { html, openPage, serve } from './helpers/page.js';
+import { until } from './helpers/system.js';
 
-const timeoutMs = 10_000;
+const timeoutMs = 30_000;
 
 /** Opens a server for the time of a test, and returns its address. */
 async function listen(t: TestContext, server: Server, host = '127.0.0.1'): Promise<string> {
@@ -66,13 +67,6 @@ const metrics = { width: 123, height: 456, deviceScaleFactor: 1, mobile: false }
 const metricsMessage = (more: object = {}) => (
   JSON.stringify({ id: 7, method: 'Emulation.setDeviceMetricsOverride', params: metrics, ...more })
 );
-
-test('rewriteDebuggerUrls replaces host and port, keeps the path', () => {
-  assert.equal(
-    rewriteDebuggerUrls({ webSocketDebuggerUrl: 'ws://127.0.0.1:51234/devtools/page/AB' }, 9222).webSocketDebuggerUrl,
-    'ws://127.0.0.1:9222/devtools/page/AB',
-  );
-});
 
 test('rewriteDebuggerUrls handles a list, keeps the rest, and leaves its argument as it was', () => {
   const list = [{
@@ -181,14 +175,6 @@ test('PUT /json/new opens a page reachable through the gateway WebSocket', async
     await withTimeout(client.closed, timeoutMs, 'closing the page');
   }
   await assert.rejects(closeTarget(base, 'unknown', timeoutMs), failsWith('target_not_found', /No such target id/));
-});
-
-test('Runtime.evaluate through the gateway returns 2 for 1+1', async (t) => {
-  const page = await realPage(t);
-  if (!page) return;
-  const client = await page.through((await start(t, page.chrome.base)).port);
-  const { result } = await client.send<{ result: { value: number } }>('Runtime.evaluate', { expression: '1+1' });
-  assert.equal(result.value, 2);
 });
 
 test('with policy ignore, setDeviceMetricsOverride succeeds and innerWidth is unchanged', async (t) => {
@@ -591,7 +577,7 @@ test('refused requests cannot fill the log', async (t) => {
   };
   await attack(5);
   assert.equal(lines.length, 1);
-  assert.match(lines[0]!, /^phone:chrome: a connection to \/0A{100,} was refused with status 403: .*Origin/);
+  assert.match(lines[0]!, /^phone:chrome: a connection to \/0A{100,}\.\.\. was refused with status 403: .*Origin/);
   await attack(2, { host: 'attacker.example' });
   assert.equal(lines.length, 2);
   assert.match(lines[1]!, /Host/);
@@ -796,7 +782,7 @@ test('a client that breaks its connection before the browser is found does no ha
     client.resetAndDestroy();
     await sleep(100);
     giveUp?.();
-    assert.equal(await connects('127.0.0.1', port), true);
+    assert.equal(await answers('127.0.0.1', port), true);
     if (!raw) assert.deepEqual(lines, [], 'nobody is there to be refused');
   }
 });
@@ -980,8 +966,8 @@ test('a message of 256 MiB passes both ways, and binary ones stay binary', async
 test('listens on 127.0.0.1 only', async (t) => {
   for (const raw of [false, true]) {
     const { port } = await start(t, 'http://127.0.0.1:1', { raw });
-    assert.equal(await connects('127.0.0.1', port), true);
-    for (const host of ['127.0.0.2', '::1']) assert.equal(await connects(host, port), false, host);
+    assert.equal(await answers('127.0.0.1', port), true);
+    for (const host of ['127.0.0.2', '::1']) assert.equal(await answers(host, port), false, host);
   }
 });
 

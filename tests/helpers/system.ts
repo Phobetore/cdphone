@@ -10,8 +10,21 @@ import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getVersion } from '../../src/cdp/http.js';
 import { withTimeout } from '../../src/core/errors.js';
-import { isInUse } from '../../src/core/state.js';
+import { isAlive, isInUse } from '../../src/core/state.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
+
+/** Asks again until this gives something true, and gives it. "what" says what was expected, for the one that fails. */
+export async function until<T>(
+  condition: () => T | Promise<T>,
+  what: string,
+  limitMs = 30_000,
+): Promise<NonNullable<T>> {
+  for (const deadline = Date.now() + limitMs; ; await sleep(20)) {
+    const value = await condition();
+    if (value) return value;
+    assert.ok(Date.now() < deadline, `this never happened: ${what}`);
+  }
+}
 
 const PREFIX = 'cdphone-test-';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -88,15 +101,6 @@ export function setEnv(t: TestContext, values: Record<string, string | undefined
   }
 }
 
-export function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Asks the process itself: Windows soon gives its number to another program. */
 export function hasEnded({ exitCode, signalCode }: ChildProcess): boolean {
   return exitCode !== null || signalCode !== null;
@@ -104,7 +108,7 @@ export function hasEnded({ exitCode, signalCode }: ChildProcess): boolean {
 
 export async function stopsWithin(pid: number, ms: number): Promise<boolean> {
   for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(20)) {
-    if (!isRunning(pid)) return true;
+    if (!isAlive(pid)) return true;
   }
   return false;
 }

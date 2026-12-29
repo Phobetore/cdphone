@@ -1,16 +1,20 @@
 import type { Adb } from '../adb/adb.js';
 import {
   parseAwake, parseDeviceName, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, parseVisibleApps,
-  quoteForDeviceShell, VISIBLE_APPS, type AdbDevice,
+  VISIBLE_APPS, type AdbDevice,
 } from '../adb/parse.js';
-import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { explain, hintFor, isTimeout, settlesWithin, ToolError, toToolError } from '../core/errors.js';
+import { Queue } from '../core/queue.js';
+import { quoteForPosix } from '../core/shell.js';
+import type { Saved } from '../core/state.js';
 import { addressForMessage } from '../core/text.js';
 import type { AndroidKey } from '../pages/keys.js';
 import { absenceOf } from './app.js';
 import {
   browserFor, findInstalled, hasBrowser, hasFirefox, launcherOf, noneInstalled, notOpen,
 } from './browsers.js';
-import { placeOf } from './names.js';
+import { noTarget, placeOf, slugIn } from './names.js';
+import { locked, nameAmong, unauthorized, unplugged } from './phones.js';
 import { ReversePorts } from './reverse-ports.js';
 import { identify, pidOf } from './sockets.js';
 import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
@@ -52,19 +56,16 @@ interface AndroidOptions {
   /** Ports of this computer that every phone can reach at the same port of its own localhost. */
   reversePorts: number[];
   /** Where the screen setting of each phone is kept while it is changed, by the identifier of the phone in Android. */
-  savedSettings?: SavedTexts;
+  savedSettings?: Saved<string>;
   /** The same for what these phones are called. */
-  savedNames?: SavedTexts;
+  savedNames?: Saved<string>;
   /** Where the ports that lead to the phones are kept while they are open, by "<serial> <name of the socket>". */
-  savedForwards?: SavedPorts;
+  savedForwards?: Saved<number>;
   /** The same for the ports of the phones that lead to this computer, by "<serial> <port>". */
-  savedReverses?: SavedPorts;
+  savedReverses?: Saved<number>;
   /** A clock in milliseconds. */
   now?: () => number;
 }
-
-interface SavedTexts { read(): Promise<Record<string, string>>; write(texts: Record<string, string>): Promise<void> }
-interface SavedPorts { read(): Promise<Record<string, number>>; write(ports: Record<string, number>): Promise<void> }
 
 interface Socket {
   readonly name: string;
@@ -84,7 +85,7 @@ interface Screen {
   /** What to call the phone once it is gone. */
   name?: string;
   /** The connections of a phone take turns: one must not read as original the value that the other has just set. */
-  turn: Promise<void>;
+  readonly turns: Queue;
 }
 
 interface Phone {
@@ -150,10 +151,10 @@ class AndroidDriver implements Driver {
   readonly #screens = new Map<string, Screen>();
   /** The ports that every phone needs, each with the port of this computer where it leads. */
   readonly #routes: Map<number, number>;
-  #writing: Promise<void> = Promise.resolve();
-  #writingNames: Promise<void> = Promise.resolve();
-  #savingForwards: Promise<void> = Promise.resolve();
-  #savingReverses: Promise<void> = Promise.resolve();
+  readonly #writing = new Queue();
+  readonly #writingNames = new Queue();
+  readonly #savingForwards = new Queue();
+  readonly #savingReverses = new Queue();
   #scan: Promise<ScanResult> | undefined;
   #stopped = false;
 
@@ -169,7 +170,7 @@ class AndroidDriver implements Driver {
     const names = await this.opts.savedNames?.read() ?? {};
     for (const [id, value] of Object.entries(saved)) {
       if (!isSetting(value)) continue;
-      this.#screens.set(id, { original: value, isChanged: true, name: names[id], turn: Promise.resolve() });
+      this.#screens.set(id, { original: value, isChanged: true, name: names[id], turns: new Queue() });
     }
     // The ports open on the phones can only be closed once their phone answers.
     for (const [key, hostPort] of Object.entries(await this.opts.savedReverses?.read() ?? {})) {
@@ -253,7 +254,7 @@ class AndroidDriver implements Driver {
         isInFront: async () => (await readVisibleApps(this.#adb, serial))?.includes(app),
       }),
       openUrl: async (url) => {
-        const what = `-a android.intent.action.VIEW -d ${quoteForDeviceShell(url)}${app ? ` -p ${app}` : ''}`;
+        const what = `-a android.intent.action.VIEW -d ${quoteForPosix(url)}${app ? ` -p ${app}` : ''}`;
         const problem = await this.#startActivity(serial, what);
         if (!problem) return;
         const place = placeOf({ descriptor: target, deviceName });
@@ -274,9 +275,9 @@ class AndroidDriver implements Driver {
     const { browser, activity } = found;
     // Some phones refuse it, and their screen may well be on.
     await this.#wake(phone, true).catch(() => {});
-    const problem = await this.#startActivity(serial, `-W -n ${quoteForDeviceShell(activity)}`).catch((e: unknown) => {
+    const problem = await this.#startActivity(serial, `-W -n ${quoteForPosix(activity)}`).catch((e: unknown) => {
       // It is only slow to be displayed.
-      if (toToolError(e).code !== 'timeout') throw e;
+      if (!isTimeout(e)) throw e;
     });
     if (problem) {
       throw new ToolError('browser_not_running', `${browser.name} did not open on ${label}: ${problem}`, {
@@ -312,7 +313,7 @@ class AndroidDriver implements Driver {
     const what = '-a android.intent.action.MAIN -c android.intent.category.LAUNCHER';
     // The user may have just turned the screen off, which also hides the application.
     const [problem] = await Promise.all([
-      this.#startActivity(serial, `${what} -n ${quoteForDeviceShell(activity)}`),
+      this.#startActivity(serial, `${what} -n ${quoteForPosix(activity)}`),
       this.#wake(phone, true).catch(() => {}),
     ]);
     if (problem) throw new Error(problem);
@@ -348,7 +349,7 @@ class AndroidDriver implements Driver {
     // A look in progress can still change the setting of its phone.
     await Promise.all(phones.map(({ look }) => look));
     const [problems] = await Promise.all([this.#restoreScreens(phones), this.#closePorts(phones)]);
-    await Promise.all([this.#saveForwards(), this.#savingReverses]);
+    await Promise.all([this.#saveForwards(), this.#savingReverses.idle]);
     this.#phones.clear();
     // Those that a service from before has changed, and that were not seen since.
     const absent = [...this.#screens.values()].filter((screen) => (
@@ -396,10 +397,8 @@ class AndroidDriver implements Driver {
     return phone;
   }
 
-  /** What to call a phone in a sentence. Two phones can have the same name. */
-  #nameOf({ serial, label }: Phone): string {
-    const isShared = [...this.#phones.values()].some((other) => other.serial !== serial && other.label === label);
-    return isShared && label !== serial ? `${label} (${serial})` : label;
+  #nameOf({ serial }: Phone): string {
+    return nameAmong(new Map([...this.#phones.values()].map((phone) => [phone.serial, phone.label])), serial);
   }
 
   /** Updates what is known of these phones. A phone that is slow to answer goes on being looked at afterwards. */
@@ -407,10 +406,10 @@ class AndroidDriver implements Driver {
     const looks = phones.map((phone) => (
       phone.look ??= this.#look(phone).finally(() => { phone.look = undefined; })
     ));
-    await withTimeout(Promise.all(looks), LOOK_LIMIT_MS, 'The look').catch(() => {});
+    await settlesWithin(Promise.all(looks), LOOK_LIMIT_MS);
     // The first look takes longer. As long as no phone can be used yet, waiting for one does not delay another.
     if (looks.length > 0 && !phones.some(({ known }) => known)) {
-      await withTimeout(Promise.race(looks), FIRST_LOOK_LIMIT_MS, 'The first look').catch(() => {});
+      await settlesWithin(Promise.race(looks), FIRST_LOOK_LIMIT_MS);
     }
   }
 
@@ -435,7 +434,7 @@ class AndroidDriver implements Driver {
     // is another state, and counts at once.
     const isPassing = outcome.state === 'unavailable' && known?.state === 'ready' && failures < FAILURE_LIMIT;
     phone.known = isPassing
-      ? { ...known, hint: `The last look at the phone has failed, and cdphone tries again: ${outcome.error?.message}` }
+      ? { ...known, hint: `The last look at the phone has failed, and cdphone tries again: ${outcome.error?.message}.` }
       : outcome;
   }
 
@@ -469,7 +468,7 @@ class AndroidDriver implements Driver {
     } catch (e) {
       const { message } = rethrowIfUnreachable(e);
       phone.stayOnRetryAt = this.#now() + RETRY_DELAY_MS;
-      phone.stayOnProblem = `The screen of the phone may turn off: ${message}`;
+      phone.stayOnProblem = `The screen of the phone may turn off: ${message}.`;
     }
   }
 
@@ -511,13 +510,13 @@ class AndroidDriver implements Driver {
   async #screenOf(serial: string): Promise<Screen> {
     const answer = await this.#readSetting(serial, PHONE_ID, (value) => /^\w+$/.test(value));
     const id = answer === 'null' ? serial : answer;
-    const screen = this.#screens.get(id) ?? { isChanged: false, turn: Promise.resolve() };
+    const screen = this.#screens.get(id) ?? { isChanged: false, turns: new Queue() };
     this.#screens.set(id, screen);
     return screen;
   }
 
   #changeSetting(serial: string, screen: Screen): Promise<void> {
-    screen.turn = screen.turn.catch(() => {}).then(async () => {
+    return screen.turns.add(async () => {
       if (screen.original === undefined) await this.#saveOriginal(serial, screen);
       screen.isChanged = true;
       try {
@@ -531,7 +530,6 @@ class AndroidDriver implements Driver {
         throw e;
       }
     });
-    return screen.turn;
   }
 
   // Saved before the setting is changed: if cdphone is killed, the next start still knows the value to restore.
@@ -553,23 +551,21 @@ class AndroidDriver implements Driver {
 
   // One write at a time, so that the last one holds every phone.
   #writeOriginals(): Promise<void> {
-    this.#writing = this.#writing.catch(() => {}).then(() => {
+    return this.#writing.add(async () => {
       const originals: Record<string, string> = {};
       for (const [id, { original }] of this.#screens) if (original !== undefined) originals[id] = original;
-      return this.opts.savedSettings?.write(originals);
+      await this.opts.savedSettings?.write(originals);
     });
-    return this.#writing;
   }
 
   /** What to call the phones whose setting is changed. They get it back even if this fails. */
   #writeNames(): Promise<void> {
-    this.#writingNames = this.#writingNames.then(() => {
+    return this.#writingNames.add(async () => {
       const changed = [...this.#screens].filter(([, { original }]) => original !== undefined);
-      return this.opts.savedNames?.write(Object.fromEntries(changed.flatMap(([id, { name }]) => (
+      await this.opts.savedNames?.write(Object.fromEntries(changed.flatMap(([id, { name }]) => (
         name === undefined ? [] : [[id, name]]
       ))));
     }).catch(() => {});
-    return this.#writingNames;
   }
 
   /** Gives what to say of the ports that the phone refuses. */
@@ -579,8 +575,7 @@ class AndroidDriver implements Driver {
     try {
       const outcomes = await reversePorts.open(new Map([...this.#routes, ...ownRoutes]));
       phone.silence = undefined;
-      return [...outcomes.values()].filter((outcome) => outcome instanceof ToolError)
-        .map(({ message, hint }) => `${message}. ${hint}`);
+      return [...outcomes.values()].filter((outcome) => outcome instanceof ToolError).map(explain);
     } catch (e) {
       const error = toToolError(e);
       // adb does this without any program of the phone: the phone does not respond at all. But one command without an
@@ -595,7 +590,6 @@ class AndroidDriver implements Driver {
   async #isLocked(phone: Phone): Promise<boolean> {
     const now = this.#now();
     if (!phone.lockCheck || now >= phone.lockCheck.at + LOCK_CHECK_INTERVAL_MS) {
-      phone.lockCheck = undefined;
       phone.lockCheck = { at: now, isLocked: await this.#readLock(phone) };
     }
     return phone.lockCheck.isLocked;
@@ -605,9 +599,10 @@ class AndroidDriver implements Driver {
     try {
       return parseKeyguard(await readWindow(this.#adb, phone.serial, this.#nameOf(phone))) === true;
     } catch (e) {
-      const { code, message, hint } = toToolError(e);
-      throw new ToolError(code, message, {
-        hint: `Wait a few seconds: cdphone then checks again whether the phone is locked. If this goes on: ${hint}`,
+      const error = toToolError(e);
+      throw error.with({
+        hint: 'Wait a few seconds: cdphone then checks again whether the phone is locked. If this goes on: '
+          + error.hint,
         retryable: true,
       });
     }
@@ -663,48 +658,45 @@ class AndroidDriver implements Driver {
 
   /** One write at a time, so that the last one holds every port. The phones can be used even if it fails. */
   #saveForwards(): Promise<void> {
-    this.#savingForwards = this.#savingForwards.then(async () => {
+    return this.#savingForwards.add(async () => {
       const ports: Record<string, number> = {};
       for (const { serial, sockets } of this.#phones.values()) {
         for (const { name, port } of sockets.values()) if (port !== 0) ports[`${serial} ${name}`] = port;
       }
       await this.opts.savedForwards?.write(ports);
     }).catch(() => {});
-    return this.#savingForwards;
   }
 
   /** The same for the ports of the phones. */
   #saveReverses(): Promise<void> {
-    this.#savingReverses = this.#savingReverses.then(async () => {
+    return this.#savingReverses.add(async () => {
       const ports: Record<string, number> = {};
       for (const { serial, reversePorts } of this.#phones.values()) {
         for (const [port, hostPort] of reversePorts.opened) ports[`${serial} ${port}`] = hostPort;
       }
       await this.opts.savedReverses?.write(ports);
     }).catch(() => {});
-    return this.#savingReverses;
   }
 
   #find(id: string): { phone: Phone; socket: Socket; target: TargetDescriptor } {
     for (const phone of this.#phones.values()) {
       const { serial, connected, known } = phone;
-      if (!id.startsWith(`${serial}:`)) continue;
+      const slug = slugIn(id, serial);
+      if (!slug) continue;
       const name = this.#nameOf(phone);
       if (!connected || known?.state === 'offline') throw unplugged(serial, name, known?.hint);
       if (!known) throw notAnswering(name);
       const { state, hint, error } = known;
-      if (state === 'unauthorized') {
-        throw new ToolError('device_unauthorized', `The phone ${name} has not authorized this computer`, { hint });
-      }
-      if (state === 'locked') throw new ToolError('device_locked', `The phone ${name} is locked`, { hint });
+      if (state === 'unauthorized') throw unauthorized(serial, name, hint);
+      if (state === 'locked') throw locked(serial, name, hint);
       for (const socket of phone.sockets.values()) {
         if (socket.target?.id === id) return { phone, socket, target: socket.target };
       }
       // Last, because a browser found by an earlier look can still answer.
-      if (error) throw new ToolError(error.code, error.message, error);
-      throw notOpen(serial, id.slice(serial.length + 1), name);
+      if (error) throw ToolError.from(error);
+      throw notOpen(serial, slug, name);
     }
-    throw new ToolError('target_not_found', `There is no target ${id}`);
+    throw new ToolError('target_not_found', noTarget(id));
   }
 
   async #deviceInfo(serial: string): Promise<Record<string, unknown>> {
@@ -891,11 +883,6 @@ function keepsItsScreenOn(
   return new ToolError(code, `${consequence}. Its setting was not restored: ${message}`, {
     hint: `${retry} If this fails again, change "Stay awake" in the developer options of the phone.`,
   });
-}
-
-function unplugged(serial: string, name = serial, hint?: string): ToolError {
-  const message = `The phone ${name} is no longer connected`;
-  return new ToolError('device_offline', message, { hint, retryable: true, target: serial });
 }
 
 function notAnswering(name: string): ToolError {

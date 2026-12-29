@@ -36,9 +36,9 @@ test('no answer gives the name and the password of an address', async (t) => {
 });
 
 test('nor does a message that is too long, or that is about a password with special characters', async (t) => {
-  const running = await localService(t);
+  const running = await phoneService(t);
   if (!running) return;
-  const { ask, call, lines, target } = running;
+  const { ask, call, lines } = running;
   const token = SECRET.repeat(40);
   const port = await freePort();
   const answers = [];
@@ -52,18 +52,18 @@ test('nor does a message that is too long, or that is about a password with spec
     ['http://medium.invalid/@someone/article', 'Cannot load http://medium.invalid/@someone/article: net::ERR_'],
     ['http://medium.invalid:8080/@someone/article', 'Cannot load ...@someone/article: net::ERR_'],
   ] as const) {
-    const answer = await ask('open', { target, url: address, timeoutMs });
+    const answer = await ask('open', { url: address, timeoutMs });
     assert.ok(!answer.ok && answer.error.message.startsWith(expected), JSON.stringify(answer));
     const advice = /it can hold a password\. If so, its special characters must be encoded, such as %23 for #\.$/;
     assert.equal(advice.test(answer.error.hint), expected.includes('...'), address);
     answers.push(answer);
   }
   const site = await serve(t, { '/': '<title>private</title>' });
-  await call('open', { target, url: site.replace('//', `//ann:${token}@`), timeoutMs });
+  await call('open', { url: site.replace('//', `//ann:${token}@`), timeoutMs });
   const expression = `confirm("Leave " + document.URL.replace("//", "//ann:${token}@") + "?")`;
-  const leave = await ask('eval', { target, expression, timeoutMs });
+  const leave = await ask('eval', { expression, timeoutMs });
   assert.match(leave.note ?? '', new RegExp(`^The page has asked "Leave ${site}/\\?", and `));
-  answers.push(leave, await ask('console', { target }));
+  answers.push(leave, await ask('console'));
   assert.doesNotMatch(JSON.stringify(answers), /ann[.:]|hunter/);
   assert.doesNotMatch(lines.join('\n'), /hunter/);
 });

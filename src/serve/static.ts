@@ -1,10 +1,11 @@
 import { existsSync, type Stats } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
-import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ToolError, toToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
+import { createServer, STATUS_CODES } from '../core/http.js';
 import { listenOnLocalhost } from '../core/ports.js';
 import { stateDir } from '../core/state.js';
 
@@ -114,7 +115,8 @@ function withoutPort(e: unknown): ToolError {
   const error = toToolError(e);
   const { code, message } = error;
   if (code !== 'port_in_use') return error;
-  return new ToolError(code, `The files cannot be served: ${message.charAt(0).toLowerCase()}${message.slice(1)}`, {
+  return error.with({
+    message: `The files cannot be served: ${message.charAt(0).toLowerCase()}${message.slice(1)}`,
     hint: 'Stop the program that uses this port, or set serve.port to another port in cdphone.config.json: '
       + '{ "serve": { "port": 4781 } }',
   });

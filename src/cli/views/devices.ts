@@ -1,10 +1,10 @@
 import { hintFor } from '../../core/errors.js';
 import { shellArgument } from '../../core/shell.js';
 import { isWebView } from '../../drivers/names.js';
+import { isOnPhone } from '../../drivers/phones.js';
 import type { DeviceStatus } from '../../drivers/types.js';
-import type { ListedTarget } from '../../service/registry.js';
+import type { ListedTarget, ServiceStatus } from '../../service/answers.js';
 import { CHOOSE_PHONE } from '../../service/selector.js';
-import type { ServiceStatus } from '../../service/server.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { alignColumns } from '../ui/table.js';
@@ -109,8 +109,6 @@ function layOut(rows: Row[], { columns, dim }: Style): string[][] {
 
 const joined = (...cells: string[]) => cells.filter(Boolean).join('  ');
 
-const isOnPhone = ({ driver }: { driver: string }) => driver !== 'local';
-
 /** Whether a command has to be told which phone to use, even if a single one is ready. */
 const areSeveral = (devices: DeviceStatus[]) => (
   devices.filter((device) => isOnPhone(device) && device.serial !== device.driver).length > 1
@@ -154,8 +152,7 @@ export function neededSelector(targets: ListedTarget[], devices: DeviceStatus[])
   return selectorOf(target, targets, devices.find(({ serial }) => serial === target.serial));
 }
 
-function labelOf({ driver, label, serial }: DeviceStatus): string {
-  if (driver === 'local') return 'This computer';
+function labelOf({ label, serial }: DeviceStatus): string {
   // adb does not know the model of a phone that has not authorized it.
   return label === serial ? 'Phone' : onOneLine(label);
 }

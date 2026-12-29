@@ -1,7 +1,7 @@
 import { Budget } from '../core/budget.js';
 import { withTimeout } from '../core/errors.js';
 
-/** Does one thing after the other, in the order in which they are asked for. */
+/** A queue where each one only waits for its turn as long as its budget allows. */
 export class Turns {
   #last: Promise<unknown> = Promise.resolve();
 

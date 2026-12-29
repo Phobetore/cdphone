@@ -4,19 +4,22 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ToolError, toToolError } from './errors.js';
+import { isObject, isPort } from './values.js';
 
 export interface State { pid: number; controlPort: number; token: string; startedAt: string; version: string }
 
 /** A tab that cdphone has opened: its id in the browser, and the digest of its address. */
 export interface KnownTab { id: string; digest: string }
 
+/** Values that outlive the service, by name. What cannot be read or makes no sense is left out. */
+export interface Saved<T> {
+  read(): Promise<Record<string, T>>;
+  write(values: Record<string, T>): Promise<void>;
+}
+
+/** Where the service writes what it does. */
+export const LOG_FILE = 'service.log';
 const STATE_FILE = 'state.json';
-const PORTS_FILE = 'ports.json';
-const SCREENS_FILE = 'device-settings.json';
-const NAMES_FILE = 'device-names.json';
-const FORWARDS_FILE = 'forwards.json';
-const REVERSES_FILE = 'reverses.json';
-const TABS_FILE = 'tabs.json';
 
 export function stateDir(): string {
   const custom = process.env.CDPHONE_HOME;
@@ -53,75 +56,36 @@ export async function clearState(): Promise<void> {
   }
 }
 
-export async function readPorts(): Promise<Record<string, number>> {
-  return readRecord(PORTS_FILE, isPort);
-}
+/** The port given to each target, by its id. */
+export const savedPorts = saved('ports.json', isPort);
 
-export async function writePorts(p: Record<string, number>): Promise<void> {
-  await writeJson(PORTS_FILE, p);
-}
-
-/** The screen setting that each phone had before cdphone changed it, by the identifier of the phone in Android. */
-export async function readScreenSettings(): Promise<Record<string, string>> {
-  return readRecord(SCREENS_FILE, (value) => typeof value === 'string');
-}
-
-export async function writeScreenSettings(settings: Record<string, string>): Promise<void> {
-  await writeJson(SCREENS_FILE, settings);
-}
-
-/** What these phones are called, for whoever has to plug one in again, by the same identifier. */
-export async function readDeviceNames(): Promise<Record<string, string>> {
-  return readRecord(NAMES_FILE, (value) => typeof value === 'string');
-}
-
-export async function writeDeviceNames(names: Record<string, string>): Promise<void> {
-  await writeJson(NAMES_FILE, names);
-}
-
-/** The ports of this computer that adb leads to the browsers of the phones, by serial number and name of socket. */
-export async function readForwards(): Promise<Record<string, number>> {
-  return readRecord(FORWARDS_FILE, isPort);
-}
-
-export async function writeForwards(ports: Record<string, number>): Promise<void> {
-  await writeJson(FORWARDS_FILE, ports);
-}
-
-/**
- * The ports that cdphone has opened on the phones, by serial number and port, with the port of this computer behind
- * each.
- */
-export async function readReverses(): Promise<Record<string, number>> {
-  return readRecord(REVERSES_FILE, isPort);
-}
-
-export async function writeReverses(ports: Record<string, number>): Promise<void> {
-  await writeJson(REVERSES_FILE, ports);
-}
+/** The tab that cdphone has opened in each browser of the phones, by target id. */
+export const savedTabs = saved('tabs.json', isKnownTab);
 
 /** What cdphone has changed on the phones and in adb, which outlives a service that is killed. */
 export const PHONE_RECORDS = {
-  savedSettings: { read: readScreenSettings, write: writeScreenSettings },
-  savedNames: { read: readDeviceNames, write: writeDeviceNames },
-  savedForwards: { read: readForwards, write: writeForwards },
-  savedReverses: { read: readReverses, write: writeReverses },
+  /** The screen setting that each phone had before cdphone changed it, by the identifier of the phone in Android. */
+  savedSettings: saved('device-settings.json', isText),
+  /** What these phones are called, for whoever has to plug one in again, by the same identifier. */
+  savedNames: saved('device-names.json', isText),
+  /** The ports of this computer that adb leads to the browsers of the phones, by serial number and name of socket. */
+  savedForwards: saved('forwards.json', isPort),
+  /**
+   * The ports that cdphone has opened on the phones, by serial number and port, with the port of this computer behind
+   * each.
+   */
+  savedReverses: saved('reverses.json', isPort),
 };
 
-/** The tab that cdphone has opened in each browser of the phones, by target id. */
-export async function readTabs(): Promise<Record<string, KnownTab>> {
-  return readRecord(TABS_FILE, isKnownTab);
-}
-
-export async function writeTabs(tabs: Record<string, KnownTab>): Promise<void> {
-  await writeJson(TABS_FILE, tabs);
-}
-
-/** What cannot be read or makes no sense is left out. */
-async function readRecord<T>(name: string, accepts: (value: unknown) => value is T): Promise<Record<string, T>> {
-  const record = await readJson(name);
-  if (typeof record !== 'object' || record === null || Array.isArray(record)) return {};
-  return Object.fromEntries(Object.entries(record).filter((entry): entry is [string, T] => accepts(entry[1])));
+function saved<T>(file: string, accepts: (value: unknown) => value is T): Saved<T> {
+  return {
+    read: async () => {
+      const record = await readJson(file);
+      if (!isObject(record)) return {};
+      return Object.fromEntries(Object.entries(record).filter((entry): entry is [string, T] => accepts(entry[1])));
+    },
+    write: (values) => writeJson(file, values),
+  };
 }
 
 async function readJson(name: string): Promise<unknown> {
@@ -159,12 +123,12 @@ const IN_USE_RETRY_MS = 20;
  * open. It is rarely for long, so this tries again for a while, within the time given.
  */
 export async function retryWhileInUse<T>(work: () => Promise<T>, limitMs = Infinity): Promise<T> {
-  const deadline = Date.now() + Math.min(limitMs, IN_USE_LIMIT_MS);
+  const deadline = performance.now() + Math.min(limitMs, IN_USE_LIMIT_MS);
   for (;;) {
     try {
       return await work();
     } catch (e) {
-      if (!isInUse(e) || Date.now() >= deadline) throw e;
+      if (!isInUse(e) || performance.now() >= deadline) throw e;
       // Processes that wait for the same time would keep meeting each other.
       await sleep(IN_USE_RETRY_MS * (0.5 + Math.random()));
     }
@@ -176,21 +140,18 @@ export function isInUse(e: unknown): boolean {
 }
 
 function isState(value: unknown): value is State {
-  if (typeof value !== 'object' || value === null) return false;
-  const s = value as Record<keyof State, unknown>;
-  return Number.isSafeInteger(s.pid) && Number(s.pid) > 0
-    && isPort(s.controlPort)
-    && typeof s.token === 'string' && typeof s.startedAt === 'string' && typeof s.version === 'string';
+  return isObject(value)
+    && Number.isSafeInteger(value.pid) && Number(value.pid) > 0
+    && isPort(value.controlPort)
+    && isText(value.token) && isText(value.startedAt) && isText(value.version);
 }
 
 function isKnownTab(value: unknown): value is KnownTab {
-  if (typeof value !== 'object' || value === null) return false;
-  const { id, digest } = value as Record<keyof KnownTab, unknown>;
-  return typeof id === 'string' && typeof digest === 'string';
+  return isObject(value) && isText(value.id) && isText(value.digest);
 }
 
-function isPort(value: unknown): value is number {
-  return Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 65_535;
+function isText(value: unknown): value is string {
+  return typeof value === 'string';
 }
 
 export function isAlive(pid: number): boolean {

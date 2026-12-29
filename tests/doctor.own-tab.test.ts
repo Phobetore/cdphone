@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { activateTarget, closeTarget, newTarget } from '../src/cdp/http.js';
 import { openOwnTab } from '../src/doctor/own-tab.js';
 import { PageSession } from '../src/pages/page-session.js';
-import type { ListedTarget } from '../src/service/registry.js';
+import type { ListedTarget } from '../src/service/answers.js';
 import { listTabs, openInBackground, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { browserOfPhone } from './helpers/fake-browser.js';
 import { serve } from './helpers/page.js';
+import { until } from './helpers/system.js';
 
 const timeoutMs = 30_000;
 
@@ -39,11 +39,9 @@ async function tabsOfUser(t: TestContext, { isLastHidden = false } = {}) {
   /** Waits until the user sees this tab. */
   const seen = async (i: number) => {
     const expected = sessions.map((_, other) => (other === i ? 'visible' : 'hidden'));
-    for (const end = Date.now() + timeoutMs; ; await sleep(20)) {
-      const states = await valuesOf('document.visibilityState');
-      if (states.join() === expected.join()) return;
-      assert.ok(Date.now() < end, `the tabs are ${states.join(', ')}`);
-    }
+    await until(async () => (
+      (await valuesOf('document.visibilityState')).join() === expected.join()
+    ), `the tabs are ${expected.join(', ')}`);
   };
   const show = async (i: number) => {
     await activateTarget(base, ids[i]!, timeoutMs);
@@ -52,9 +50,7 @@ async function tabsOfUser(t: TestContext, { isLastHidden = false } = {}) {
   /** Waits until these tabs are the only ones left, besides those that were there before the test. */
   const others = (await listTabs(base)).length - ids.length;
   const areAlone = async () => {
-    for (const end = Date.now() + timeoutMs; (await listTabs(base)).length !== others + ids.length; await sleep(20)) {
-      assert.ok(Date.now() < end, 'a tab was left open');
-    }
+    await until(async () => (await listTabs(base)).length === others + ids.length, 'no other tab is open');
   };
   return { chrome, base, ids, valuesOf, seen, show, areAlone };
 }

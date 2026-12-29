@@ -62,7 +62,7 @@ test('the example of the raw protocol passes against the local gateway using raw
   await assertTabs(base, before);
 });
 
-test('the example of the raw protocol exits 1 when the page draws something else, stays silent, or gets no touch', async (t) => {
+test('the example of the raw protocol exits 1 when the drawing, the console or the touch is missing', async (t) => {
   const chrome = await webglChrome(t);
   if (!chrome) return;
   const root = tempDir(t);

@@ -1,13 +1,13 @@
 import { createServer, type RequestListener } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import type { TestContext } from 'node:test';
 import { closeTarget, newTarget } from '../../src/cdp/http.js';
+import { listenOnLocalhost } from '../../src/core/ports.js';
 import type { LaunchedChrome } from '../../src/drivers/local-chrome.js';
 import { PageSession } from '../../src/pages/page-session.js';
 import { sharedChrome } from './chrome.js';
 import { cleanUp } from './cleanup.js';
 
-const timeoutMs = 10_000;
+const timeoutMs = 30_000;
 
 /** A session on a new tab, of the browser shared by the test file unless told otherwise. */
 export async function openPage(t: TestContext, chrome?: LaunchedChrome) {
@@ -38,10 +38,10 @@ export async function serve(t: TestContext, pages: Record<string, string | Reque
     res.statusCode = route === undefined ? 404 : 200;
     res.setHeader('content-type', 'text/html').end(route);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = await listenOnLocalhost(server, 0);
   cleanUp(t, () => {
     server.close();
     server.closeAllConnections();
   });
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return `http://127.0.0.1:${port}`;
 }

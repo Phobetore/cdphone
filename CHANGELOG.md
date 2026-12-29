@@ -10,12 +10,13 @@ behaves: it is then written here.
 - `touch tap` and `touch hold` find an element by its selector or its words, with `--selector` and `--text`: they scroll
   to it, wait until it stops moving, and say what covers it.
 - `open 5173` and `open :5173` open `http://localhost:5173`.
-- `touch` tells what was under the finger, in `data.hit`, which was `{}` until now.
+- `touch` tells what was under the finger, in `data.hit`. Its `data` was empty until now.
 - `eval --background` runs a script in a page that was left behind another application, and leaves it there.
-- `eval --file` also reads a script in UTF-16, as Windows PowerShell writes it.
+- The script of `eval --file` and `cdphone.config.json` can also be in UTF-16, as Windows PowerShell writes them.
 - After an update, the service of the other version is replaced, with its options. If a program is connected to one of
   its ports, it is left as it is, and a warning says so.
-- `--dialogs accept` answers yes to the questions of the page, even those that come a moment after a touch or a key.
+- `--dialogs accept` or `dismiss` answers yes or no to the questions of the page, even those that come a moment after a
+  touch or a key.
 - A `target` in the configuration, or the environment variable `CDPHONE_TARGET`, says what the commands use without
   `-t`.
 - `open -t local` says in a terminal that this browser has no window, and how to see the page.

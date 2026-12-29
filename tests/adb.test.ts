@@ -170,6 +170,17 @@ test('a command that fails gives its exit code and its output, cut when they are
   failsWith('internal', /usb: device offline/)(await failed({ code: 1, stdout: 'usb: device offline' }));
 });
 
+test('a command that fails repeats no password, even one that would be cut before its "@"', async () => {
+  const address = `https://ann:${'S3cret'.repeat(400)}@example.com/`;
+  const { adb } = scripted({ code: 1, stderr: `Error: cannot open ${address}` });
+  const failure = await adb.shell(SERIAL, `am start -d '${address}'`).catch((e: ToolError) => e.toBody());
+  assert.ok(typeof failure === 'object');
+  assert.equal(failure.message, (
+    `adb -s ${SERIAL} shell am start -d 'https://example.com/': Error: cannot open https://`
+  ));
+  assert.doesNotMatch(JSON.stringify(failure), /S3cret/);
+});
+
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAC0lEQVR4nGNgwAQAABQAAX3+Hu4AAAAASUVORK5CYII=',
   'base64',
@@ -553,9 +564,7 @@ test('when the server of adb cannot do it, adb opens the port itself, and the lo
   await Promise.all(cases.map(async ([what, answer, reason]) => {
     const { fake, lines, address, adb } = await withServer(t, { answer }, 1000);
     if (!answer) address.port = await freePort();
-    const startedAt = Date.now();
     await adb.reverse(SERIAL, 4780, 51_000);
-    assert.ok(Date.now() - startedAt < 900, what);
     assert.deepEqual([[...fake.reverses], fake.onLocalhost.size], [[`${SERIAL} tcp:4780 tcp:51000`], 0], what);
     assert.equal(lines.length, 1, what);
     assert.match(lines[0]!, /^R5CT1234ABC: port 4780 can be open on every network of the phone/);

@@ -1,12 +1,8 @@
 #!/usr/bin/env node
 import { writeFileSync } from 'node:fs';
-import { Adb, findAdb, realExec } from '../adb/adb.js';
-import { loadConfig } from '../core/config.js';
 import { fail, ok, type Envelope } from '../core/envelope.js';
 import { LESS_DATA, ToolError } from '../core/errors.js';
 import { isFile } from '../core/files.js';
-import type { CheckResult } from '../doctor/checks.js';
-import { callService } from '../service/client.js';
 import { Misuse, parseCli, plainAnswer, questionIn, type Flags, type Parsed } from './args.js';
 import { runOnService, type Output } from './commands.js';
 import { down, up } from './lifecycle.js';
@@ -162,45 +158,13 @@ async function run(): Promise<Envelope<unknown> | undefined> {
       return ok(data, { startedAt });
     }
     case 'doctor': {
-      const checks = await doctor(flags);
+      // The other commands start faster without it.
+      const { doctor } = await import('./doctor.js');
+      const { checks, exitCode: code } = await doctor(flags, out);
+      verdict = code;
       return out.style ? undefined : ok({ checks }, { startedAt });
     }
     default:
       return runOnService(parsed, out, argv);
   }
-}
-
-/** In a terminal, prints each result as it comes, then what to conclude. */
-async function doctor({ target: named, timeoutMs }: Flags): Promise<CheckResult[]> {
-  const config = await loadConfig(process.cwd(), { timeouts: { commandMs: timeoutMs } }, out.warn);
-  const target = named ?? config.target ?? undefined;
-  const { android, timeouts: { adbMs, commandMs } } = config;
-  const adbPath = findAdb(android.adbPath);
-  const adb = adbPath === null ? null : new Adb(realExec(adbPath), Math.min(adbMs, commandMs));
-  // The other commands start faster without it.
-  const [{ doctorExitCode, runDoctor }, { activityOf, checkLines, verdictLines }] = await Promise.all([
-    import('../doctor/checks.js'), import('./views/doctor.js'),
-  ]);
-  /** What the command to try has to give to -t, as far as is known without the service. */
-  let choice: string | undefined;
-  const checks = await runDoctor({
-    config,
-    adb,
-    call: callService,
-    target,
-    onStart: (id) => out.wait(activityOf(id)),
-    onResult: (result) => { if (out.style) void out.print(checkLines(result, out.style).join('\n')); },
-    onChoice: (selector) => { choice = selector; },
-  });
-  verdict = doctorExitCode(checks);
-  const { style } = out;
-  if (style) {
-    const { findSelector } = await import('./details.js');
-    // The command to try has to work as it is. The checks have just looked for the browsers that are not open.
-    const isClosed = checks.some(({ id, skipped }) => id === 'browsers' && skipped);
-    const isKnown = target !== undefined || verdict !== 0;
-    const selector = isKnown ? named : (isClosed && choice) || await findSelector().catch(() => choice);
-    await out.print(verdictLines(checks, selector, style).join('\n'));
-  }
-  return checks;
 }

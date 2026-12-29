@@ -2,17 +2,17 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, parse, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
-import { loadConfig, type Config } from '../core/config.js';
+import { loadConfig, usualLimitOf, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
-import { hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
+import { explain, hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
-import { LAST_PORT } from '../core/ports.js';
 import { addressForMessage, canHoldPassword, ENCODE_LOGIN } from '../core/text.js';
-import type { ConsoleEntry, Gesture, Press } from '../pages/page-session.js';
+import { isObject, isPort, LAST_PORT } from '../core/values.js';
+import type { ElementGesture, Gesture } from '../pages/gestures.js';
+import type { Answers, ServiceStatus } from '../service/answers.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
 import { isNewAlias, KNOW_ALIAS } from '../service/selector.js';
-import type { ServiceStatus } from '../service/server.js';
-import type { Flags, Parsed } from './args.js';
+import type { CommandName, Flags, Parsed } from './args.js';
 import { readScript, readTypedText } from './input.js';
 import { findOrStart, findRunning, leftOut, replaceOldService, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
@@ -40,8 +40,8 @@ const ANSWER_MARGIN_MS = 2000;
 const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
 /** The commands that the service of any version knows, and the options that the first ones ignore. */
-const NEW_OPTIONS = ['background', 'selector', 'text', 'dialogs'];
-const KNOWN_FROM_START = ['status', 'devices', 'open', 'eval', 'shot', 'console', 'info', 'touch'];
+const NEW_OPTIONS: (keyof Flags)[] = ['background', 'selector', 'text', 'dialogs'];
+const KNOWN_FROM_START: CommandName[] = ['status', 'devices', 'open', 'eval', 'shot', 'console', 'info', 'touch'];
 
 /** What ends the name of a file rather than that of a site, among what somebody can want to open. */
 const FILE_EXTENSIONS = [
@@ -78,7 +78,7 @@ export async function runOnService(
   switch (command) {
     case 'open': {
       const [, port] = /^(\d+)(?:[?#]|$)/.exec(first) ?? [];
-      if (page && isPort(port)) {
+      if (page && isPort(Number(port))) {
         out.note(`${port} is a file here. For the server on port ${port}, write ":${first}".`);
       }
       return page
@@ -118,18 +118,18 @@ export async function runOnService(
  * A service goes on running after an update of cdphone. It is replaced, unless it is in use: what it may not know is
  * then refused, as it could ignore it without a word.
  */
-async function checkVersion(command: string, config: Config, flags: Flags, out: Output): Promise<void> {
+async function checkVersion(command: CommandName, config: Config, flags: Flags, out: Output): Promise<void> {
   const left = await replaceOldService(config, flags, out);
   if (!left) return;
   const isKnown = KNOWN_FROM_START.includes(command) && NEW_OPTIONS.every((option) => flags[option] === undefined);
   if (!isKnown) throw left;
-  out.warn(`${left.message}. ${left.hint}`);
+  out.warn(explain(left));
 }
 
 /** Gives the means to send this command to the service, which the first request starts if needed. */
 function connect(command: string, flags: Flags, config: Config, budget: Budget, out: Output, activity: string): Ask {
   const { timeouts, serve } = config;
-  const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
+  const usualMs = flags.timeoutMs ?? usualLimitOf(command, timeouts);
   const send = async <T>(body: object | undefined, timeoutMs: number) => {
     const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
     const { target = config.target ?? undefined, currentTab, dialogs } = flags;
@@ -207,7 +207,7 @@ function fileIn(text: string): PageFile | undefined {
 }
 
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
-  const answer = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
+  const answer = await ask<Answers['open']>({ ...place, waitFor: wait || waitFor });
   // In a terminal, the result tells it well enough.
   if (answer.ok && (answer.data.status ?? 0) >= 400 && !out.style) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
@@ -263,17 +263,15 @@ function adviseToServe(file: string, config: Config, argv: string[], running?: P
 }
 
 function isNotServed(details: unknown): boolean {
-  return typeof details === 'object' && details !== null && 'served' in details;
+  return isObject(details) && 'served' in details;
 }
-
-const isPort = (text?: string) => Number(text) >= 1 && Number(text) <= LAST_PORT;
 
 function checkAddress(text: string, { style }: Output): string {
   if (/^(?:https?|data|about):/i.test(text)) return text;
   // A development server gives its port, and often nothing else.
   const [, colon, port, rest] = /^(:?)(\d+)((?:[/?#].*)?)$/s.exec(text) ?? [];
   if (port && (colon || !rest)) {
-    if (isPort(port)) return `http://localhost:${Number(port)}${rest}`;
+    if (isPort(Number(port))) return `http://localhost:${Number(port)}${rest}`;
     throw new ToolError('bad_usage', `There is no port ${port}`, { hint: `Give a port from 1 to ${LAST_PORT}.` });
   }
   // The usual address of such a server, which rarely has a certificate.
@@ -298,7 +296,7 @@ function checkAddress(text: string, { style }: Output): string {
   }
   throw new ToolError('bad_usage', `File not found: ${resolve(hasPassword ? addressForMessage(text) : text)}`, {
     // The name of a directory can be a number, such as that of a year.
-    hint: isPort(port) ? `For the server on port ${port}, write ":${text}". For a file, check its path.`
+    hint: isPort(Number(port)) ? `For the server on port ${port}, write ":${text}". For a file, check its path.`
       : 'Check the path of this file. An address starts with http:// or https://, or is a port of this computer, as in '
         + `5173 or :5173/admin.${hasPassword ? ` ${ENCODE_LOGIN}` : ''}`,
   });
@@ -329,12 +327,11 @@ async function shot({ out: file, source }: Flags, ask: Ask, out: Output): Promis
       hint: 'Give another name with --out.',
     });
   }
-  const answer = await ask<{ pngBase64: string; width: number; height: number; name?: string }>({ source });
+  const answer = await ask<Answers['shot']>({ source });
   if (!answer.ok) return answer;
-  // A service that has run since an earlier version does not give the name.
-  const { data: { pngBase64, width, height, name }, target = 'page' } = answer;
+  const { pngBase64, width, height, name } = answer.data;
   const image = Buffer.from(pngBase64, 'base64');
-  const path = await saveImage(image, name ?? target, file);
+  const path = await saveImage(image, name, file);
   if (file !== undefined && !['', '.png'].includes(extname(file).toLowerCase())) {
     out.warn(`${file} is a PNG image, whatever its name`);
   }
@@ -381,13 +378,14 @@ async function follow(
   ask: Ask,
   out: Output,
 ): Promise<Envelope<unknown> | undefined> {
-  const end = Date.now() + timeoutMs;
+  const end = performance.now() + timeoutMs;
   let state: 'new' | 'following' | 'interrupted' = 'new';
   // Only loaded for a terminal: a program gets its result sooner without it.
   const { resultText } = out.style ? await import('./views/result.js') : {};
   for (;;) {
     const startedAt = Date.now();
-    const answer = await ask<{ entries: ConsoleEntry[]; cursor: number }>({ since }, Math.max(1, end - startedAt))
+    const leftMs = Math.max(1, Math.ceil(end - performance.now()));
+    const answer = await ask<Answers['console']>({ since }, leftMs)
       .catch((e: unknown) => fail(e, { startedAt }));
     if (answer.ok) {
       const { entries, cursor } = answer.data;
@@ -408,19 +406,19 @@ async function follow(
       state = 'following';
     } else {
       const { code, retryable, message } = answer.error;
-      const isLate = code === 'timeout' && Date.now() + FOLLOW_MS >= end;
+      const isLate = code === 'timeout' && performance.now() + FOLLOW_MS >= end;
       if (state === 'new' || !(retryable || isLate)) return answer;
       if (isLate) return undefined;
       if (state === 'following') out.warn(`${message}. Still trying`);
       state = 'interrupted';
     }
-    await sleep(Math.min(FOLLOW_MS, end - Date.now()));
-    if (Date.now() >= end) return undefined;
+    await sleep(Math.min(FOLLOW_MS, end - performance.now()));
+    if (performance.now() >= end) return undefined;
   }
 }
 
 /** Without any place, that of an element is only known by the page. */
-export function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture | Press {
+export function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture | ElementGesture {
   if (numbers.length === 0) return kind === 'hold' ? { kind, ms } : { kind: 'tap' };
   const [a = 0, b = 0, c = 0, d = 0] = numbers.map(Number);
   switch (kind) {

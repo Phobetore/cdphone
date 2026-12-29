@@ -311,13 +311,15 @@ test('an alias comes before an id, and an id before a serial number', async () =
 });
 
 test('the serial number of the computer is not enough when some of its browsers could not start', async () => {
-  const problem = new ToolError('timeout', 'vulkan did not open its port', { hint: 'Leave it out.' });
+  const details = { stderr: 'no such device' };
+  const problem = new ToolError('timeout', 'vulkan did not open its port', { hint: 'Leave it out.', details });
   const state = device('local', 'ready', { driver: 'local', hint: problem.hint, error: problem.toBody() });
   const targets = [target('local:default', 'local')];
   const { reg } = await setUp([{ ...pc(), scan: async () => ({ devices: [state], targets }) }]);
   // Otherwise, the same command would stop working once the other browser has started.
   assert.throws(() => reg.resolve('local'), (e: ToolError) => {
     assert.match(e.hint, /^Leave it out\. .*"-t local:default"/);
+    assert.deepEqual(e.details, details);
     return failsWith('timeout', /^vulkan did not open its port$/)(e);
   });
   assert.equal(reg.resolve('local:default').id, 'local:default');
@@ -631,14 +633,14 @@ test('ports start at basePort, are stable across refresh and persisted', async (
   const basePort = await freePort();
   const android = phones('A:chrome', 'B:chrome');
   const { reg, saved } = await setUp([android], { basePort });
-  assert.deepEqual(reg.list().targets.map(({ gatewayPort }) => gatewayPort), [null, null]);
+  assert.deepEqual(saved, []);
 
   // Asked for at the same time, two targets do not get the same port, and nothing is lost of what is saved.
   const [a, b] = await Promise.all([reg.portFor('A:chrome'), reg.portFor('B:chrome')]);
   assert.equal(a, basePort);
   assert.ok(b > a);
   assert.deepEqual(saved.at(-1), { 'A:chrome': a, 'B:chrome': b });
-  assert.deepEqual(reg.list().targets.map(({ gatewayPort }) => gatewayPort), [a, b]);
+  assert.deepEqual([await reg.portFor('A:chrome'), await reg.portFor('B:chrome')], [a, b]);
 
   android.find([target('B:chrome')]);
   await reg.refresh();
@@ -720,8 +722,9 @@ test('a port that could not be saved is not given, and the next request tries ag
     savePorts: async () => { if (isFull) throw new ToolError('config_invalid', 'disk full'); },
   });
   await reg.refresh();
-  await assert.rejects(reg.portFor('A:chrome'), failsWith('config_invalid', /disk full/));
-  assert.equal(reg.list().targets[0]?.gatewayPort, null);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(reg.portFor('A:chrome'), failsWith('config_invalid', /disk full/));
+  }
   isFull = false;
   assert.equal(await reg.portFor('A:chrome'), basePort);
 });

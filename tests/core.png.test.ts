@@ -5,7 +5,9 @@ import { ToolError } from '../src/core/errors.js';
 import { cropPng, decodePng, pngSize } from '../src/core/png.js';
 import { chunk, png } from './helpers/png.js';
 
-const png3x2 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAC0lEQVR4nGNgwAQAABQAAX3+Hu4AAAAASUVORK5CYII=', 'base64');
+const png3x2 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAC0lEQVR4nGNgwAQAABQAAX3+Hu4AAAAASUVORK5CYII=', 'base64',
+);
 
 const isInternal = (e: unknown) => e instanceof ToolError && e.code === 'internal';
 

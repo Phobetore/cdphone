@@ -2,14 +2,15 @@ import { createHash } from 'node:crypto';
 import { createTab, requestTab } from '../cdp/browser.js';
 import { closeTarget, type CdpTargetInfo } from '../cdp/http.js';
 import { Budget } from '../core/budget.js';
-import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isTimeout, settlesWithin, ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { forLog } from '../core/log.js';
 import type { KnownTab } from '../core/state.js';
 import { showApp } from '../drivers/app.js';
 import { isWebView, placeOf } from '../drivers/names.js';
 import type { TargetHandle } from '../drivers/types.js';
 import { openOnDevice } from '../gateway/opening.js';
-import { latest, PageSession, type ConsoleEntry, type DialogRule } from '../pages/page-session.js';
+import { latest, type ConsoleEntry } from '../pages/console.js';
+import { PageSession, type DialogRule } from '../pages/page-session.js';
 import { showAppOf, showPage, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { ShownTab } from './shown-tab.js';
 import { baseOf, hasTabsOfUser, listTabs, waitForTabs, watchFront, type OnSilence } from './tabs.js';
@@ -415,8 +416,7 @@ export class CurrentPage {
     const previous = this.#isOwn ? this.#tab : undefined;
     if (!previous) {
       const limitMs = Math.min(LEAVE_LIMIT_MS, budget.left / 3);
-      const ended = Promise.all(this.#inProgress);
-      await withTimeout(ended, limitMs, 'The commands in progress', budget.signal).catch(() => {});
+      await settlesWithin(Promise.all(this.#inProgress), limitMs, budget.signal);
     }
     // Without the signal: even when nobody waits any more, the new tab takes the place of the previous one, or one of
     // them would be left behind.
@@ -456,9 +456,9 @@ export class CurrentPage {
         return { tab, isOwn: true, isLoading: false };
       } catch (e) {
         failures.push(toToolError(e));
-        isSlow = toToolError(e).code === 'timeout' && limitMs === NEW_TAB_LIMIT_MS;
+        isSlow = isTimeout(e) && limitMs === NEW_TAB_LIMIT_MS;
         // It would not answer the other way either.
-        if (toToolError(e).code === 'timeout') break;
+        if (isTimeout(e)) break;
       }
     }
     const problem = `the browser did not open a new tab: ${failures.map(({ message }) => message).join('; ')}`;
@@ -530,7 +530,7 @@ function withoutNewTab(handle: TargetHandle, failure: ToolError, isSlow: boolean
     // More time for the command would not give more to this step.
     const hint = driver === 'local' ? 'The browser may be busy: run the command again in a few seconds.'
       : 'Look at the phone: the browser can be busy, or behind another application. Then run the command again.';
-    return new ToolError(code, message, { hint, retryable: true });
+    return failure.with({ hint, retryable: true });
   }
   if (driver === 'local' || (code !== 'browser_not_running' && code !== 'target_not_found')) return failure;
   return new ToolError('browser_not_running', `${placeOf(handle)} did not open a tab: ${message}`, {

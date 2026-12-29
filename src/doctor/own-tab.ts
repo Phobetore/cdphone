@@ -1,9 +1,10 @@
 import { connectToBrowser, LATE_LIMIT_MS } from '../cdp/browser.js';
-import { activateTarget, closeTarget, isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
+import { activateTarget, closeTarget, isSpare, listTargets, socketAt, type CdpTargetInfo } from '../cdp/http.js';
+import { VISIBILITY } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { PageSession } from '../pages/page-session.js';
-import type { ListedTarget } from '../service/registry.js';
+import type { ListedTarget } from '../service/answers.js';
 
 const CLEAN_UP_LIMIT_MS = 2000;
 
@@ -48,7 +49,7 @@ export async function openOwnTab(
     };
     try {
       const { targetId } = await withTimeout(opening, budget.left, budget.step);
-      const page = await PageSession.attach(socketAt(base, `page/${targetId}`), { timeoutMs: budget.left });
+      const page = await PageSession.attach(socketAt(base, `/devtools/page/${targetId}`), { timeoutMs: budget.left });
       return {
         evaluate: async (expression, limitMs) => (await page.evaluate(expression, { timeoutMs: limitMs })).value,
         navigate: async (url, limitMs) => { await page.navigate(url, { timeoutMs: limitMs }); },
@@ -71,7 +72,7 @@ async function mayBeInFront(base: string, id: string, page: PageSession | undefi
   // One that is not among the tabs of the browser believes that it is shown, but is not listed as a page.
   const isTab = await listTabs(base, CLEAN_UP_LIMIT_MS).then((tabs) => tabs.some((tab) => tab.id === id), () => true);
   if (!isTab || !page) return isTab;
-  const look = page.evaluate('document.visibilityState', { timeoutMs: CLEAN_UP_LIMIT_MS });
+  const look = page.evaluate(VISIBILITY, { timeoutMs: CLEAN_UP_LIMIT_MS });
   return look.then(({ value }) => value !== 'hidden', () => true);
 }
 
@@ -86,8 +87,4 @@ function frontOf([first, ...others]: CdpTargetInfo[]): CdpTargetInfo | undefined
 
 async function listTabs(base: string, timeoutMs: number): Promise<CdpTargetInfo[]> {
   return (await listTargets(base, timeoutMs)).filter((target) => target.type === 'page' && !isSpare(target));
-}
-
-function socketAt(base: string, path: string): string {
-  return `${base.replace('http', 'ws')}/devtools/${path}`;
 }

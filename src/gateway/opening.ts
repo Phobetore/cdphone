@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { listTargets, type CdpTargetInfo } from '../cdp/http.js';
-import { toToolError } from '../core/errors.js';
+import { explain, toToolError } from '../core/errors.js';
+import { Queue } from '../core/queue.js';
 import type { TargetHandle } from '../drivers/types.js';
 
 const SEARCH_LIMIT_MS = 5000;
@@ -20,8 +21,11 @@ interface Opening {
   outcome: string;
 }
 
-/** The last opening on each target, by id. */
-const openings = new Map<string, Promise<unknown>>();
+/**
+ * The openings on each target, by id. One at a time: the new page is the one that was not there before, so two openings
+ * would both find the same one.
+ */
+const openings = new Map<string, Queue>();
 
 /** Opens an address without the DevTools Protocol, for a browser that does not open a page itself. */
 export function openOnDevice(
@@ -30,14 +34,13 @@ export function openOnDevice(
   { isWanted = () => true, searchTimeoutMs = SEARCH_LIMIT_MS }: OpeningOptions = {},
 ): Promise<Opening> {
   const { id } = handle.descriptor;
-  // One at a time: the new page is the one that was not there before, so two openings would both find the same one.
-  const opening = (openings.get(id) ?? Promise.resolve()).then(() => (
+  const queue = openings.get(id) ?? new Queue();
+  openings.set(id, queue);
+  return queue.add(async () => (
     isWanted()
       ? openAndFind(handle, address, searchTimeoutMs)
       : { outcome: 'the client has left before the device was told to open it' }
   ));
-  openings.set(id, opening.catch(() => {}));
-  return opening;
 }
 
 async function openAndFind(handle: TargetHandle, address: string, searchTimeoutMs: number): Promise<Opening> {
@@ -54,7 +57,7 @@ async function openAndFind(handle: TargetHandle, address: string, searchTimeoutM
 
   let pages: CdpTargetInfo[] | undefined;
   let failure: unknown;
-  const deadline = Date.now() + searchTimeoutMs;
+  const deadline = performance.now() + searchTimeoutMs;
   do {
     await sleep(SEARCH_INTERVAL_MS);
     let tabs: CdpTargetInfo[];
@@ -73,9 +76,9 @@ async function openAndFind(handle: TargetHandle, address: string, searchTimeoutM
       return !last?.startsWith(href) || (url === href && last !== href);
     });
     if (page) return { page, isNew: !before.has(page.id), outcome: 'the device opened it instead' };
-  } while (Date.now() < deadline);
+  } while (performance.now() < deadline);
 
-  if (!pages) return { outcome: `the device was told to open it, but ${explain(failure)}` };
+  if (!pages) return { outcome: `the device was told to open it, but ${explain(toToolError(failure))}` };
   const [page] = pages;
   if (!page) return { outcome: 'the page did not appear once the device was told to open it' };
   // Some browsers load the address again in the tab that already has it.
@@ -91,10 +94,4 @@ function pagesAt(tabs: CdpTargetInfo[], address: string): CdpTargetInfo[] {
     .filter(({ url }) => url.startsWith(address))
     // Chrome gives the most recent tab first, and the sort keeps this order.
     .sort((a, b) => Number(isExact(b)) - Number(isExact(a)));
-}
-
-/** What has failed, and what to do about it. */
-export function explain(e: unknown): string {
-  const { message, hint } = toToolError(e);
-  return `${message}. ${hint}`;
 }

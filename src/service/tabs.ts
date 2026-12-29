@@ -1,9 +1,8 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient, whenCrashed } from '../cdp/client.js';
 import { isSpare, listTargets, type CdpTargetInfo } from '../cdp/http.js';
 import { isVisible } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
-import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { isTimeout, ToolError, withTimeout } from '../core/errors.js';
 import { isWebView, placeOf } from '../drivers/names.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 
@@ -21,7 +20,7 @@ const POLL_MS = 100;
 export type OnSilence = () => Promise<unknown>;
 
 export function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
-  return withTimeout(handle.cdpBase(), budget.left, `Connecting to ${placeOf(handle)}`, budget.signal);
+  return budget.wait(() => handle.cdpBase(), `Connecting to ${placeOf(handle)}`);
 }
 
 /**
@@ -76,7 +75,7 @@ async function askDespiteSilence<T>(
     try {
       return await withTimeout(first, Math.min(SILENCE_LIMIT_MS, budget.left / 3), 'The first request');
     } catch (e) {
-      if (signal.aborted || toToolError(e).code !== 'timeout') throw e;
+      if (signal.aborted || !isTimeout(e)) throw e;
     }
     await onSilence();
     const second = ask(signal);
@@ -98,7 +97,6 @@ export async function waitForTabs(
   budget: Budget,
   onSilence?: OnSilence,
 ): Promise<CdpTargetInfo[]> {
-  const { signal } = budget;
   let wait: Budget | undefined;
   for (;;) {
     const tabs = await listTabs(handle, budget, onSilence);
@@ -106,8 +104,7 @@ export async function waitForTabs(
     // Only from its first answer, which can have taken a while.
     wait ??= new Budget('Waiting for the first tab', Math.min(FIRST_TAB_LIMIT_MS, budget.left / 2));
     if (wait.isSpent) throw withoutTab(handle);
-    // If the signal ends it, the next request fails with the reason.
-    await sleep(POLL_MS, undefined, { signal }).catch(() => {});
+    await budget.pause(POLL_MS);
   }
 }
 
@@ -146,7 +143,7 @@ export async function findShownTab(
       } catch (e) {
         signal?.throwIfAborted();
         // Any other failure is that of a tab closed in the meantime.
-        isBusy ||= toToolError(e).code === 'timeout';
+        isBusy ||= isTimeout(e);
       }
     }
     if (bringToFront) {
@@ -154,7 +151,7 @@ export async function findShownTab(
     } else if (!isBusy && wait.isSpent) {
       throw withoutShownTab(handle, hasCrashed);
     }
-    await sleep(POLL_MS, undefined, { signal }).catch(() => {});
+    await budget.pause(POLL_MS);
   }
 }
 
@@ -175,7 +172,7 @@ async function stateOf(
       // on a tab that it has not loaded, and then never answers.
       await send('Inspector.enable', {}, Math.min(BROWSER_ANSWER_LIMIT_MS, budget.left));
     } catch (e) {
-      if (toToolError(e).code === 'timeout') return 'not loaded';
+      if (isTimeout(e)) return 'not loaded';
       throw e;
     }
     const shown = isVisible(send).then((isShown) => (isShown ? 'visible' : 'hidden'));

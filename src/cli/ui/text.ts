@@ -43,18 +43,17 @@ export function widthOf(line: string): number {
   return width;
 }
 
-export function cutEnd(text: string, columns: number, sign: string): string {
-  const end = fitting(text, columns);
-  if (end === text.length) return text;
-  return columns > sign.length ? text.slice(0, fitting(text, columns - sign.length)) + sign : text.slice(0, end);
-}
-
-/** Keeps both ends, which tell the most in an address or a path. */
+/** Keeps both ends, which tell the most in an address or a path, unless there is only room for the beginning. */
 export function cutMiddle(text: string, columns: number, sign: string): string {
   if (fitting(text, columns) === text.length) return text;
   const half = Math.floor((columns - sign.length) / 2);
   if (half < 1) return cutEnd(text, columns, sign);
   return text.slice(0, fitting(text, columns - sign.length - half)) + sign + lastColumns(text, half);
+}
+
+function cutEnd(text: string, columns: number, sign: string): string {
+  const end = columns > sign.length ? sign : '';
+  return text.slice(0, fitting(text, columns - end.length)) + end;
 }
 
 interface WrapOptions {

@@ -3,7 +3,8 @@ import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { placeOf } from '../drivers/names.js';
 import type { Driver, TargetHandle } from '../drivers/types.js';
-import { PageSession, type ConsoleEntry, type DialogRule } from '../pages/page-session.js';
+import type { ConsoleEntry } from '../pages/console.js';
+import { PageSession, type DialogRule } from '../pages/page-session.js';
 import { QUESTION_LIMIT_MS } from './dialogs.js';
 import { showAppOf, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { findShownTab, listTabs, waitForTabs, type OnSilence } from './tabs.js';
@@ -24,6 +25,14 @@ interface Reading {
   /** The number and the time of the last entry when it was left: enough for the numbers to go on from there. */
   last: { seq: number; ts: number };
   departure?: NodeJS.Timeout;
+}
+
+/** The tabs of the browser are left as they are, so nothing is hidden. */
+export interface ShownTabOptions extends Omit<UseOptions, 'onHide'> {
+  /** Whether the page can ask something because of the work, even a moment after it. */
+  canAskLater?: boolean;
+  /** Whether the work asks nothing of the page, and can be done while a dialog box holds it back. */
+  canBeHeld?: boolean;
 }
 
 interface ConsoleAnswer { entries: ConsoleEntry[]; cursor: number }
@@ -54,7 +63,7 @@ export class ShownTab {
     handle: TargetHandle,
     budget: Budget,
     work: (page: PageSession) => Promise<T>,
-    { mustBeShown = false, canAskLater = false, canBeHeld = false, dialogs = {} }: UseOptions = {},
+    { mustBeShown = false, canAskLater = false, canBeHeld = false, dialogs = {} }: ShownTabOptions = {},
   ): Promise<T> {
     const { headless = false, driver } = handle.descriptor;
     const ends: (() => void)[] = [];
@@ -258,14 +267,14 @@ function attach(tab: CdpTargetInfo, { left, signal }: Budget, isAlone: () => boo
 
 /** What to say when the time is up before the page has answered anything. */
 function withoutAnswer(failure: unknown, driver: Driver['name']): unknown {
-  const { code, message, retryable, details } = toToolError(failure);
-  if (code !== 'timeout') return failure;
+  const error = toToolError(failure);
+  if (error.code !== 'timeout') return failure;
   const hint = driver === 'local'
     ? 'A script or a dialog box can be blocking the page: open it again with "cdphone open <url>". If it is only slow, '
       + 'allow more time with --timeout.'
     : 'Look at the phone: its screen must be on, and a dialog box can be open on the page. Answer it there, as cdphone '
       + 'cannot answer one that it has not seen open. If the page is only slow, allow more time with --timeout.';
-  return new ToolError(code, message, { hint, retryable, details });
+  return error.with({ hint });
 }
 
 function crashedOn(place: string): ToolError {

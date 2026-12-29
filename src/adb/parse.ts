@@ -102,8 +102,3 @@ export function parseActivity(output: string): { package: string; activity: stri
   const [activity, pkg] = /^([\w.]+)\/[\w.$]+$/.exec(output.trim().split(/\r?\n/).at(-1) ?? '') ?? [];
   return activity && pkg ? { package: pkg, activity } : undefined;
 }
-
-/** Protects one argument of a command given to "adb shell". */
-export function quoteForDeviceShell(s: string): string {
-  return `'${s.replaceAll("'", "'\\''")}'`;
-}

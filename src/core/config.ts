@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { ToolError } from './errors.js';
-import { holds, isInside } from './files.js';
+import { holds, isInside, textOf } from './files.js';
 import { shellArgument } from './shell.js';
 import { stateDir } from './state.js';
+import { isObject, LAST_PORT } from './values.js';
 
 export interface Config {
   serve: {
@@ -41,8 +42,6 @@ const FILE_NAME = 'cdphone.config.json';
 interface Rule { expected: string; accepts(value: unknown): boolean }
 
 const isText = (v: unknown): boolean => typeof v === 'string' && v !== '';
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 const integerFrom = (min: number, max: number) => (v: unknown): boolean =>
   Number.isSafeInteger(v) && Number(v) >= min && Number(v) <= max;
 
@@ -67,10 +66,10 @@ type Section = Exclude<keyof Config, keyof typeof wholes>;
 const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
   serve: {
     dir: path,
-    port: { expected: 'a port from 1 to 65535, or 0 for any free port', accepts: integerFrom(0, 65_535) },
+    port: { expected: 'a port from 1 to 65535, or 0 for any free port', accepts: integerFrom(0, LAST_PORT) },
   },
   gateway: {
-    basePort: { expected: 'a port from 1 to 65535', accepts: integerFrom(1, 65_535) },
+    basePort: { expected: 'a port from 1 to 65535', accepts: integerFrom(1, LAST_PORT) },
     metricsOverride: {
       expected: '"ignore", "pass" or "refuse"',
       accepts: (v) => v === 'ignore' || v === 'pass' || v === 'refuse',
@@ -88,7 +87,7 @@ const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
     adbPath: path,
     reversePorts: {
       expected: 'a list of ports from 1 to 65535',
-      accepts: (v) => Array.isArray(v) && v.every(integerFrom(1, 65_535)),
+      accepts: (v) => Array.isArray(v) && v.every(integerFrom(1, LAST_PORT)),
     },
   },
   timeouts: { commandMs: milliseconds, openMs: milliseconds, upMs: milliseconds, adbMs: milliseconds },
@@ -207,7 +206,7 @@ function withoutUndefined(section: object = {}): object {
 async function readConfigFile(file: string): Promise<Settings> {
   let text: string;
   try {
-    text = await readFile(file, 'utf8');
+    text = textOf(await readFile(file));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw new ToolError('config_invalid', `Cannot read ${file}: ${(e as Error).message}`);
@@ -215,8 +214,7 @@ async function readConfigFile(file: string): Promise<Settings> {
 
   let content: unknown;
   try {
-    // Notepad and Windows PowerShell may start a UTF-8 file with a byte order mark.
-    content = JSON.parse(text.replace(/^\uFEFF/, ''));
+    content = JSON.parse(text);
   } catch (e) {
     throw new ToolError('config_invalid', `${file} is not valid JSON: ${(e as Error).message}`);
   }
@@ -249,6 +247,11 @@ function findProblem(content: unknown): string | undefined {
 
 function unknownKey(key: string, known: string[]): string {
   return `unknown key "${key}", expected one of ${known.join(', ')}`;
+}
+
+/** The time that a command can take, unless it is given another one. */
+export function usualLimitOf(command: string, { openMs, commandMs }: Config['timeouts']): number {
+  return command === 'open' ? openMs : commandMs;
 }
 
 const UNIT_MS: Record<string, number> = { '': 1, s: 1000, m: 60_000 };

@@ -67,6 +67,7 @@ DevTools Protocol. Such a script reaches all the tabs of the phone and every sit
 
 - [Commands](docs/commands.md): every option, result and exit code
 - [Scripts](docs/scripting.md): Node.js, shell, Puppeteer, Playwright
+- [Page hooks](docs/page-hooks.md): let a page say when it is ready
 - [Prepare a phone](docs/phone.md): USB debugging, and what cdphone changes there
 - [Configuration](docs/configuration.md)
 - [Troubleshooting](docs/troubleshooting.md)

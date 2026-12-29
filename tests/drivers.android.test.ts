@@ -3,9 +3,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../src/adb/adb.js';
-import { quoteForDeviceShell } from '../src/adb/parse.js';
 import { listTargets } from '../src/cdp/http.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
+import { quoteForPosix } from '../src/core/shell.js';
 import { createAndroidDriver, giveBackPhones, onlyInFront } from '../src/drivers/android.js';
 import { nameBehind } from '../src/drivers/sockets.js';
 import type { Driver } from '../src/drivers/types.js';
@@ -258,7 +258,7 @@ test('a target of a locked phone cannot be acquired → device_locked', async (t
   const port = await versionPort(t, {});
   const { fake, clock, driver } = setUp({ [SERIAL]: { locked: true, sockets: { [CHROME]: port } } });
   const isLocked = (e: unknown) => failsWith('device_locked', /^The phone SM-S901U is locked$/)(e)
-    && /Unlock the phone once, then wait 10 seconds/.test((e as ToolError).hint);
+    && /Unlock the phone once, then wait 10 seconds/.test((e as ToolError).hint) && (e as ToolError).target === SERIAL;
   const scanAfterChange = (locked: boolean) => {
     fake.phones[SERIAL]!.locked = locked;
     clock.ms += 10_000;
@@ -639,6 +639,26 @@ test('the setting is saved before it is changed', async () => {
   assert.equal(fake.phones[SERIAL]?.stayOn, '2');
 });
 
+test('a phone whose setting cannot be saved keeps it', async () => {
+  const fake = new FakeAdb({ [SERIAL]: { stayOn: '0' } });
+  let now = 0;
+  const driver = createAndroidDriver({
+    adb: new Adb(fake.exec, 5000),
+    reversePorts: [],
+    savedSettings: {
+      read: async () => ({}),
+      write: async () => { throw new ToolError('config_invalid', 'Cannot write there'); },
+    },
+    now: () => now,
+  });
+  await driver.scan();
+  // Another try.
+  now += 10_000;
+  await driver.scan();
+  assert.equal(fake.phones[SERIAL]?.stayOn, '0');
+  assert.deepEqual(fake.received('stayon'), []);
+});
+
 test('phones seen at the same time are all saved, even when the first write ends last', async () => {
   const fake = new FakeAdb({ A: { stayOn: '0' }, B: { stayOn: '3' } });
   // B answers later than A, so its write starts while that of A is in progress.
@@ -824,7 +844,10 @@ test('stop fails when it cannot clear the value saved for a phone', async () => 
 test('a phone connected by USB and over Wi-Fi gets back the value from before both', async () => {
   for (const isWifiFirst of [false, true]) {
     for (const arrival of ['together', 'later']) {
-      const { fake, clock, store, newDriver } = setUp({ [SERIAL]: { stayOn: '5', androidId: '9f3c2b7a51d0e846' } });
+      // Without any port to open, which would delay the second connection.
+      const { fake, clock, store, newDriver } = setUp(
+        { [SERIAL]: { stayOn: '5', androidId: '9f3c2b7a51d0e846' } }, { reversePorts: [] },
+      );
       const phone = fake.phones[SERIAL]!;
       const [first, second] = isWifiFirst ? [WIFI, SERIAL] : [SERIAL, WIFI];
       const connect = (serials: string[]) => {
@@ -929,6 +952,15 @@ test('a phone that refuses the screen setting can still be used, and its status 
   clock.ms += 10_000;
   assert.equal((await driver.scan()).devices[0]?.hint, undefined);
   assert.equal(fake.phones[SERIAL]?.stayOn, '2');
+});
+
+test('a phone that refuses both the screen setting and a port says it in two sentences', async (t) => {
+  const { driver } = setUp({ [SERIAL]: {
+    sockets: { [CHROME]: await versionPort(t, {}) }, takenPorts: [4780],
+    shell: { 'svc power stayon usb': new Error('Permission denial') },
+  } });
+  const { devices: [status] } = await driver.scan();
+  assert.match(status?.hint ?? '', /^The screen .* may turn off: .*denial\. The phone cannot reach port 4780 /);
 });
 
 test('a phone that refuses a port can still be used, and its status names the port until it is open', async (t) => {
@@ -1184,6 +1216,21 @@ test('a phone that does not respond at all is left alone for 10 seconds', async 
 
   isSilent = false;
   clock.ms = 10_000;
+  assert.equal((await driver.scan()).devices[0]?.state, 'no_browser');
+});
+
+test('a phone that did not respond is asked at once when it is plugged in again', async () => {
+  const { fake, newDriver } = setUp({ [SERIAL]: {} });
+  let isSilent = true;
+  const driver = newDriver(async (args, opts) => {
+    if (isSilent && args[0] === '-s') throw new ToolError('timeout', 'adb did not finish within 5000 ms');
+    return fake.exec(args, opts);
+  });
+  assert.equal((await driver.scan()).devices[0]?.error?.code, 'timeout');
+  isSilent = false;
+  fake.unplug(SERIAL);
+  await driver.scan();
+  fake.replug(SERIAL);
   assert.equal((await driver.scan()).devices[0]?.state, 'no_browser');
 });
 
@@ -1446,7 +1493,7 @@ test('openUrl quotes the URL for the device shell', async (t) => {
   const url = "http://localhost:4780/l'été.html?a=1&b=$(reboot)#top";
   await (await driver.acquire(`${SERIAL}:chrome`)).openUrl(url);
   const command = fake.commands.at(-1) ?? '';
-  const expected = `am start -a android.intent.action.VIEW -d ${quoteForDeviceShell(url)} -p com.android.chrome`;
+  const expected = `am start -a android.intent.action.VIEW -d ${quoteForPosix(url)} -p com.android.chrome`;
   assert.ok(command.startsWith(`${SERIAL} shell ${expected}`), command);
 });
 

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import type { RequestListener } from 'node:http';
 import { basename, dirname, join } from 'node:path';
@@ -15,14 +16,14 @@ import type { Config, DeepPartial } from '../src/core/config.js';
 import { fail, type Envelope } from '../src/core/envelope.js';
 import { ToolError, withTimeout, type ErrorCode } from '../src/core/errors.js';
 import { pngSize } from '../src/core/png.js';
-import { version } from '../src/core/version.js';
-import type { ConsoleEntry } from '../src/pages/page-session.js';
+import { isAlive } from '../src/core/state.js';
+import type { ConsoleEntry } from '../src/pages/console.js';
 import { chromeOrSkip } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { newProject } from './helpers/cli.js';
 import { freePort, send } from './helpers/network.js';
 import { serve } from './helpers/page.js';
-import { holdFile, isRunning, profilesAreGone, setEnv, stopsWithin, windowsOnly } from './helpers/system.js';
+import { holdFile, profilesAreGone, setEnv, stopsWithin, until, windowsOnly } from './helpers/system.js';
 
 const timeoutMs = 30_000;
 const target = ['--target', 'local:default'];
@@ -44,14 +45,11 @@ let shared: Promise<Project> | undefined;
 const hooks: (() => Promise<void>)[] = [];
 after(async () => { for (const hook of hooks) await hook(); });
 
-/**
- * A project whose service runs. The tests that do not stop it share the same one. Its second target draws without a
- * graphics card, for what needs WebGL.
- */
+/** A project whose service runs. The tests that do not stop it share the same one. */
 async function sharedProject(t: TestContext): Promise<Project | undefined> {
   if (!chromeOrSkip(t)) return undefined;
   const file = { after: (hook: () => Promise<void>) => { hooks.push(hook); } };
-  shared ??= newProject(file, { local: { backends: ['default', 'swiftshader'] } }).then(async (project) => {
+  shared ??= newProject(file).then(async (project) => {
     mkdirSync(join(project.dir, 'site'));
     writeFileSync(join(project.dir, 'site', 'page.html'), `<title>bench</title><script>
       window.__cdphone = { ready: new Promise((done) => setTimeout(() => { window.isReady = true; done(); }, 200)) };
@@ -134,6 +132,7 @@ test('a later up warns about what the running service leaves out, and refuses wh
   // The phones are looked for, even if none is connected.
   await call('up', '--no-local');
   assert.match((await failure('up', '--no-local', '--no-android')).message, /the phones/);
+  assert.match((await failure('up', '--no-local', '--serve', '.')).message, /serves no directory$/);
   assert.equal(await upAgain('--no-local'), '');
   assert.match(await upAgain(), /^warning: .*without the browser of this computer\..*cdphone down.*cdphone up.*\n$/);
   assert.match((await runInTerminal({}, 'up')).stderr, /warning: .* without the browser of this computer\. Run/);
@@ -169,11 +168,21 @@ test('up that runs out of time names the log, and leaves no service behind', asy
 
   // Waits for the end of the first service, which would otherwise still use the same browser profiles.
   const { data } = await call('up', '--timeout', '80s');
-  assert.equal(isRunning(pid), false);
+  assert.equal(isAlive(pid), false);
   assert.equal(data.alreadyRunning, false);
   assert.notEqual(data.pid, pid);
   assert.equal(servicePid('starting.lock'), undefined);
   assert.equal(data.targets.length, 1);
+});
+
+test('up takes the lock of a start that is long over, even when its number is that of another program', async (t) => {
+  const { home, call } = await newProject(t);
+  mkdirSync(home);
+  const lock = join(home, 'starting.lock');
+  writeFileSync(lock, String(process.pid));
+  const before = Date.now() / 1000 - 130;
+  utimesSync(lock, before, before);
+  assert.equal((await call('up', '--no-local', '--no-android')).data.alreadyRunning, false);
 });
 
 test('up that is stopped during the start leaves no service behind', async (t) => {
@@ -189,11 +198,15 @@ test('up that is stopped during the start leaves no service behind', async (t) =
 
 test('up says at once why the service cannot start', async (t) => {
   const { home, dir, failure, servicePid } = await newProject(t);
-  const { code, exitCode, message, hint } = await failure('up', '--no-local', '--serve', 'missing', '--timeout', '80s');
-  assert.deepEqual([code, exitCode], ['bad_usage', 2]);
-  assert.ok(message.includes(join(dir, 'missing')), message);
-  assert.match(hint, /--serve/);
-  assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
+  for (const own of [[], ['--foreground']]) {
+    const { code, exitCode, message, hint } = await failure(
+      'up', ...own, '--no-local', '--serve', 'missing', '--timeout', '80s',
+    );
+    assert.deepEqual([code, exitCode], ['bad_usage', 2]);
+    assert.ok(message.includes(join(dir, 'missing')), message);
+    assert.match(hint, /--serve/);
+    assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
+  }
 
   const { port } = new URL(await serve(t, {}));
   writeConfig(dir, { serve: { port: Number(port) } });
@@ -266,8 +279,10 @@ async function projectWithLockOpen(t: TestContext, share: 'Read' | 'ReadWrite') 
   const program = await holdFile(t, join(project.home, 'starting.lock'), share);
   let isOpen = false;
   void program.opened.then(() => { isOpen = true; }, () => {});
-  const stopping = JSON.stringify(fail(new ToolError('internal', 'The service is stopping'), { startedAt: Date.now() }));
-  project.pretend(await serve(t, { '/v1/status': (_req, res) => { res.end(isOpen ? '' : stopping); } }));
+  const stopping = fail(new ToolError('internal', 'The service is stopping'), { startedAt: Date.now() });
+  project.pretend(await serve(t, { '/v1/status': (_req, res) => {
+    res.end(isOpen ? '' : JSON.stringify(stopping));
+  } }));
   return { ...project, program };
 }
 
@@ -279,9 +294,7 @@ test('up waits for another program that has its lock open', windowsOnly, async (
       // When the lock cannot be written either, "up" only tries for a few seconds, and a start can take longer.
       if (share === 'ReadWrite') {
         // Until then, this is still the previous service.
-        for (const end = Date.now() + timeoutMs; servicePid() === process.pid; await sleep(20)) {
-          assert.ok(Date.now() < end, 'the service did not start');
-        }
+        await until(() => servicePid() !== process.pid, 'the service starts');
       }
       await sleep(500);
       await program.close();
@@ -389,7 +402,7 @@ test('up --foreground goes on once nobody reads its output any more', async (t) 
     assert.ok([403, 404].includes((await send(gatewayPort, '/nothing', 'GET', headers)).status ?? 0));
     await sleep(500);
   }
-  assert.ok(isRunning(child.pid!), 'the service has ended');
+  assert.ok(isAlive(child.pid!), 'the service has ended');
   assert.deepEqual((await call('down')).data, { wasRunning: true, warnings: [] });
   assert.deepEqual(await withTimeout(ended, timeoutMs, 'The end'), [0, null]);
 });
@@ -399,7 +412,7 @@ test('down then status exits 3 with service_not_running and a hint naming "cdpho
   const { home, call, failure, servicePid } = await newProject(t);
   const { data: { pid } } = await call('up');
   assert.deepEqual((await call('down')).data, { wasRunning: true, warnings: [] });
-  assert.equal(isRunning(pid), false);
+  assert.equal(isAlive(pid), false);
   assert.equal(servicePid(), undefined);
   await profilesAreGone(join(home, 'profiles'));
 
@@ -570,7 +583,7 @@ test('a command waits for the end of a service that is stopping, then starts ano
     },
   }), previous.pid);
   const { code, stderr } = await answer('devices');
-  assert.deepEqual([code, isRunning(previous.pid)], [0, false]);
+  assert.deepEqual([code, isAlive(previous.pid)], [0, false]);
   assert.match(stderr, STARTING);
   assert.notEqual(servicePid(), previous.pid);
 });
@@ -646,7 +659,7 @@ test('down during a start waits for the service, then stops it', async (t) => {
   const up = startToStop(project);
   const pid = await serviceOf(project, up.pid);
   assert.deepEqual((await project.call('down')).data, { wasRunning: true, warnings: [] });
-  assert.equal(isRunning(pid), false);
+  assert.equal(isAlive(pid), false);
   await up.checkStopped();
 });
 
@@ -663,9 +676,7 @@ test('down stops the previous service, then the one that a waiting "up" starts a
     },
   }), previous.pid);
   const up = startToStop(project);
-  for (const end = Date.now() + timeoutMs; project.servicePid('starting.lock') !== up.pid; await sleep(20)) {
-    assert.ok(Date.now() < end, '"up" did not take the lock');
-  }
+  await until(() => project.servicePid('starting.lock') === up.pid, '"up" takes the lock');
   assert.deepEqual((await project.call('down')).data, { wasRunning: true, warnings });
   await up.checkStopped();
 });
@@ -701,7 +712,7 @@ test('down waits for the end of a service whose start was given up, within its t
 
   setTimeout(service.end, 1500);
   assert.deepEqual((await call('down')).data, { wasRunning: false });
-  assert.equal(isRunning(service.pid), false);
+  assert.equal(isAlive(service.pid), false);
 });
 
 test('killing the service process then up starts a fresh one', async (t) => {
@@ -743,7 +754,7 @@ test('down shows the warnings of the service, and waits until its process has en
 
   willEnd = true;
   const { envelope, stderr } = await answer('down');
-  assert.equal(isRunning(service.pid), false);
+  assert.equal(isAlive(service.pid), false);
   assert.deepEqual(envelope.ok && envelope.data, { wasRunning: true, warnings });
   assert.equal(stderr, `warning: ${warnings[0]}\n`);
 });
@@ -774,6 +785,8 @@ test('down names the phones that still have a setting of cdphone, with or withou
   writeFileSync(config, kept);
   assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), { '9f3c2b7a51d0e846': '0' });
   assert.match((await runInTerminal({}, 'down')).stdout, /Nothing to stop/);
+  writeConfig(dir, { android: { enabled: false } });
+  assert.match((await answer('down')).stderr, /^warning: The phone Redmi A5 .*android\.enabled is false .* Remove it /);
   assert.deepEqual(readdirSync(home).filter((name) => name.endsWith('.lock')), []);
 });
 
@@ -1001,13 +1014,6 @@ test('eval --timeout 200 on a never-resolving promise exits 5', async (t) => {
   assert.match(message, /expression.* 200 ms$/);
 });
 
-test('eval without --target and no phone exits 4 with no_device', async (t) => {
-  const project = await sharedProject(t);
-  if (!project) return;
-  const { code, exitCode } = await project.failure('eval', '1');
-  assert.deepEqual([code, exitCode], ['no_device', 4]);
-});
-
 test('shot writes a PNG and reports its size', async (t) => {
   const project = await sharedProject(t);
   if (!project) return;
@@ -1083,14 +1089,6 @@ test('console --follow prints one entry per line as they come', async (t) => {
   await call('eval', 'console.log("four")', ...target);
   const [code] = await withTimeout(ended, timeoutMs, 'The end');
   assert.deepEqual([code, await log], [0, '']);
-});
-
-test('info --json has data.page.webgl2.renderer', async (t) => {
-  const project = await sharedProject(t);
-  if (!project) return;
-  const { data } = await project.call('info', '--json', '--target', 'local:swiftshader');
-  assert.equal(typeof data.page.webgl2.renderer, 'string');
-  assert.equal(data.target.id, 'local:swiftshader');
 });
 
 test('touch tap exits 0', async (t) => {
@@ -1505,17 +1503,6 @@ test('open refuses what is neither a file nor an address', async (t) => {
     assert.match(error.hint, hint);
   }
   assert.equal((await failure('eval', '--file', 'missing.js', ...target)).code, 'bad_usage');
-});
-
-test('the usage and the version go to stdout as plain text', async (t) => {
-  const { run } = await newProject(t);
-  for (const args of [[], ['--help']]) {
-    const help = await run(...args);
-    assert.deepEqual([help.code, help.stderr], [0, '']);
-    assert.match(help.stdout, /^Examples:\n  cdphone open [^]*\nUsage:\n  cdphone up /);
-  }
-  const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
-  assert.deepEqual(await run('--version'), { code: 0, stdout: `${version}\n`, stderr: '' });
 });
 
 test('open warns when the server answers with an error', async (t) => {

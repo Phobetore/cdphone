@@ -1,4 +1,5 @@
 import type { RawData } from 'ws';
+import { isObject, parseJson } from '../core/values.js';
 
 export type Params = NonNullable<TargetMessage['params']>;
 
@@ -70,10 +71,6 @@ export class TargetMessages {
 const keyOf = ({ id, sessionId = '' }: TargetMessage) => `${id} ${sessionId}`;
 
 function parse(text: string): TargetMessage | undefined {
-  try {
-    const message = JSON.parse(text) as TargetMessage | null;
-    return typeof message === 'object' && message !== null ? message : undefined;
-  } catch {
-    return undefined;
-  }
+  const message = parseJson(text);
+  return isObject(message) ? message as TargetMessage : undefined;
 }

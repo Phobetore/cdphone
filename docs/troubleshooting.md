@@ -9,7 +9,7 @@ cdphone doctor
 
 Add `-t local` if you use the browser of the computer and no phone.
 
-## The phone is not in the list
+## The phone is missing, or cannot be used
 
 | `cdphone devices` says | What to do |
 |---|---|
@@ -17,11 +17,12 @@ Add `-t local` if you use the browser of the computer and no phone.
 | `unauthorized` | Unlock the phone and accept "Allow USB debugging". If you have and nothing changes, plug the phone in again, or run `adb kill-server`. If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
 | `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
 | `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
-| `no_browser` | Run `cdphone open <address>`, which opens the browser of the phone too. If it says that there is none, install Chrome or Brave, or enable it in the settings of Android. |
+| `no browser` | Run `cdphone open <url>`, which opens the browser of the phone too. If it says that there is none, install Chrome or Brave, or enable it in the settings of Android. |
 | `unavailable` | The message gives the reason, such as `adb` that is missing. |
 
-On Linux, `no permissions` means that your account cannot use the USB device. On Debian and Ubuntu, install
-`android-sdk-platform-tools-common`, then plug the phone in again.
+On Linux, `no permissions` in the answer of `cdphone doctor` means that your account cannot use the USB device, and
+`cdphone devices` then says `unauthorized`. On Debian and Ubuntu, install `android-sdk-platform-tools-common`, then plug
+the phone in again.
 
 ## The page does not load on the phone
 
@@ -36,7 +37,7 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 - The page may be blocked by a script that never ends. `cdphone open` gets out of it, with a new tab. If the page shows
   one dialog box after the other, run it a second time.
 - With `--current-tab`, a dialog box may be open on the phone. Answer it, or add
-  [`--dialogs`](commands.md#the-dialog-boxes-of-the-page).
+  [`--dialogs accept`](commands.md#the-dialog-boxes-of-the-page).
 - `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
 - Another application may cover the browser of the phone, or ask you something. Look at its screen.
 

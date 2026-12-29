@@ -5,9 +5,7 @@ import { headline, suggestion } from '../src/cli/ui/layout.js';
 import { drawImage } from '../src/cli/ui/preview.js';
 import { createStyle, lookOf, type Look } from '../src/cli/ui/style.js';
 import { alignColumns } from '../src/cli/ui/table.js';
-import {
-  cutEnd, cutMiddle, onOneLine, printable, printableColours, widthOf, wrap,
-} from '../src/cli/ui/text.js';
+import { cutMiddle, onOneLine, printable, printableColours, widthOf, wrap } from '../src/cli/ui/text.js';
 import { createWait } from '../src/cli/ui/wait.js';
 
 const plain: Look = { columns: 80, rows: 24, hasColors: false, hasImages: false, hasUnicode: true };
@@ -44,12 +42,13 @@ test('printableColours keeps the colours, and nothing else that a terminal would
   assert.equal(printableColours(others), ']52;c;cm0=[2J[?25l2Jend');
 });
 
-test('cutMiddle keeps both ends of an address, and cutEnd its beginning', () => {
+test('cutMiddle keeps both ends of an address, or its beginning when there is no room for them', () => {
   const address = 'https://example.com/a/long/way/to/page.html';
   assert.equal(cutMiddle(address, 43, '\u2026'), address);
   assert.equal(cutMiddle(address, 25, '\u2026'), 'https://exam\u2026to/page.html');
   assert.equal(cutMiddle(address, 25, '...'), 'https://exa...o/page.html');
-  assert.equal(cutEnd(address, 10, '\u2026'), 'https://e\u2026');
+  assert.equal(cutMiddle(address, 2, '\u2026'), 'h\u2026');
+  assert.equal(cutMiddle(address, 3, '...'), 'htt');
   // Half of a wide character does not fit.
   assert.equal(cutMiddle('\u6771\u4eac\u5927\u5b66\u6821', 6, '\u2026'), '\u6771\u2026\u6821');
   const emoji = '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}';

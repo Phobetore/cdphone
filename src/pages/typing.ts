@@ -1,7 +1,7 @@
 import { Budget } from '../core/budget.js';
-import { ToolError, toToolError } from '../core/errors.js';
+import { isTimeout, ToolError } from '../core/errors.js';
 import { lengthOf } from '../core/text.js';
-import { askElements, locate, nameOf, type ElementInfo, type FieldState } from './elements.js';
+import { askElements, locate, LOOK, nameOf, type ElementInfo, type FieldState } from './elements.js';
 import { parseKey, type KeyStroke } from './keys.js';
 import type { Limits, PageSession } from './page-session.js';
 
@@ -44,7 +44,7 @@ const FOCUS_LIMIT_MS = 3000;
 const CHECK_LIMIT_MS = 2000;
 const SELECT_ALL = parseKey('ctrl+a') as KeyStroke;
 const BACKSPACE = parseKey('backspace') as KeyStroke;
-const HOW_TO_FOCUS = 'Touch a field first, with "cdphone touch", or give its selector with --into <selector>.';
+const HOW_TO_FOCUS = 'Name the field with --into <css>, or touch it first, with "cdphone touch tap <x> <y>".';
 
 const IN_PAGE = String.raw`
   /** What has the focus, even inside a shadow root or a frame of the same site. */
@@ -175,8 +175,7 @@ export async function typeText(
     await page.touch({ kind: 'tap', x, y }, limits());
     if (!await ask<boolean>(`awaitFocus(${Math.min(FOCUS_LIMIT_MS, budget.left / 2)})`)) {
       throw new ToolError('bad_usage', `Touching ${nameOf(hit)} did not put the cursor in a field`, {
-        hint: 'Check that the selector given to --into leads to the field itself. "cdphone shot" shows the page as it '
-          + 'is now.',
+        hint: `Check that the selector given to --into leads to the field itself. ${LOOK}`,
       });
     }
   }
@@ -205,7 +204,7 @@ export async function typeText(
   try {
     outcome = await ask<Outcome>(`check(${JSON.stringify(expected)}, ${clears})`, limits(CHECK_LIMIT_MS));
   } catch (e) {
-    if (toToolError(e).code !== 'timeout') throw e;
+    if (!isTimeout(e)) throw e;
     return { field, length: total, note: `The page is busy: check what ${name} holds now.` };
   }
   if (text) return { field, ...conclude(name, total, outcome, isEmpty) };

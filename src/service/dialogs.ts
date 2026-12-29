@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Budget } from '../core/budget.js';
-import { ToolError, toToolError } from '../core/errors.js';
+import { toToolError } from '../core/errors.js';
 import { excerptOf } from '../core/text.js';
 import { asksSomething, type Dialog, type DialogAnswer, type DialogRule } from '../pages/page-session.js';
 
@@ -63,9 +63,9 @@ export class Dialogs implements DialogRule {
 
   /** What to say of a command that has failed: the dialog box that is open is often the reason. */
   explain(failure: unknown): unknown {
-    const { code, message, retryable, details } = toToolError(failure);
-    if (!this.#left || (!this.#left.isNew && code !== 'timeout')) return failure;
-    return new ToolError(code, message, { hint: this.#describeLeft(this.#left.dialog), retryable, details });
+    const error = toToolError(failure);
+    if (!this.#left || (!this.#left.isNew && error.code !== 'timeout')) return failure;
+    return error.with({ hint: this.#describeLeft(this.#left.dialog) });
   }
 
   /** Leaves the page the time to ask what the user has chosen an answer for, after a gesture that began at "since". */

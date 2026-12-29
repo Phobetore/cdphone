@@ -1,7 +1,7 @@
 import { arch, cpus, release, version } from 'node:os';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import type { Config } from '../core/config.js';
-import { ToolError, toToolError } from '../core/errors.js';
+import { isTimeout, ToolError, toToolError } from '../core/errors.js';
 import {
   findChrome, launchChrome, nameOfBrowser, sweepOrphanBrowsers, type LaunchedChrome,
 } from './local-chrome.js';
@@ -128,19 +128,19 @@ class LocalDriver implements Driver {
   async #keepRunning(slot: Slot): Promise<void> {
     if (slot.browser && await isRunning(slot.browser)) return;
     this.#discard(slot);
-    if (slot.failure && Date.now() < slot.failure.retryAt) return;
+    if (slot.failure && performance.now() < slot.failure.retryAt) return;
     try {
       slot.browser = await this.#launch(slot.backend);
       slot.failure = undefined;
     } catch (e) {
       this.#hasFailed = true;
-      slot.failure = { error: toToolError(e), retryAt: Date.now() + RELAUNCH_DELAY_MS };
+      slot.failure = { error: toToolError(e), retryAt: performance.now() + RELAUNCH_DELAY_MS };
     }
   }
 
   async #launch(backend: string): Promise<Slot['browser']> {
     const { profileRoot, launchTimeoutMs: timeoutMs = LAUNCH_LIMIT_MS } = this.opts;
-    const deadline = Date.now() + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
     const chromePath = findChrome(this.cfg.chromePath);
     const chrome = await launchChrome({
       chromePath,
@@ -151,11 +151,11 @@ class LocalDriver implements Driver {
       onCleanUp: (work) => this.#finishLater(work),
     });
     try {
-      const version = await getVersion(chrome.base, Math.max(FIRST_ANSWER_LIMIT_MS, deadline - Date.now()));
+      const version = await getVersion(chrome.base, Math.max(FIRST_ANSWER_LIMIT_MS, deadline - performance.now()));
       return { chrome, version, path: chromePath };
     } catch (e) {
       this.#finishLater(chrome.kill());
-      if (toToolError(e).code !== 'timeout') throw e;
+      if (!isTimeout(e)) throw e;
       throw new ToolError('timeout', `${chromePath} opened its debugging port, but did not answer in time`, {
         hint: 'This computer may be too busy: run the command again in a minute.',
       });
@@ -190,6 +190,6 @@ async function isRunning({ chrome, version: launched }: NonNullable<Slot['browse
     return webSocketDebuggerUrl === launched.webSocketDebuggerUrl;
   } catch (e) {
     // A browser too busy to answer keeps its pages, unless it has ended meanwhile.
-    return toToolError(e).code === 'timeout' && chrome.isRunning();
+    return isTimeout(e) && chrome.isRunning();
   }
 }

@@ -1,8 +1,9 @@
-import { request } from 'node:http';
 import { text } from 'node:stream/consumers';
 import type { Envelope } from '../core/envelope.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { request } from '../core/http.js';
 import { readState, type State } from '../core/state.js';
+import { isObject, parseJson } from '../core/values.js';
 
 /** What the service answers to every command once it has begun to stop. */
 export const STOPPING = 'The service is stopping';
@@ -28,12 +29,12 @@ export async function callService<T>(
   const state = await readState();
   if (!state) throw new NoService('The service is not running');
   const { status, content } = await post(state, command, JSON.stringify(body), timeoutMs);
-  const envelope = parse(content);
+  const envelope = parseJson(content);
   // The port may belong to another program by now, or to the service of another directory, which refuses the token.
-  if (!envelope || status === 403) {
+  if (!isObject(envelope) || !('ok' in envelope) || status === 403) {
     throw new NoService(`The service is not running: another program answers on its port, ${state.controlPort}`);
   }
-  return envelope as Envelope<T>;
+  return envelope as unknown as Envelope<T>;
 }
 
 async function post(
@@ -71,14 +72,5 @@ async function post(
     throw new ToolError('service_not_running', message);
   } finally {
     req.destroy();
-  }
-}
-
-function parse(content: string): object | undefined {
-  try {
-    const answer: unknown = JSON.parse(content);
-    return typeof answer === 'object' && answer !== null && 'ok' in answer ? answer : undefined;
-  } catch {
-    return undefined;
   }
 }

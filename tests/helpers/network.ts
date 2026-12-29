@@ -1,5 +1,4 @@
 import { request, type IncomingMessage } from 'node:http';
-import { connect } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { text } from 'node:stream/consumers';
 import { withTimeout } from '../../src/core/errors.js';
@@ -27,12 +26,3 @@ export async function send(
   }), timeoutMs, path);
   return { status: res.statusCode, headers: res.headers, body: await withTimeout(text(res), timeoutMs, path) };
 }
-
-export const connects = (host: string, port: number) => new Promise<boolean>((resolve) => {
-  const socket = connect({ host, port, timeout: 1000 });
-  const settle = (connected: boolean) => () => {
-    socket.destroy();
-    resolve(connected);
-  };
-  socket.on('connect', settle(true)).on('error', settle(false)).on('timeout', settle(false));
-});

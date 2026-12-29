@@ -21,7 +21,8 @@ default values:
 | `serve.dir`, `serve.port` | The directory to serve, as with `--serve`, and its port. The file of a project can only name a directory of this project. |
 | `gateway.basePort` | Each new browser of a phone gets the first free port from this one up. Those of the computer start 100 higher, and the WebViews of the phones 200 higher. |
 | `gateway.metricsOverride` | What to do on a phone with a message that sets the size of the page: `ignore`, `pass` or `refuse`. |
-| `gateway.raw` | Passes every byte between a script and the browser as it is, without any of the corrections above. Only in [your own file](#your-own-settings). |
+| `gateway.raw` | Passes every byte between a script and the browser as it is, without [what cdphone changes for a phone](scripting.md#what-differs-on-a-phone) and without its checks of the requests: only those of the browser itself then keep web pages out. Only in [your own file](#your-own-settings). |
+| `local.enabled`, `android.enabled` | `false` leaves out the browser of the computer, or the phones, as `--no-local` and `--no-android` do. |
 | `local.backends` | Launches one browser of the computer for each of these values of Chrome's `--use-angle`, such as `["default", "swiftshader"]`. Their targets are `local:default` and `local:swiftshader`. |
 | `local.chromePath` | The browser of the computer to use. Only in [your own file](#your-own-settings). |
 | `local.headless` | Set it to `false` to see the window of this browser. |
@@ -29,7 +30,7 @@ default values:
 | `android.reversePorts` | Other ports of the computer that the phones can reach at their own `localhost`, such as `[3000]` for an API that your page calls. They open as soon as a phone is ready. `open` takes care of the port of the page. |
 | `aliases` | Short names for targets: `{ "pixel": "R5CT1234:chrome" }` allows `-t pixel`. |
 | `target` | What the commands use without `-t`: anything that `-t` takes, such as an alias, `"pixel"` or `"local"`. |
-| `timeouts` | The time limits, in milliseconds: of `open`, of the start of the service, of each call to `adb`, and of the other commands. `down` does not follow them: it can take up to 60 seconds, unless `--timeout` says otherwise. |
+| `timeouts` | The time limits, in milliseconds: `openMs` for `open`, `upMs` for the start of the service, `adbMs` for each call to `adb`, and `commandMs` for the other commands. `down` does not follow them: it can take up to 60 seconds, unless `--timeout` says otherwise. |
 
 Relative paths start from the directory of the file. The service reads it when it starts: after a change, run
 `cdphone down`, and the next command starts it again. Only `target` counts at once, unless it names a new alias.

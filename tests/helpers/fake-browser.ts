@@ -9,7 +9,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectToBrowser } from '../../src/cdp/browser.js';
 import { MAX_PAYLOAD } from '../../src/cdp/client.js';
-import { getVersion, listTargets, newTarget } from '../../src/cdp/http.js';
+import { getVersion, listTargets, newTarget, socketAt } from '../../src/cdp/http.js';
+import { listenOnLocalhost } from '../../src/core/ports.js';
 import { cleanUp } from './cleanup.js';
 import { tempDir } from './system.js';
 
@@ -130,7 +131,7 @@ export async function browserOfPhone(
     }
     client.pause();
     const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
-    const upstream = new WebSocket(isPage ? `${base.replace('http', 'ws')}${url}` : webSocketDebuggerUrl!);
+    const upstream = new WebSocket(isPage ? socketAt(base, url) : webSocketDebuggerUrl!);
     client.on('close', () => upstream.close());
     upstream.on('close', () => client.close());
     upstream.on('error', () => client.terminate());
@@ -168,14 +169,14 @@ export async function browserOfPhone(
       upstream.send(JSON.stringify(message));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = await listenOnLocalhost(server, 0);
   cleanUp(t, () => {
     for (const client of webSockets.clients) client.terminate();
     server.close();
     server.closeAllConnections();
   });
   return {
-    port: (server.address() as AddressInfo).port,
+    port,
     opened,
     asked,
     /** Makes the page kept ready answer what it was asked, and what it will be. */

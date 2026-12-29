@@ -1,5 +1,6 @@
 import type { Adb } from '../adb/adb.js';
 import { ToolError, toToolError } from '../core/errors.js';
+import { Queue } from '../core/queue.js';
 import { shellArgument } from '../core/shell.js';
 
 const RETRY_DELAY_MS = 10_000;
@@ -27,7 +28,8 @@ export class ReversePorts {
   readonly #leftovers = new Map<number, number>();
   /** Why the phone refuses some ports, and when to try again. */
   readonly #refusals = new Map<number, { error: ToolError; retryAt: number }>();
-  #turn: Promise<unknown> = Promise.resolve();
+  /** One thing at a time: a port that has just been opened must not look like that of another tool. */
+  readonly #turns = new Queue();
   #isClosed = false;
 
   constructor(private readonly opts: Options) {}
@@ -49,7 +51,7 @@ export class ReversePorts {
    * be reached.
    */
   open(wanted: ReadonlyMap<number, number>, { insist = false } = {}): Promise<Map<number, number | ToolError>> {
-    return this.#inTurn(async () => {
+    return this.#turns.add(async () => {
       const outcomes = new Map<number, number | ToolError>();
       if (this.#isClosed || wanted.size + this.#leftovers.size === 0) return outcomes;
       let found: Map<number, string>;
@@ -86,7 +88,7 @@ export class ReversePorts {
   /** Closes what cdphone has opened. Nothing is opened afterwards. */
   close(): Promise<void> {
     this.#isClosed = true;
-    return this.#inTurn(async () => {
+    return this.#turns.add(async () => {
       if (this.opened.size === 0) return;
       const found = await this.#list();
       await this.#close(this.#leftovers, found);
@@ -111,13 +113,6 @@ export class ReversePorts {
   /** Asked each time: adb closes these ports without a word when the connection is lost, even for a moment. */
   #list(): Promise<Map<number, string>> {
     return this.opts.adb.listReverses(this.opts.serial);
-  }
-
-  /** One thing at a time: a port that has just been opened must not look like that of another tool. */
-  #inTurn<T>(work: () => Promise<T>): Promise<T> {
-    const done = this.#turn.then(work);
-    this.#turn = done.catch(() => {});
-    return done;
   }
 
   /** Gives the same as "open", for one port. "to" is where it leads already. */
@@ -208,7 +203,7 @@ const problemWith = (port: number) => `The phone cannot reach port ${port} of th
 /** "useAnother" is the end of the advice, for a port that cannot be freed. */
 function refused(port: number, useAnother: string, error: ToolError): ToolError {
   const { code, message, retryable, details } = error;
-  if (code !== 'port_in_use') return new ToolError(code, `${problemWith(port)}: ${message}`, error);
+  if (code !== 'port_in_use') return error.with({ message: `${problemWith(port)}: ${message}` });
   const [reason, hint] = /permission denied/i.test(message)
     ? [`Android does not let adb open port ${port}`, 'Only the ports from 1024 up can be used there: ']
     : ['this port is already in use on the phone', 'Close the application of the phone that uses it, or '];

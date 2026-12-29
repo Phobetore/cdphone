@@ -15,7 +15,7 @@ import { failsWith } from './helpers/errors.js';
 import { freePort } from './helpers/network.js';
 import { serve } from './helpers/page.js';
 import { runService, testConfig } from './helpers/service.js';
-import { setEnv, tempDir } from './helpers/system.js';
+import { setEnv, tempDir, until } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 const token = 'a'.repeat(64);
@@ -83,9 +83,7 @@ function spawnService(t: TestContext, options: string | undefined, preload?: str
 }
 
 async function whenReady(): Promise<void> {
-  for (const deadline = Date.now() + 30_000; !await readState(); await sleep(50)) {
-    assert.ok(Date.now() < deadline, 'the service did not start');
-  }
+  await until(readState, 'the service starts');
 }
 
 test('the service runs in a process of its own until shutdown', async (t) => {
@@ -148,9 +146,7 @@ test('a rejection that nothing handles is logged, and the service goes on', asyn
   `)}`;
   const options = JSON.stringify({ config: await testConfig(undefined), cwd: home });
   const { ended, log } = spawnService(t, options, preload);
-  for (const deadline = Date.now() + 30_000; !log().includes('left alone'); await sleep(20)) {
-    assert.ok(Date.now() < deadline, 'nothing was logged');
-  }
+  await until(() => log().includes('left alone'), 'the failure is logged');
   assert.ok((await callService('status', {}, { timeoutMs })).ok);
   assert.ok((await callService('shutdown', {}, { timeoutMs })).ok);
   const { code, stderr } = await ended;

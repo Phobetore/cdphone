@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../cdp/client.js';
+import { socketAt } from '../cdp/http.js';
 import { CREATE, type Ask, type TargetInfo, type TargetMessage, type TargetMessages } from './target-messages.js';
 
 const QUESTION = 'Page.getFrameTree';
@@ -61,7 +62,7 @@ export class SilentPages {
   }
 
   async #converse(id: string, type: string, signal: AbortSignal): Promise<void> {
-    const url = `${(await this.cdpBase()).replace('http', 'ws')}/devtools/page/${id}`;
+    const url = socketAt(await this.cdpBase(), `/devtools/page/${id}`);
     const client = await CdpClient.connect(url, { timeoutMs: CONNECTION_LIMIT_MS, signal });
     try {
       if (type === 'tab') {

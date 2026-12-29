@@ -7,7 +7,8 @@ import { activateTarget, closeTarget, newTarget } from '../src/cdp/http.js';
 import { Budget } from '../src/core/budget.js';
 import { ToolError } from '../src/core/errors.js';
 import type { TargetHandle } from '../src/drivers/types.js';
-import type { ConsoleEntry, PageSession } from '../src/pages/page-session.js';
+import type { ConsoleEntry } from '../src/pages/console.js';
+import type { PageSession } from '../src/pages/page-session.js';
 import { ShownTab } from '../src/service/shown-tab.js';
 import { findShownTab, listTabs as listTabsOf, waitForTabs } from '../src/service/tabs.js';
 import { listTabs, sharedChrome, watchSessions } from './helpers/chrome.js';
@@ -15,12 +16,9 @@ import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
 import { html, serve } from './helpers/page.js';
+import { until } from './helpers/system.js';
 
 const timeoutMs = 30_000;
-
-const until = async (what: string, isDone: () => Promise<boolean>) => {
-  for (const end = Date.now() + timeoutMs; !await isDone(); await sleep(20)) assert.ok(Date.now() < end, what);
-};
 
 /** The browser of a phone, the means to use it by hand, and the one to read the console of the tab that it shows. */
 async function phoneBrowser(t: TestContext, stayMs?: number) {
@@ -50,7 +48,7 @@ async function phoneBrowser(t: TestContext, stayMs?: number) {
   };
   const showTab = async (id: string) => {
     await activateTarget(base, id, timeoutMs);
-    await until('the tab is not in front', async () => (await listTabs(base))[0]?.id === id);
+    await until(async () => (await listTabs(base))[0]?.id === id, 'the tab is in front');
   };
   /** The numbers and the texts of the console, as a command gets them. */
   const read = async (since?: number) => {
@@ -105,7 +103,7 @@ test('a silent browser is brought to the front, and gives its tabs whether it wa
   });
   // Left to itself, the first request would last as long as this.
   assert.deepEqual(await listOfFrozen(2 * timeoutMs), tabs);
-  await until('the first request is still waiting', async () => isLeft);
+  await until(() => isLeft, 'the first request is given up');
 
   const listOfSilent = await browserThat(() => {});
   await assert.rejects(listOfSilent(), failsWith('timeout'));
@@ -122,7 +120,7 @@ test('the tab whose console was read is left a while after the last look at it',
   await read();
   for (const end = Date.now() + 3000; Date.now() < end; await sleep(100)) assert.ok(shown.console(1));
   assert.ok((await inUse()).includes(id));
-  await until('the tab was not left', async () => !(await inUse()).includes(id));
+  await until(async () => !(await inUse()).includes(id), 'the tab is left');
   assert.equal(shown.console(1), undefined);
 });
 
@@ -141,12 +139,12 @@ test('the numbers of the console go on once the tab was left, and nothing is tol
   assert.deepEqual(await read(), { cursor: 3, said: before });
   assert.deepEqual(shown.console(3), { entries: [], cursor: 3 });
   await run('console.log("while it is there")');
-  await until('nothing was heard', async () => shown.console(3)?.cursor === 4);
+  await until(() => shown.console(3)?.cursor === 4, 'the console is heard');
 
   await run('console.log("just before it leaves")');
   await leave();
   await shown.release();
-  await until('the tab was not left', async () => !(await inUse()).includes(id));
+  await until(async () => !(await inUse()).includes(id), 'the tab is left');
   assert.equal(shown.console(1), undefined);
   const again = [...before, [4, 'while it is there'], [5, 'just before it leaves']];
   assert.deepEqual(await read(4), { cursor: 5, said: again.slice(4) });
@@ -167,7 +165,7 @@ test('to follow the console of a tab never leads to another one, nor brings it b
   await a.run('console.log("a again")');
   for (const isLeft of [false, true]) {
     if (isLeft) await shown.release();
-    await until('nothing was heard', async () => (await read(1)).cursor === 2);
+    await until(async () => (await read(1)).cursor === 2, 'the console is heard');
     assert.deepEqual(await read(1), { cursor: 2, said: [[2, 'a again']] });
   }
   assert.equal(await a.run('document.visibilityState'), 'hidden');
@@ -177,12 +175,12 @@ test('to follow the console of a tab never leads to another one, nor brings it b
   const { cursor, said } = await read();
   assert.deepEqual(said, [[cursor, 'b']]);
   await closeTarget(base, b.id, timeoutMs);
-  await until('the tab is still there', async () => !(await listTabs(base)).some(({ id }) => id === b.id));
+  await until(async () => !(await listTabs(base)).some(({ id }) => id === b.id), 'the tab is closed');
   let problem: unknown;
-  await until('the end of the tab is not told', async () => {
+  await until(async () => {
     await read(cursor).catch((e: unknown) => { problem = e; });
     return problem !== undefined;
-  });
+  }, 'the end of the tab is told');
   assert.ok(failsWith('browser_not_running', /is closed$/)(problem));
   assert.match((problem as ToolError).hint, /Without --since/);
   await showTab(a.id);
@@ -205,10 +203,10 @@ test('those who follow two tabs at once each get all that their tab says, and no
   /** What a follower gets once its tab has said this. */
   const next = async (since: number, text: string) => {
     let answer = await read(since);
-    await until(`"${text}" was not heard`, async () => {
+    await until(async () => {
       if (answer.said.length === 0) answer = await read(since);
       return answer.said.length > 0;
-    });
+    }, `"${text}" is heard`);
     assert.deepEqual(answer.said.map(([, heard]) => heard), [text]);
     return answer.cursor;
   };
@@ -273,13 +271,13 @@ test('two looks at once leave a single session, and a tab that has crashed says 
   const alive = { cursor: 1, said: [[1, 'alive']] };
   assert.deepEqual(await Promise.all([read(), read()]), [alive, alive]);
   await shown.release();
-  await until('a session is left', async () => !(await inUse()).includes(id));
+  await until(async () => !(await inUse()).includes(id), 'the tab is left');
 
   assert.deepEqual(await read(), alive);
   const { webSocketDebuggerUrl } = (await listTabs(base)).find((tab) => tab.id === id)!;
   const devtools = await CdpClient.connect(webSocketDebuggerUrl, { timeoutMs });
   devtools.send('Page.crash').catch(() => {});
-  await until('the crash is not told', async () => (await read(1)).cursor === 2);
+  await until(async () => (await read(1)).cursor === 2, 'the crash is told');
   const crash = { cursor: 2, said: [[2, 'The page has crashed']] };
   assert.deepEqual(await read(1), crash);
   // It is told once to each of those who follow the tab, which can then wait for its page to be loaded again.
@@ -288,10 +286,10 @@ test('two looks at once leave a single session, and a tab that has crashed says 
   assert.deepEqual(await read(1), crash);
   await devtools.send('Page.navigate', { url: `${site}/` });
   let answer: Awaited<ReturnType<typeof read>> | undefined;
-  await until('the page is not back', async () => {
+  await until(async () => {
     answer = await read(2).catch((e: ToolError) => { if (!isPassing(e)) throw e; return undefined; });
     return answer?.cursor === 3;
-  });
+  }, 'the page is back');
   assert.deepEqual(answer, { cursor: 3, said: [[3, 'alive']] });
   assert.deepEqual(await read(), answer);
   await devtools.close();

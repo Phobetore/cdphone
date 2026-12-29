@@ -3,15 +3,17 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { RequestListener } from 'node:http';
-import { connect, createServer, type AddressInfo } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { listenOnLocalhost } from '../src/core/ports.js';
+import { isAlive } from '../src/core/state.js';
 import { version } from '../src/core/version.js';
 import { chromeOrSkip } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { newProject } from './helpers/cli.js';
 import { serve } from './helpers/page.js';
-import { isRunning, tempDir } from './helpers/system.js';
+import { tempDir } from './helpers/system.js';
 
 const ROOT = join(import.meta.dirname, '..');
 const OLD = '0.0.1';
@@ -43,7 +45,7 @@ test('after an update, the service that still runs is replaced by that of the co
   const { envelope, stderr } = await answer('eval', '6 * 7', '-t', 'local');
   assert.equal(envelope.ok && envelope.data.value, 42);
   assert.match(stderr, new RegExp(`^The service of cdphone ${OLD} was still running, .* cdphone ${version}\\. .*\\n`));
-  assert.equal(isRunning(old.pid), false);
+  assert.equal(isAlive(old.pid), false);
   const { data: status } = await call('status');
   assert.deepEqual([status.version, status.serve.dir, status.drivers], [version, old.serve.dir, ['local']]);
   assert.equal(status.targets[0].gatewayPort, old.targets[0].gatewayPort);
@@ -54,8 +56,7 @@ test('a service of another version that a script uses is left, and only asked fo
   const { answer, call, dir, failure, pretend } = await newProject(t, { local: { enabled: false } });
   const received: string[] = [];
   const used = createServer((socket) => socket.on('error', () => {}));
-  await new Promise<void>((resolve) => used.listen(0, '127.0.0.1', resolve));
-  const { port: gatewayPort } = used.address() as AddressInfo;
+  const gatewayPort = await listenOnLocalhost(used, 0);
   const script = connect(gatewayPort, '127.0.0.1');
   cleanUp(t, () => {
     script.destroy();

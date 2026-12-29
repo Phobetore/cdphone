@@ -9,13 +9,14 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { test, type TestContext } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { withTimeout, type ToolError } from '../src/core/errors.js';
+import { answers } from '../src/core/ports.js';
 import { startStaticServer } from '../src/serve/static.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { connects, hasIpv6, send } from './helpers/network.js';
+import { hasIpv6, send } from './helpers/network.js';
 import { openPage, serve as servePages } from './helpers/page.js';
+import { until } from './helpers/system.js';
 
 const timeoutMs = 10_000;
 
@@ -36,7 +37,8 @@ async function serve(t: TestContext, files: Record<string, string | Buffer> = {}
 /** The name that Windows also gives to a long one, such as RUNNER~1, or the same name when it gives none. */
 function shortName(path: string): string {
   const command = `for %I in ("${path}") do @echo %~snxI`;
-  return spawnSync('cmd.exe', ['/d', '/c', command], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
+  const { stdout } = spawnSync('cmd.exe', ['/d', '/c', command], { encoding: 'utf8', windowsVerbatimArguments: true });
+  return stdout.trim();
 }
 
 const get = (url: string) => fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
@@ -476,9 +478,9 @@ test('a root that is not a directory → bad_usage', async (t) => {
 
 test('listens on 127.0.0.1 only', async (t) => {
   const { server } = await serve(t);
-  assert.equal(await connects('127.0.0.1', server.port), true);
+  assert.equal(await answers('127.0.0.1', server.port), true);
   // A server open to every address would answer on these, as well as on the network.
-  for (const host of ['127.0.0.2', '::1']) assert.equal(await connects(host, server.port), false, host);
+  for (const host of ['127.0.0.2', '::1']) assert.equal(await answers(host, server.port), false, host);
 });
 
 test('busy port → port_in_use', async (t) => {
@@ -530,7 +532,7 @@ test('close ends the connections that are still open, and can be called twice', 
   await withTimeout(Promise.all([server.close(), server.close()]), 2000, 'close');
   await withTimeout(idleClosed, 2000, 'the idle connection');
   await assert.rejects(text(download));
-  assert.equal(await connects('127.0.0.1', server.port), false);
+  assert.equal(await answers('127.0.0.1', server.port), false);
 });
 
 test('a client that leaves during a download does not disturb the server', async (t) => {
@@ -568,9 +570,7 @@ test('no file stays open once the answer has ended', async (t) => {
   await send(server.port, '/empty.txt');
 
   for (const name of Object.keys(files)) {
-    for (const deadline = Date.now() + 2000; isOpen(join(root, name)); await sleep(20)) {
-      assert.ok(Date.now() < deadline, `${name} is still open`);
-    }
+    await until(() => !isOpen(join(root, name)), `${name} is closed`, 2000);
   }
   assert.deepEqual(warnings, []);
 });

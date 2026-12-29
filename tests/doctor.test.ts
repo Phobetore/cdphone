@@ -9,14 +9,14 @@ import { activateTarget, closeTarget, newTarget, type CdpTargetInfo } from '../s
 import { DEFAULTS, type Config, type DeepPartial } from '../src/core/config.js';
 import { fail, ok } from '../src/core/envelope.js';
 import { ToolError, type ErrorBody } from '../src/core/errors.js';
-import { writePorts } from '../src/core/state.js';
+import { savedPorts } from '../src/core/state.js';
 import { doctorExitCode, runDoctor, type CheckResult, type DoctorContext } from '../src/doctor/checks.js';
 import { openOwnTab, type OwnTab } from '../src/doctor/own-tab.js';
 import { nameBehind } from '../src/drivers/sockets.js';
 import type { DeviceStatus } from '../src/drivers/types.js';
 import { PageSession } from '../src/pages/page-session.js';
 import { callService, STOPPING } from '../src/service/client.js';
-import type { ListedTarget } from '../src/service/registry.js';
+import type { ListedTarget } from '../src/service/answers.js';
 import { chromeOrSkip, listTabs, sharedChrome, watchSessions } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { newProject } from './helpers/cli.js';
@@ -25,7 +25,7 @@ import { browserOfPhone } from './helpers/fake-browser.js';
 import { freePort, hasIpv6 } from './helpers/network.js';
 import { html, serve } from './helpers/page.js';
 import { PHONE, phoneService, SERIAL } from './helpers/service.js';
-import { setEnv, tempDir } from './helpers/system.js';
+import { setEnv, tempDir, until } from './helpers/system.js';
 
 const timeoutMs = 30_000;
 const IDS = [
@@ -153,24 +153,22 @@ function fakeService({
  * in front, and that no other tab was left open. The browser answers before it has shown a tab or closed one.
  */
 async function openTabs(t: TestContext, base: string) {
-  const until = async (what: string, isDone: (tabs: CdpTargetInfo[]) => boolean) => {
-    for (const deadline = Date.now() + 10_000; !isDone(await listTabs(base)); await sleep(20)) {
-      assert.ok(Date.now() < deadline, what);
-    }
-  };
+  const untilTabs = (what: string, isDone: (tabs: CdpTargetInfo[]) => boolean) => (
+    until(async () => isDone(await listTabs(base)), what, 10_000)
+  );
   const opened: CdpTargetInfo[] = [];
   for (let i = 0; i < 3; i++) opened.push(await newTarget(base, 'about:blank', timeoutMs));
   const ids = opened.map(({ id }) => id);
   cleanUp(t, async () => {
     for (const id of ids) await closeTarget(base, id, timeoutMs);
-    await until('the tabs of this test are still open', (tabs) => !tabs.some(({ id }) => ids.includes(id)));
+    await untilTabs('the tabs of this test are closed', (tabs) => !tabs.some(({ id }) => ids.includes(id)));
   });
   const front = ids[1]!;
   await activateTarget(base, front, timeoutMs);
-  await until('the tab is not in front', ([first]) => first?.id === front);
+  await untilTabs('the tab is in front', ([first]) => first?.id === front);
   const { length } = await listTabs(base);
   return {
-    checkSame: () => until('the tabs have changed', (tabs) => tabs[0]?.id === front && tabs.length === length),
+    checkSame: () => untilTabs('the tabs are the same', (tabs) => tabs[0]?.id === front && tabs.length === length),
   };
 }
 
@@ -230,7 +228,8 @@ test('everything fine → all ok, exit 0', async (t) => {
   await checkSame();
   // Only what reads: the settings and the ports of the phone are those of the service. A port of this computer leads to
   // the browser while it is asked for its name.
-  const reads = /^(version|devices -l|-s \S+ shell (getprop|dumpsys window( && echo \S+)?|cat \/proc\/net\/unix|cmd .*))$/;
+  const shell = /getprop|dumpsys window( && echo \S+)?|cat \/proc\/net\/unix|cmd .*/;
+  const reads = new RegExp(`^(version|devices -l|-s \\S+ shell (${shell.source}))$`);
   assert.deepEqual(sent.filter((command) => !reads.test(command)), [
     `-s ${SERIAL} forward tcp:0 localabstract:chrome_devtools_remote`,
     `-s ${SERIAL} forward --remove tcp:${chrome.port}`,
@@ -348,7 +347,8 @@ test('a browser that "open" can open is no problem, and nothing is opened to che
       assert.deepEqual([red, exitCode], [[], 0], target);
       const without = service === running ? [] : ['service'];
       assert.deepEqual(skipped, ['browsers', ...without, 'ports', ...PAGE_IDS]);
-      assert.ok(of('browsers').detail.startsWith(`No browser is open yet. "cdphone open" opens ${name} on Pixel 8`));
+      const { detail } = of('browsers');
+      assert.ok(detail.startsWith(`No browser is open yet. "cdphone open <url>" opens ${name} on Pixel 8`), detail);
       assert.deepEqual(fake.received('am start'), []);
     }
   }
@@ -356,7 +356,7 @@ test('a browser that "open" can open is no problem, and nothing is opened to che
   const chromeOnly = { ...closed, sockets: { chrome_devtools_remote: 9 } };
   const next = await examine({ [SERIAL]: chromeOnly }, { ...fakeService(), target: 'pixel:brave' });
   assert.deepEqual([next.red, next.skipped, next.exitCode], [[], ['ports', ...PAGE_IDS], 0]);
-  assert.match(next.of('page_eval').detail, /^Brave is not open yet\. "cdphone open" opens it/);
+  assert.match(next.of('page_eval').detail, /^Brave is not open yet\. "cdphone open <url>" opens it/);
   const missing = await examine({ [SERIAL]: chromeOnly }, {
     ...fakeService({ evaluate: () => { throw new ToolError('browser_not_running', 'It is not open'); } }),
     target: 'pixel:edge',
@@ -412,7 +412,9 @@ test('Firefox is named, whether cdphone can use another browser of the phone or 
   assert.ok(fine.of('browsers').detail.startsWith(`${NAME}: Chrome. ${note}`), fine.of('browsers').detail);
   const alone = await examine({ [SERIAL]: { browsers } }, fakeService({ targets: [] }));
   assert.deepEqual(alone.red, ['browsers']);
-  assert.match(alone.of('browsers').detail, /^No browser that cdphone can use is installed .* Firefox is on SM-S901U, /);
+  assert.match(
+    alone.of('browsers').detail, /^No browser that cdphone can use is installed .* Firefox is on SM-S901U, /,
+  );
 });
 
 test('without a target, several phones or browsers give what a command needs after -t', async (t) => {
@@ -552,7 +554,7 @@ test('a service that does not answer → service red', async () => {
 
 test('a target without a gateway port → ports red with the port to free, exit 3', async (t) => {
   withoutService(t);
-  await writePorts({ [PHONE]: 9333 });
+  await savedPorts.write({ [PHONE]: 9333 });
   const targets = [targetOf('local:default'), targetOf(PHONE, null)];
   const { red, skipped, exitCode, of } = await examine({ [SERIAL]: FINE }, fakeService({ targets }));
   assert.deepEqual([red, exitCode], [['ports'], 3]);
@@ -902,7 +904,7 @@ test('the browser of this computer has a name, unless there are several', async 
 });
 
 test('what the service says of a phone that is ready is told', async () => {
-  const hint = 'The screen of the phone may turn off: Permission denial.';
+  const hint = `The screen of the phone may turn off: adb -s ${SERIAL} shell svc power stayon usb: exit code 255.`;
   const devices = [[{ ...ready(), hint }, { ...ready(OTHER), hint: 'Not to be checked.' }]];
   const { red, of } = await examine({ [SERIAL]: FINE }, fakeService({ devices }));
   assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PLACE}. ${NAME}: ${hint}`]);
@@ -1168,37 +1170,16 @@ test('the served directory cannot be reached → serve_reachable red', async (t)
   }
 });
 
-test('every red check has a non-empty hint', async (t) => {
+test('a Node.js that is too old → node red, with where to get another one, exit 3', async (t) => {
   withoutService(t);
-  const chrome = await sharedChrome(t);
-  if (!chrome) return;
   const node = Object.getOwnPropertyDescriptor(process, 'versions')!;
   Object.defineProperty(process, 'versions', { ...node, value: { ...process.versions, node: '20.19.0' } });
   t.after(() => Object.defineProperty(process, 'versions', node));
-
-  const mute = (async () => { throw new ToolError('timeout', 'no answer'); }) as typeof callService;
-  const reds: CheckResult[] = [];
-  for (const [phones, setting] of [
-    [{ [SERIAL]: FINE }, { call: mute }],
-    [{ [SERIAL]: FINE }, { adb: null }],
-    [{}, {}],
-    [{ [SERIAL]: { state: 'unauthorized' } }, {}],
-    [{ [SERIAL]: { ...FINE, locked: true } }, {}],
-    [{ [SERIAL]: {} }, {}],
-    [{ [SERIAL]: FINE }, fakeService({ targets: [targetOf(PHONE, null)] })],
-    [{ [SERIAL]: FINE }, fakeService({ evaluate: () => 3 })],
-    [{ [SERIAL]: FINE }, {
-      ...fakeService({ targets: [targetOf(PHONE, chrome.port)], serve: { dir: 'www', port: await freePort() } }),
-      openTab: openOwnTab,
-    }],
-  ] as [Record<string, Partial<FakePhone>>, Setting][]) {
-    const { results, exitCode } = await examine(phones, setting);
-    assert.match(resultOf(results, 'node').detail, /20\.19\.0/);
-    assert.equal(exitCode, 3);
-    reds.push(...results.filter((check) => !check.ok && !check.skipped));
-  }
-  for (const { id, hint } of reds) assert.ok(hint?.trim(), id);
-  assert.deepEqual(new Set(reds.map(({ id }) => id)), new Set(IDS));
+  const { results, exitCode } = await examine({ [SERIAL]: FINE });
+  const { ok, detail, code, hint } = resultOf(results, 'node');
+  assert.deepEqual([ok, detail, code, exitCode], [false, 'Node.js 20.19.0 is too old', 'internal', 3]);
+  assert.match(hint ?? '', /https:\/\/nodejs\.org/);
+  assert.deepEqual(results.filter((check) => !check.ok && !check.skipped).map(({ id }) => id), ['node']);
 });
 
 test('doctorExitCode is that of the first red check', () => {

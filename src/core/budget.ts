@@ -1,4 +1,5 @@
-import { ToolError } from './errors.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isTimeout, ToolError, withTimeout } from './errors.js';
 
 /** What an operation is doing, the time it has left for all of its steps, and the signal that ends it before that. */
 export class Budget {
@@ -28,9 +29,28 @@ export class Budget {
     return performance.now() > this.#end - 5;
   }
 
+  /**
+   * Gives what the work gives within the time left, and within "limitMs" if it is shorter. Once the time is up, the
+   * work does not even start: nobody would listen to its failure.
+   */
+  async wait<T>(work: () => Promise<T>, step = this.step, limitMs = Infinity): Promise<T> {
+    const { left } = this;
+    return withTimeout(work(), Math.min(limitMs, left), step, this.signal);
+  }
+
+  /** Waits for a moment before another attempt. If the signal ends it, the next use of the budget tells why. */
+  async pause(ms: number): Promise<void> {
+    await sleep(Math.min(ms, this.left), undefined, { signal: this.signal }).catch(() => {});
+  }
+
   /** What to throw when the operation cannot go on: the reason of the signal, or else a timeout. */
   spent(): unknown {
     if (this.signal?.aborted) return this.signal.reason;
     return new ToolError('timeout', `${this.step} did not finish within ${this.#ms} ms`, { hint: this.hint });
+  }
+
+  /** What to throw in place of a failure. A step that is out of time only knows the time that was left for it. */
+  reasonFor(e: unknown): unknown {
+    return isTimeout(e) ? this.spent() : e;
   }
 }

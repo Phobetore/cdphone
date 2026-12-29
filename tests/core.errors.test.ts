@@ -39,6 +39,26 @@ test('toBody keeps details, even falsy ones', () => {
   assert.equal(new ToolError('timeout', 'x', { details: 0 }).toBody().details, 0);
 });
 
+test('from gives back the error that a body was made of', () => {
+  const body = new ToolError('port_in_use', 'x', { hint: 'h', retryable: true, details: { port: 1 } }).toBody();
+  assert.deepEqual(ToolError.from(body).toBody(), body);
+});
+
+test('with only changes what is given', () => {
+  const cause = new Error('boom');
+  const about = { hint: 'h', retryable: true, details: { port: 1 }, target: 'A' };
+  const error = Object.assign(new ToolError('port_in_use', 'x', about), { cause });
+  const fieldsOf = ({ code, message, hint, retryable, details, target, cause: reason }: ToolError) => (
+    { code, message, hint, retryable, details, target, cause: reason }
+  );
+  const before = { code: 'port_in_use', message: 'x', ...about, cause };
+  assert.deepEqual(fieldsOf(error.with({ message: 'y' })), { ...before, message: 'y' });
+  assert.deepEqual(fieldsOf(error.with({ hint: 'other', target: undefined })), {
+    ...before, hint: 'other', target: undefined,
+  });
+  assert.deepEqual(fieldsOf(error), before);
+});
+
 test('toToolError returns a ToolError unchanged', () => {
   const e = new ToolError('no_device', 'x');
   assert.equal(toToolError(e), e);

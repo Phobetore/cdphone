@@ -253,6 +253,27 @@ test('the first tab of a browser that has just started is waited for, but not fo
   await assert.rejects(givenUp, (e) => e === reason);
 });
 
+test('the tab in use before a lost connection comes back first, even after a more recent one', async (t) => {
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id } = JSON.parse(String(data)) as { id: number };
+    socket.send(JSON.stringify({ id, result: {} }));
+  }));
+  const tabs = ['old'];
+  const browser = await serve(t, { '/json/list': (_req, res) => {
+    res.end(JSON.stringify(tabs.map((id) => (
+      { id, type: 'page', url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/${id}` }
+    ))));
+  } });
+  const handle = { descriptor: PC, cdpBase: async () => browser } as unknown as TargetHandle;
+  const page = new CurrentPage(() => {});
+  cleanUp(t, () => page.release());
+  const tabInUse = () => page.use(handle, new Budget('It', 5000), async ({ tabId }) => tabId);
+  assert.equal(await tabInUse(), 'old');
+  tabs.unshift('recent');
+  await page.release();
+  assert.equal(await tabInUse(), 'old');
+});
+
 /** A page that no command has used yet, in a real browser, and the means to use it as the commands do. */
 async function unusedPage(t: TestContext) {
   const chrome = await sharedChrome(t);
@@ -356,7 +377,7 @@ test('a browser that opens no tab by HTTP is asked through its own connection be
   assert.deepEqual([late.opened.length, late.asked], [1, ['close new']]);
 });
 
-test('a tab that comes by HTTP once nobody waits for it is closed, and its lateness is not that of the page', async (t) => {
+test('a tab that comes by HTTP once nobody waits for it is closed, and is not a page that is late', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
   const site = await serve(t, { '/': '<title>opened</title>' });
@@ -385,6 +406,22 @@ test('a tab that comes by HTTP once nobody waits for it is closed, and its laten
   assert.equal(long.retryable, true);
 });
 
+test('a page is not searched for longer when the clock of this computer is set back', async (t) => {
+  const { now } = Date;
+  let lists = 0;
+  // Once the search has begun.
+  t.mock.method(Date, 'now', () => now() - (lists > 1 ? 10_000 : 0));
+  const browser = await serve(t, { '/json/list': (_req, res) => {
+    lists++;
+    res.end('[]');
+  } });
+  const handle = { descriptor: { id: 'E:chrome' }, cdpBase: async () => browser, openUrl: nothing };
+  const startedAt = performance.now();
+  const { page } = await openOnDevice(handle as unknown as TargetHandle, url, { searchTimeoutMs: 500 });
+  assert.ok(!page && lists > 1);
+  assert.ok(performance.now() - startedAt < 5000);
+});
+
 test('when the tab of the last service cannot be looked for, the log says why there is one more', async (t) => {
   const mutePort = await fakeBrowser(t, () => {});
   const browser = await serve(t, {
@@ -405,7 +442,7 @@ test('when the tab of the last service cannot be looked for, the log says why th
   }
 });
 
-test('the next service finds the tab where the page has gone, even if the browser did not list it in time', async (t) => {
+test('the next service finds the tab where the page has gone, even if it was not listed in time', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
   const { base } = chrome;
@@ -484,7 +521,9 @@ test('the next service finds the tab where the page has gone, even if the browse
   assert.match(line ?? '', /^the next service may not find the tab again, .* did not finish within \d+ ms$/);
   assert.deepEqual(others, []);
   assert.equal(opened, 1);
-  assert.deepEqual(await inService(`${site}/`), ['the tab of the last service is left as it is: its address has changed']);
+  assert.deepEqual(await inService(`${site}/`), [
+    'the tab of the last service is left as it is: its address has changed',
+  ]);
   assert.equal(opened, 2);
 });
 

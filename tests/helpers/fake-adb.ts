@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { createServer, type AddressInfo, type Socket } from 'node:net';
+import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import type { Exec } from '../../src/adb/adb.js';
 import type { ServerAddress } from '../../src/adb/server.js';
+import { listenOnLocalhost } from '../../src/core/ports.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
 
 export const adbFixture = (name: string) =>
@@ -389,6 +390,5 @@ export async function fakeAdbServer(
     });
   });
   cleanUp(t, () => server.close());
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { address: { host: '127.0.0.1', port: (server.address() as AddressInfo).port }, asked };
+  return { address: { host: '127.0.0.1', port: await listenOnLocalhost(server, 0) }, asked };
 }

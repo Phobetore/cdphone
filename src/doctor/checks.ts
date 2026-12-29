@@ -6,21 +6,21 @@ import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { answeringHosts, connectedPorts } from '../core/ports.js';
-import { openStateDir, readPorts, stateDir } from '../core/state.js';
+import { LOG_FILE, openStateDir, savedPorts, stateDir } from '../core/state.js';
 import { version } from '../core/version.js';
 import {
   labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
 import { browserFor, findInstalled, hasFirefox, noneInstalled, slugForName } from '../drivers/browsers.js';
 import { findChrome } from '../drivers/local-chrome.js';
-import { isWebView } from '../drivers/names.js';
+import { isOn, isWebView, slugIn } from '../drivers/names.js';
+import { fullName, nameAmong } from '../drivers/phones.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import { isWebViewSocket, nameBehind } from '../drivers/sockets.js';
 import type { DeviceStatus } from '../drivers/types.js';
+import type { Answers, ListedTarget, ServiceStatus } from '../service/answers.js';
 import { NoService, STOPPING, type callService } from '../service/client.js';
-import { startedWithout, type ListedTarget } from '../service/registry.js';
-import { CHOOSE_PHONE, isNewAlias, KNOW_ALIAS, withSerial } from '../service/selector.js';
-import type { ServiceStatus } from '../service/server.js';
+import { CHOOSE_PHONE, isNewAlias, KNOW_ALIAS, startedWithout, withSerial } from '../service/selector.js';
 import { openOwnTab, type OwnTab } from './own-tab.js';
 
 export interface CheckResult {
@@ -64,6 +64,10 @@ const PHONE_CHECKS: CheckId[] = ['adb', 'devices', 'authorization', 'screen', 'b
 
 /** Goes before the path of the browser that cdphone uses here, at the end of what is said of those of the phones. */
 export const BROWSER_HERE = '. On this computer, cdphone uses ';
+
+/** Why a check of the phones is left out, and how the reason ends for one that needs another check. */
+export const NOT_NEEDED = 'Not needed for the browser of this computer';
+export const becauseOf = (id: string) => ` because of the problem with "${id}"`;
 
 /** The checks as they are given, each with those that it cannot do without. */
 const NEEDS: Record<CheckId, CheckId[]> = {
@@ -187,9 +191,9 @@ class Examination {
 
   async #resultOf(id: CheckId, work: () => Promise<Outcome>): Promise<Omit<CheckResult, 'id'>> {
     const skip = (detail: string) => ({ ok: false, skipped: true, detail });
-    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip('Not needed for the browser of this computer');
+    if (this.#isOnPc && PHONE_CHECKS.includes(id)) return skip(NOT_NEEDED);
     const cause = NEEDS[id].find((need) => isRed(this.#results.get(need)!));
-    if (cause) return skip(`Not checked, because of the problem with "${cause}"`);
+    if (cause) return skip(`Not checked,${becauseOf(cause)}`);
     try {
       const { left, step } = this.#budget;
       const outcome = await withTimeout(work(), left, step);
@@ -225,13 +229,11 @@ class Examination {
 
   /** What to call a phone. Its serial number is long, and only told once unless two phones have the same name. */
   #nameOf(serial: string): string {
-    const name = this.#names.get(serial) ?? serial;
-    return [...this.#names.values()].filter((other) => other === name).length > 1 ? this.#fullNameOf(serial) : name;
+    return nameAmong(this.#names, serial);
   }
 
   #fullNameOf(serial: string): string {
-    const name = this.#names.get(serial) ?? serial;
-    return name === serial ? serial : `${name} (${serial})`;
+    return fullName(serial, this.#names.get(serial) ?? serial);
   }
 
   /** What to call a target, such as "Brave on Redmi Note 13", or a phone. */
@@ -245,13 +247,13 @@ class Examination {
       ))];
       return all.some((known) => known.startsWith('local:') && known !== id) ? id : `${name} on this computer`;
     }
-    const serial = this.#serials.find((known) => id.startsWith(`${known}:`));
+    const serial = this.#serials.find((known) => slugIn(id, known) !== '');
     if (serial === undefined) return id;
     const isOnSame = (target: ListedTarget) => target.serial === serial;
     // Two versions of Chrome have the same name.
     const isClear = !isWebView(id)
       && this.#listed.filter((target) => isOnSame(target) && target.browser.name === name).length === 1;
-    return `${isClear ? name : id.slice(serial.length + 1)} on ${this.#nameOf(serial)}`;
+    return `${isClear ? name : slugIn(id, serial)} on ${this.#nameOf(serial)}`;
   }
 
   async #findPhones(): Promise<Outcome> {
@@ -268,9 +270,7 @@ class Examination {
     })));
     this.#wanted &&= withSerial(this.#wanted, [...this.#names].map(([serial, label]) => ({ serial, label })));
     const wanted = this.#wanted;
-    const chosen = listed.filter(({ serial }) => (
-      wanted === undefined || wanted === serial || wanted.startsWith(`${serial}:`)
-    ));
+    const chosen = listed.filter(({ serial }) => wanted === undefined || isOn(wanted, serial));
     if (chosen.length === 0) {
       const seen = listed.map(({ serial }) => this.#fullNameOf(serial)).join(', ');
       throw new ToolError('target_not_found', `"${wanted}" is not on a connected phone. adb sees ${seen}`, {
@@ -341,7 +341,7 @@ class Examination {
       const hint = 'Show a web page in the application, then run this command again.';
       throw new ToolError('browser_not_running', found.join('; '), { hint });
     }
-    const command = this.#mustChoose ? '"cdphone open <url> -t <phone>"' : '"cdphone open"';
+    const command = `"cdphone open <url>${this.#mustChoose ? ' -t <phone>' : ''}"`;
     const closed = await this.#findClosedBrowsers();
     this.#noteChoice(closed[0]!.serial);
     const places = closed.map(({ serial, name }) => `${name} on ${this.#nameOf(serial)}`).join(', ');
@@ -357,9 +357,9 @@ class Examination {
 
   /** The browser that the target names, when it is one of a phone. */
   get #wantedBrowser(): ReturnType<typeof browserFor> {
-    const id = this.#wantedId;
-    const phone = this.#serials.find((serial) => id?.startsWith(`${serial}:`));
-    return id === undefined || phone === undefined ? undefined : browserFor(id.slice(phone.length + 1));
+    const id = this.#wantedId ?? '';
+    const slug = this.#serials.map((serial) => slugIn(id, serial)).find(Boolean);
+    return slug === undefined ? undefined : browserFor(slug);
   }
 
   /** Whether the target names a browser that is not open, next to another one. "open" can open it too. */
@@ -447,7 +447,7 @@ class Examination {
       return this.#isOnPc || catchingUp.isSpent;
     };
     for (;;) {
-      const { devices, targets } = await this.#ask<{ devices: DeviceStatus[]; targets: ListedTarget[] }>('devices');
+      const { devices, targets } = await this.#ask('devices');
       this.#devices = devices;
       this.#listed = targets;
       const wanted = this.#wanted;
@@ -488,13 +488,13 @@ class Examination {
     if (closed.length === 0) {
       return this.#targets.map(({ id, gatewayPort }) => `${this.#placeOf(id)} has port ${gatewayPort}`).join(', ');
     }
-    const ports = await readPorts();
+    const ports = await savedPorts.read();
     const problems = closed.map(({ id }) => (
       `${this.#placeOf(id)} has no port. cdphone cannot open ${ports[id] ?? 'any'}`
     ));
     throw new ToolError('port_in_use', problems.join('; '), {
       hint: 'Stop the program that uses this port. Or set gateway.basePort to a higher port in cdphone.config.json, '
-        + `then run "cdphone down" and "cdphone up". The reason is in ${join(stateDir(), 'service.log')}.`,
+        + `then run "cdphone down" and "cdphone up". The reason is in ${join(stateDir(), LOG_FILE)}.`,
     });
   }
 
@@ -557,7 +557,8 @@ class Examination {
     }
     if (this.#expected.length === 0) return { skipped: 'No browser is open yet' };
     if (await this.#isWantedClosed()) {
-      return { skipped: `${this.#wantedBrowser!.name} is not open yet. "cdphone open" opens it with the same -t` };
+      const { name } = this.#wantedBrowser!;
+      return { skipped: `${name} is not open yet. "cdphone open <url>" opens it with the same -t` };
     }
     const { left } = this.#budget;
     const timeoutMs = left - Math.min(ANSWER_MARGIN_MS, left / 2);
@@ -565,8 +566,8 @@ class Examination {
     const advice = silent.length > 0 ? [silentBrowserHint(silent.join(', '))] : [];
     const ids = this.#idsToEvaluate;
     await this.#onEach(ids, (id) => this.#compute(id, timeoutMs)).catch((e) => {
-      const { code, message, hint } = toToolError(e);
-      throw new ToolError(code, message, { hint: [hint, ...advice].join(' ') });
+      const error = toToolError(e);
+      throw error.with({ hint: [error.hint, ...advice].join(' ') });
     });
     const others = this.#targets.map(({ id }) => id).filter((id) => isWebView(id) && !ids.includes(id));
     const note = others.length > 0 ? [`Use -t to check a WebView too: ${others.join(', ')}`] : [];
@@ -589,7 +590,7 @@ class Examination {
   /** For a WebView, which opens no tab, or where there is no target: the answer of the service then says why. */
   async #computeInService(id: string, timeoutMs: number): Promise<unknown> {
     try {
-      return (await this.#ask<{ value: unknown }>('eval', { target: id, expression: '1+1', timeoutMs })).value;
+      return (await this.#ask('eval', { target: id, expression: '1+1', timeoutMs })).value;
     } catch (e) {
       // There is one by now, and the service only uses the pages that it has opened.
       if (toToolError(e).code !== 'bad_usage') throw e;
@@ -607,9 +608,9 @@ class Examination {
       this.#tabs.set(target.id, opening);
       return await (await opening).evaluate('1+1', budget.left);
     } catch (e) {
-      const { code, message, hint } = toToolError(e);
-      if (code !== 'browser_not_running' || hint !== hintFor(code)) throw e;
-      throw new ToolError(code, message, {
+      const error = toToolError(e);
+      if (error.code !== 'browser_not_running' || error.hint !== hintFor(error.code)) throw e;
+      throw error.with({
         hint: this.#isOnPc
           ? 'Run "cdphone down", then "cdphone up", then this command again.'
           : 'Bring this browser to the front on the phone, then run this command again.',
@@ -674,13 +675,12 @@ class Examination {
   }
 
   #explain(e: unknown, serial: string, port: number): ToolError {
-    const { code, message } = toToolError(e);
     // What the service knows of the phone is often the very reason.
     const known = this.#statusOf(serial)?.hint;
     const [first, where] = this.#isOnPc
       ? ['Run', '']
       : ['Unplug the phone and plug it back in. If this goes on, run', ' of the phone'];
-    return new ToolError(code, message, {
+    return toToolError(e).with({
       hint: `${known ? `${known} ` : ''}${first} "cdphone down", then "cdphone up" with the same options. `
         + `If another program uses port ${port}${where}, set serve.port in cdphone.config.json first.`,
     });
@@ -696,10 +696,14 @@ class Examination {
     return Promise.all(works);
   }
 
-  async #ask<T>(command: string, body: object = {}, timeoutMs = this.#budget.left): Promise<T> {
-    const answer = await this.ctx.call<T>(command, body, { timeoutMs });
+  async #ask<C extends keyof Answers>(
+    command: C,
+    body: object = {},
+    timeoutMs = this.#budget.left,
+  ): Promise<Answers[C]> {
+    const answer = await this.ctx.call<Answers[C]>(command, body, { timeoutMs });
     if (answer.ok) return answer.data;
-    throw new ToolError(answer.error.code, answer.error.message, answer.error);
+    throw ToolError.from(answer.error);
   }
 }
 

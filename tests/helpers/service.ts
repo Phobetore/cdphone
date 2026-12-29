@@ -1,21 +1,19 @@
-import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import type { TestContext } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../../src/adb/adb.js';
 import type { ServerAddress } from '../../src/adb/server.js';
 import { DEFAULTS, type Config, type DeepPartial } from '../../src/core/config.js';
 import { ToolError, type ErrorBody } from '../../src/core/errors.js';
 import { createAndroidDriver } from '../../src/drivers/android.js';
 import type { Driver } from '../../src/drivers/types.js';
+import type { ListedTarget } from '../../src/service/answers.js';
 import { callService } from '../../src/service/client.js';
-import type { ListedTarget } from '../../src/service/registry.js';
 import { startService } from '../../src/service/server.js';
 import { chromeOrSkip, sharedChrome } from './chrome.js';
 import { cleanUp } from './cleanup.js';
 import { FakeAdb, type FakePhone } from './fake-adb.js';
 import { freePort } from './network.js';
-import { setEnv, tempDir } from './system.js';
+import { setEnv, tempDir, until } from './system.js';
 
 export const SERIAL = 'R5CT1234';
 export const PHONE = `${SERIAL}:chrome`;
@@ -52,7 +50,7 @@ export async function runService(
   const call = async (command: string, body: object = {}) => {
     const answer = await ask(command, body);
     if (answer.ok) return answer.data;
-    throw new ToolError(answer.error.code, answer.error.message, answer.error);
+    throw ToolError.from(answer.error);
   };
   const failure = async (command: string, body: object = {}): Promise<ErrorBody> => {
     const answer = await ask(command, body);
@@ -74,13 +72,9 @@ export async function runService(
 /** Waits until an expression is true in the page, which may still be on its way from one address to another. */
 function untilTrue(valueOf: (expression: string) => Promise<unknown>) {
   return async (expression: string): Promise<void> => {
-    for (const deadline = Date.now() + 30_000; ; await sleep(20)) {
-      const isTrue = await valueOf(expression).catch((e: ToolError) => {
-        if (e.code !== 'page_exception') throw e;
-      });
-      if (isTrue) return;
-      assert.ok(Date.now() < deadline, `never true: ${expression}`);
-    }
+    await until(() => valueOf(expression).catch((e: ToolError) => {
+      if (e.code !== 'page_exception') throw e;
+    }), expression);
   };
 }
 
