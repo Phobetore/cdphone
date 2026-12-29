@@ -8,7 +8,7 @@
 **Drive the browser of a real Android phone from your terminal and your scripts.**
 
 <a href="https://github.com/Phobetore/cdphone/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Phobetore/cdphone/ci.yml?branch=main&label=tests&style=flat-square&labelColor=24292f" alt="Tests"></a>
-<a href="https://github.com/Phobetore/cdphone/releases/latest"><img src="https://img.shields.io/github/v/release/Phobetore/cdphone?style=flat-square&labelColor=24292f&color=1f6feb" alt="Latest release"></a>
+<a href="https://www.npmjs.com/package/cdphone"><img src="https://img.shields.io/npm/v/cdphone?style=flat-square&labelColor=24292f&color=1f6feb" alt="Version on npm"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square&labelColor=24292f" alt="MIT license"></a>
 
 <img src="https://raw.githubusercontent.com/Phobetore/cdphone/main/docs/images/terminal.png" width="600" alt="Three commands in a terminal: cdphone open sunset.html opens the page in Brave on a Redmi A5, cdphone eval gives the size of its window, and cdphone shot saves a screenshot, whose preview is drawn in the terminal.">
