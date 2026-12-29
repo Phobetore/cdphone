@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { Adb } from '../adb/adb.js';
+import { withoutAdb, type Adb } from '../adb/adb.js';
 import { parseKeyguard, type AdbDevice } from '../adb/parse.js';
 import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
@@ -8,12 +8,13 @@ import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCo
 import { answeringHosts } from '../core/ports.js';
 import { openStateDir, readPorts, stateDir } from '../core/state.js';
 import {
-  isWebViewSocket, labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
+  labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
-import { browserFor, findInstalled, noneInstalled } from '../drivers/browsers.js';
+import { browserFor, findInstalled, hasFirefox, noneInstalled } from '../drivers/browsers.js';
 import { findChrome } from '../drivers/local-chrome.js';
 import { isWebView } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
+import { isWebViewSocket, nameBehind } from '../drivers/sockets.js';
 import type { DeviceStatus } from '../drivers/types.js';
 import { NoService, STOPPING, type callService } from '../service/client.js';
 import { startedWithout, type ListedTarget } from '../service/registry.js';
@@ -36,8 +37,9 @@ export interface DoctorContext {
   config: Config;
   adb: Adb | null;
   call: typeof callService;
-  /** Opens an empty tab in a browser. Only the tests change it. */
+  /** Opens an empty tab in a browser, and tells the name of one. Only the tests change them. */
   openTab?: typeof openOwnTab;
+  nameOf?: typeof nameBehind;
   /**
    * The id or the alias of the only target to check, or what designates the only device. By default, every browser of
    * the phones, or else of this computer. A WebView only counts when it is named, as for the other commands.
@@ -117,6 +119,8 @@ class Examination {
   #phones: AdbDevice[] = [];
   /** What the phones are called, by serial number. */
   #names = new Map<string, string>();
+  /** What the phones where Firefox is installed are called. */
+  #withFirefox: string[] = [];
   /** The names of the DevTools sockets open on each phone. */
   #sockets = new Map<string, string[]>();
   /** The serial numbers of the devices that should have a target to check. */
@@ -130,8 +134,8 @@ class Examination {
   #targets: ListedTarget[] = [];
   /** The tabs of the last two checks, by target, even those that are still being opened. */
   readonly #tabs = new Map<string, Promise<OwnTab>>();
-  /** What goes on in the browsers that have not opened theirs in time. */
-  readonly #cleanUps: Promise<void>[] = [];
+  /** What goes on in the browsers that have not opened theirs in time, or while they are asked for their names. */
+  readonly #cleanUps: Promise<unknown>[] = [];
 
   constructor(private readonly ctx: DoctorContext) {
     const { config: { aliases, android, timeouts }, target } = ctx;
@@ -166,7 +170,12 @@ class Examination {
     this.ctx.onStart?.(id);
     const result = { id, ...await this.#resultOf(id, work) };
     this.#results.set(id, result);
-    if (id === 'browsers') this.#noteBrowserOfPc(result);
+    if (id === 'browsers') {
+      if (this.#withFirefox.length > 0) {
+        result.detail += `. Firefox is on ${this.#withFirefox.join(', ')}, but cdphone does not drive it yet`;
+      }
+      this.#noteBrowserOfPc(result);
+    }
     this.ctx.onResult?.(result);
   }
 
@@ -188,10 +197,7 @@ class Examination {
   get #adb(): Adb {
     const { adb, config: { android: { adbPath } } } = this.ctx;
     if (adb) return adb;
-    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
-    throw new ToolError('adb_not_found', message, {
-      hint: hintFor('adb_not_found') + this.#adviceForPc,
-    });
+    throw withoutAdb(adbPath, this.#adviceForPc);
   }
 
   /** How to leave the phones out, if the browser of this computer can be checked. */
@@ -222,12 +228,20 @@ class Examination {
     return name === serial ? serial : `${name} (${serial})`;
   }
 
-  /** What to call a target, such as "Brave on Redmi Note 13". */
+  /** What to call a target, such as "Brave on Redmi Note 13", or a phone. */
   #placeOf(id: string): string {
+    if (this.#serials.includes(id)) return this.#nameOf(id);
+    const { driver, browser: { name } = {} } = this.#listed.find((target) => target.id === id) ?? {};
+    if (driver === 'local') {
+      // One that could not start is only in the configuration.
+      const all = [...this.#listed.map((target) => target.id), ...this.ctx.config.local.backends.map((backend) => (
+        `local:${backend}`
+      ))];
+      return all.some((known) => known.startsWith('local:') && known !== id) ? id : `${name} on this computer`;
+    }
     const serial = this.#serials.find((known) => id.startsWith(`${known}:`));
     if (serial === undefined) return id;
     const isOnSame = (target: ListedTarget) => target.serial === serial;
-    const name = this.#listed.find((target) => target.id === id)?.browser.name;
     // Two versions of Chrome have the same name.
     const isClear = !isWebView(id)
       && this.#listed.filter((target) => isOnSame(target) && target.browser.name === name).length === 1;
@@ -293,10 +307,20 @@ class Examination {
       [...(await readSockets(this.#adb, serial, this.#nameOf(serial))).keys()]
     ));
     this.#sockets = new Map(this.#serials.map((serial, i) => [serial, sockets[i]!]));
+    const areThere = await Promise.all(this.#serials.map((serial) => hasFirefox(this.#adb, serial).catch(() => false)));
+    this.#withFirefox = this.#serials.filter((_, i) => areThere[i]).map((serial) => this.#nameOf(serial));
     const hasSocket = (name: string) => this.#isForWebView || !isWebViewSocket(name);
     this.#expected = this.#serials.filter((_, i) => sockets[i]!.some(hasSocket));
+    const { nameOf = nameBehind } = this.ctx;
+    // The names only make the answer clearer, and the next checks need the time.
+    const limitMs = this.#budget.left / 3;
+    const asking = this.#serials.map((serial, i) => (
+      Promise.all(sockets[i]!.map((socket) => nameOf(this.#adb, serial, socket, limitMs)))
+    ));
+    this.#cleanUps.push(...asking);
+    const names = await Promise.all(asking);
     const found = this.#serials.map((serial, i) => (
-      `${this.#nameOf(serial)}: ${sockets[i]!.join(', ') || 'no browser is open'}`
+      `${this.#nameOf(serial)}: ${names[i]!.join(', ') || 'no browser is open'}`
     ));
     if (this.#expected.length > 0) return found.join('; ');
     // Only its application can open a WebView.
@@ -560,7 +584,8 @@ class Examination {
     if (this.#isOnPc) return [...new Set(this.ctx.config.local.backends)].map((backend) => `local:${backend}`);
     const chosen = this.#chosen;
     const without = this.#expected.filter((expected) => !chosen.some(({ serial }) => serial === expected));
-    return [...chosen.map(({ id }) => id), ...without.map((serial) => `${serial}:chrome`)];
+    // The service knows better which browser it misses there.
+    return [...chosen.map(({ id }) => id), ...without];
   }
 
   /** What the service has to say of the devices that can be used, such as a screen that may turn off. */
@@ -626,9 +651,8 @@ class Examination {
   /** Does the same work on each target or phone, then tells all the problems at once. */
   async #onEach<T>(ids: string[], work: (id: string) => Promise<T>): Promise<T[]> {
     const works = ids.map(work);
-    const nameOf = (id: string) => (this.#serials.includes(id) ? this.#nameOf(id) : this.#placeOf(id));
     const problems = (await Promise.allSettled(works)).flatMap((result, i) => (
-      result.status === 'fulfilled' ? [] : [{ name: nameOf(ids[i]!), error: toToolError(result.reason) }]
+      result.status === 'fulfilled' ? [] : [{ name: this.#placeOf(ids[i]!), error: toToolError(result.reason) }]
     ));
     if (problems.length > 0) throw together(problems);
     return Promise.all(works);

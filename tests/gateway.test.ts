@@ -134,16 +134,16 @@ test('rewriteDebuggerUrls handles a list, keeps the rest, and leaves its argumen
     devtoolsFrontendUrl: 'https://frontend.example/serve_rev/@1/inspector.html?ws=127.0.0.1:51234/devtools/page/AB',
   }, {
     id: 'CD',
-    devtoolsFrontendUrl: '/devtools/inspector.html?panel=console&ws=localhost:51234/devtools/page/CD',
+    devtoolsFrontendUrl: '/devtools/worker_app.html?panel=a/b&ws=localhost:51234/devtools/page/CD',
   }];
   const before = structuredClone(list);
   assert.deepEqual(rewriteDebuggerUrls(list, 9222), [{
     ...before[0],
     webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/AB',
-    devtoolsFrontendUrl: 'https://frontend.example/serve_rev/@1/inspector.html?ws=127.0.0.1:9222/devtools/page/AB',
+    devtoolsFrontendUrl: 'devtools://devtools/bundled/inspector.html?ws=127.0.0.1:9222/devtools/page/AB',
   }, {
     id: 'CD',
-    devtoolsFrontendUrl: '/devtools/inspector.html?panel=console&ws=127.0.0.1:9222/devtools/page/CD',
+    devtoolsFrontendUrl: 'devtools://devtools/bundled/worker_app.html?panel=a/b&ws=127.0.0.1:9222/devtools/page/CD',
   }]);
   assert.deepEqual(list, before);
 });
@@ -1176,9 +1176,11 @@ test('raw: every byte passes unchanged, in both directions', async (t) => {
 test('raw: the browser receives the messages that the gateway would otherwise keep', async (t) => {
   const page = await realPage(t);
   if (!page) return;
-  const { base, port, lines } = await start(t, page.chrome.base, { raw: true, metricsOverride: 'ignore' });
+  const { gateway, base, port, lines } = await start(t, page.chrome.base, { raw: true, metricsOverride: 'ignore' });
   assert.equal(new URL((await getVersion(base, timeoutMs)).webSocketDebuggerUrl ?? '').port, String(port));
+  await until(() => !gateway.isInUse, 'the request is over');
   const client = await page.through(port);
+  assert.equal(gateway.isInUse, true);
   await client.send('Emulation.setDeviceMetricsOverride', metrics);
   assert.equal(await page.valueOf('innerWidth'), metrics.width);
   // Chrome sees the headers of the client, and refuses the web pages by itself.

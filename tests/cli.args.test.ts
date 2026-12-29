@@ -180,7 +180,8 @@ test('in a terminal, the hint of a mistake names the help rather than every usag
   assert.equal(hintOf(['sht']), 'Did you mean "shot"?\n"cdphone --help" lists the commands.');
   assert.equal(hintOf(['launch']), '"cdphone --help" lists the commands.');
   assert.equal(hintOf(['down', 'now']), 'Usage: cdphone down\n"cdphone down --help" tells more.');
-  assert.equal(hintOf(['info', '-t']), 'Usage: cdphone info [-t <browser>]\n"cdphone info --help" tells more.');
+  assert.equal(hintOf(['info', '-t']), 'Write it after the option, such as -t local.\n'
+    + 'Usage: cdphone info [-t <browser>]\n"cdphone info --help" tells more.');
 });
 
 test('unknown command, missing argument, non-numeric coordinate → bad_usage with usage in hint', () => {
@@ -190,8 +191,8 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     refuses([...argv], message, /cdphone up [^]*cdphone touch pinch/);
   }
   for (const [argv, message, hint] of [
-    [['open'], /address or a file/, /^Usage: cdphone open <url\|file>/],
-    [['open', ''], /address or a file/, /cdphone open/],
+    [['open'], /address, a port of this computer or a file/, /^Usage: cdphone open <url\|port\|file>/],
+    [['open', ''], /address, a port/, /cdphone open/],
     [['open', 'a.html', 'b.html'], /"b\.html"/, /cdphone open/],
     [['eval'], /expression/, /cdphone eval <expr>/],
     [['eval', '1', '--file', 'a.js'], /--file/, /cdphone eval/],
@@ -243,8 +244,7 @@ test('an option that is unknown, out of place or without a value is refused', ()
     [['open', 'a.html', '--current-tab'], /no option --current-tab/],
     [['doctor', '--current-tab'], /no option --current-tab/],
     [['eval', '1', '--ms', '5'], /--ms/],
-    [['up', '--serve'], /--serve/],
-    [['up', '--serve', ''], /--serve/],
+    [['up', '--serve', ''], /--serve has an empty value/],
     // These do not act on one browser, and must not let anyone think so.
     [['up', '--target', 'pc'], /no option --target/],
     [['down', '--target', 'pc'], /no option --target/],
@@ -266,8 +266,50 @@ test('an option that is unknown, out of place or without a value is refused', ()
   for (const argv of [['status', '--verbose'], ['status', '-v'], ['eval', '--verbose'], ['--verbose']]) {
     assert.throws(() => parseCli(argv), (e: ToolError) => /^Unknown option '--?v\w*'$/.test(e.message), argv.join(' '));
   }
-  // Node writes some of its messages on several lines.
-  assert.throws(() => parseCli(['up', '--serve', '--json']), (e: ToolError) => !e.message.includes('\n'));
+});
+
+test('an option without its value gets an example of one', () => {
+  for (const [argv, message, advice] of [
+    [['shot', '--out'], '--out needs a value', 'Write it after the option, such as --out page.png.'],
+    [['info', '-t'], '-t needs a value', 'Write it after the option, such as -t local.'],
+    [['info', '--target'], '--target needs a value', 'Write it after the option, such as --target local.'],
+    [['eval', '--file'], '--file needs a value', 'Write it after the option, such as --file script.js.'],
+    [['type', '--file'], '--file needs a value', 'Write it after the option, such as --file notes.txt.'],
+    [['shot', '--out', '--json'], '--out needs a value, and "--json" is another option', '--out page.png.'],
+    [['shot', '--out', 'a', '--out', '-t', 'x'], '--out needs a value, and "-t" is another option', '--out page.png.'],
+    [['up', '--serve', '--timeout=5s'], '--serve needs a value, and "--timeout=5s" is another option', '--serve site.'],
+    [['touch', 'tap', '--text', '-5'], 'The value of --text starts with a dash', 'after an equals sign: --text=-5'],
+    // Only -t and -h are options of one letter.
+    ...['-the', '-hide', '-total', '-xfile'].map((text) => [
+      ['touch', 'tap', '--text', text], 'The value of --text starts with a dash', `equals sign: --text=${text}`,
+    ] as const),
+    [['shot', '--out', '-test.png'], 'The value of --out starts with a dash', 'equals sign: --out=-test.png'],
+    [['shot', '--out', '-h'], '--out needs a value, and "-h" is another option', '--out page.png.'],
+    [['shot', '--out', '-t=local'], '--out needs a value, and "-t=local" is another option', '--out page.png.'],
+    // No sign would make these right.
+    [['touch', 'hold', '5', '5', '--ms', '-500'], '--ms must be a positive number, not "-500"', 'as in --ms 500.'],
+    [['console', '--since', '-1'], '--since must be a positive number, not "-1"', 'as in --since 12.'],
+    [['key', 'a', '--times', '-2'], '--times must be a whole number above 0, not "-2"', 'as in --times 3.'],
+    [['shot', '--timeout', '-5s'], '--timeout must be a positive duration, not "-5s"', 'as in --timeout 30s.'],
+    [['shot', '--json=1'], '--json takes no value', undefined],
+  ] as const) {
+    assert.throws(() => parseCli([...argv]), (e: unknown) => {
+      assert.ok(e instanceof Misuse);
+      assert.deepEqual([e.code, e.message], ['bad_usage', message]);
+      const [first = '', usage] = e.hint.split('\n');
+      if (advice === undefined) assert.match(first, /^Usage: cdphone shot/);
+      else assert.ok(first.endsWith(advice) && usage?.startsWith('Usage:'), e.hint);
+      return true;
+    }, argv.join(' '));
+  }
+  assert.throws(() => parseCli(['--timeout']), (e: ToolError) => (
+    /^Write it after the option, such as --timeout 30s\.\nUsage:\n  cdphone up /.test(e.hint)
+  ));
+  // With the sign, the answer is the same.
+  refuses(['touch', 'hold', '5', '5', '--ms=-500'], /^--ms must be a positive number, not "-500"$/, /touch hold/);
+  refuses(['key', 'a', '--times=-2'], /^--times must be a whole number above 0, not "-2"$/, /cdphone key/);
+  // What it says to write is accepted.
+  assert.equal(parseCli(['touch', 'tap', '--text=-5']).flags.text, '-5');
 });
 
 test('toJson: no control character reaches the terminal, and the data stays the same', () => {

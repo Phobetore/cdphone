@@ -14,6 +14,8 @@ export interface DeviceStatus {
   driver: 'local' | 'android';
   state: 'ready' | 'unauthorized' | 'offline' | 'locked' | 'no_browser' | 'unavailable';
   hint?: string;
+  /** The browsers installed on a phone that cdphone does not drive yet, if there are any. */
+  otherBrowsers?: string[];
   /**
    * Set when the state is "unavailable", and on a computer that is ready when only some of its browsers could start.
    */
@@ -30,7 +32,7 @@ export interface TargetDescriptor {
 
 export interface TargetHandle {
   readonly descriptor: TargetDescriptor;
-  /** What its phone is called. Absent when the browser runs on this computer. */
+  /** What its device is called. Absent when this is not enough to tell the browser from another one of this device. */
   readonly deviceName?: string;
   /**
    * "http://127.0.0.1:<port>", where the browser answers. Ask again before each connection: a phone that was unplugged

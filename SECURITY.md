@@ -21,6 +21,8 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
 - The file server only answers requests sent to `localhost` or `127.0.0.1`, so that a site cannot read the files through
   a name of its own. It also tells browsers to refuse the files to the pages of another site, which could otherwise load
   a script and read it. It never leaves the directory that it serves, even through a link.
+- A project that you have cloned cannot use its `cdphone.config.json` to run a program, serve a directory outside of
+  it, or turn off the checks of the ports. Only [your own file](docs/configuration.md#your-own-settings) can.
 
 ## What it does not
 
@@ -33,8 +35,9 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
   open them that way, or does not answer in time, `adb` opens them on every network of the phone, and
   `~/.cdphone/service.log` says so. The devices of the same Wi-Fi can then reach the served files, and the server whose
   address you have opened, while the service runs.
-- `cdphone.config.json` can choose the programs that cdphone runs, with `android.adbPath` and `local.chromePath`. Do not
-  run cdphone in a directory that you do not trust.
+- The file of a project still chooses the ports, the directory of the project to serve, with its hidden files, and, with
+  `android.reversePorts`, the servers of the computer that the apps of the phone can reach. Read this file before you
+  run cdphone in a project that you do not know.
 - With `gateway.raw`, only the checks of the browser itself apply to web pages.
 
 Run `cdphone down` when you have finished, and turn off USB debugging on a phone that you no longer use for this.

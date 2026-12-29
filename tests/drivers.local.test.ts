@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -60,7 +60,7 @@ test('scan lists local:default with a Chrome version, ready', async (t) => {
   assert.deepEqual(devices, [{ serial: 'local', label: 'This computer', driver: 'local', state: 'ready' }]);
   assert.equal(targets.length, 1);
   const [target] = targets;
-  assert.match(target?.browser.name ?? '', /Chrome|Edg/);
+  assert.match(target?.browser.name ?? '', /^(Chrome|Chromium|Edge|Brave)$/);
   assert.match(target?.browser.version ?? '', /^\d+\.\d+\.\d+\.\d+$/);
   assert.deepEqual(target, {
     id: 'local:default',
@@ -69,6 +69,29 @@ test('scan lists local:default with a Chrome version, ready', async (t) => {
     browser: { slug: 'default', name: target?.browser.name, version: target?.browser.version },
     capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic' },
   });
+});
+
+test('a browser has the name of its program, whatever it says of itself, and that of its computer', async (t) => {
+  const chromePath = chromeOrSkip(t);
+  if (!chromePath) return;
+  const dir = tempDir(t);
+  const brave = join(dir, 'brave-browser');
+  writeFileSync(brave, '');
+  // Only the browser of the tests is ever started.
+  watchBrowsers(t, undefined, chromePath);
+  for (const [backends, deviceName] of [
+    [['default'], 'this computer'], [['default', 'swiftshader'], undefined],
+  ] as const) {
+    const cfg = { ...DEFAULTS.local, chromePath: brave, backends: [...backends] };
+    const driver = createLocalDriver(cfg, { profileRoot: join(dir, 'profiles'), launchTimeoutMs: 30_000 });
+    cleanUp(t, () => driver.stop());
+    await driver.start();
+    const { targets } = await driver.scan();
+    assert.deepEqual(targets.map(({ browser }) => browser.name), backends.map(() => 'Brave'));
+    // With several of them, this would not tell one from the other.
+    assert.equal((await driver.acquire('local:default')).deviceName, deviceName);
+    await driver.stop();
+  }
 });
 
 test('two backends give two targets with distinct cdpBase', async (t) => {

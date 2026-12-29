@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../cdp/client.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
-import { isFile } from '../core/files.js';
+import { isFile, realPathOf } from '../core/files.js';
 import { isAlive } from '../core/state.js';
 
 export interface LaunchedChrome {
@@ -111,6 +111,24 @@ function usualLocations(): string[] {
         ['chromium'], ['chromium-browser'],
       ]);
   }
+}
+
+/** What the browsers made from Chromium are called, by a word in the name of their program. */
+const NAMES: [word: RegExp, name: string][] = [
+  [/brave/i, 'Brave'], [/edge/i, 'Edge'], [/vivaldi/i, 'Vivaldi'], [/opera/i, 'Opera'], [/chromium/i, 'Chromium'],
+];
+
+/**
+ * What to call the browser at this path. "product" is what it says of itself: most of them say that they are Chrome,
+ * and only their path tells the truth without starting them once more.
+ */
+export function nameOfBrowser(path: string, product: string): string {
+  // On Linux, a name such as "x-www-browser" is only a link. On Windows, Chromium has the program of Chrome.
+  const programs = [path, realPathOf(path)].map((whole) => (
+    /[^\\/]*$/.exec(whole.replace(/[\\/]Application[\\/]chrome\.exe$/i, ''))![0]
+  ));
+  const [, known] = NAMES.find(([word]) => programs.some((program) => word.test(program))) ?? [];
+  return known ?? { HeadlessChrome: 'Chrome', Edg: 'Edge', OPR: 'Opera' }[product] ?? product;
 }
 
 /** Resolves once the browser can load pages. */

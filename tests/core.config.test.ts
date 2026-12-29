@@ -1,17 +1,39 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { DEFAULTS, loadConfig, parseDuration } from '../src/core/config.js';
 import { ToolError } from '../src/core/errors.js';
 
-let tmp: string;
-beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'cdphone-config-')); });
-afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+const FILE = 'cdphone.config.json';
+const NOT_FOR_TESTS = ['CDPHONE_HOME', 'CDPHONE_CHROME', 'CDPHONE_ADB'];
+const environment = NOT_FOR_TESTS.map((name) => [name, process.env[name]] as const);
 
-const writeText = (text: string) => writeFileSync(join(tmp, 'cdphone.config.json'), text);
-const write = (config: unknown) => writeText(JSON.stringify(config));
+/** A project, and the directory where the user has settings of their own. */
+let tmp: string;
+let home: string;
+beforeEach(() => {
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'cdphone-config-')));
+  home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cdphone-home-')));
+  for (const name of NOT_FOR_TESTS) delete process.env[name];
+  process.env.CDPHONE_HOME = home;
+});
+afterEach(() => {
+  for (const dir of [tmp, home]) rmSync(dir, { recursive: true, force: true });
+  for (const [name, value] of environment) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+const writeText = (text: string, dir = tmp) => writeFileSync(join(dir, FILE), text);
+const write = (config: unknown, dir = tmp) => writeText(JSON.stringify(config), dir);
+/** The configuration, with what the user is told. */
+const loadWithWarnings = async (cwd = tmp, overrides: Parameters<typeof loadConfig>[1] = {}) => {
+  const warnings: string[] = [];
+  return { config: await loadConfig(cwd, overrides, (warning) => { warnings.push(warning); }), warnings };
+};
 
 const invalid = (...mentions: string[]) => (e: unknown) => {
   assert.ok(e instanceof ToolError);
@@ -61,23 +83,119 @@ test('changing a loaded config leaves the defaults alone', async () => {
   assert.deepEqual(DEFAULTS.local.backends, ['default']);
 });
 
-test('relative paths resolve from cwd', async () => {
-  write({
-    serve: { dir: 'public/été 1' },
-    local: { chromePath: 'browser/chrome' },
-    android: { adbPath: '../adb' },
-  });
-  const c = await loadConfig(tmp);
-  assert.equal(c.serve.dir, join(tmp, 'public', 'été 1'));
-  assert.equal(c.local.chromePath, join(tmp, 'browser', 'chrome'));
-  assert.equal(c.android.adbPath, join(tmp, '..', 'adb'));
-  assert.equal((await loadConfig(tmp, { serve: { dir: 'other' } })).serve.dir, join(tmp, 'other'));
+test('the settings of the user apply to every project, which can change most of them', async () => {
+  write({ serve: { port: 5000 }, gateway: { basePort: 9300 }, aliases: { a: 'x:chrome', b: 'y:chrome' } }, home);
+  write({ serve: { port: 6000 }, aliases: { b: 'z:chrome' } });
+  const { config: { serve, gateway, aliases }, warnings } = await loadWithWarnings();
+  assert.deepEqual([serve.port, gateway.basePort, aliases], [6000, 9300, { a: 'x:chrome', b: 'z:chrome' }]);
+  assert.deepEqual(warnings, []);
+  // An error names the file to correct.
+  write({ serve: { prot: 1 } }, home);
+  await assert.rejects(loadConfig(tmp), invalid('"serve.prot"', join(home, FILE)));
 });
 
-test('absolute serve.dir is kept', async () => {
-  const dir = resolve(tmp, '..', 'elsewhere');
+test('relative paths start from the directory of their file', async () => {
+  write({ local: { chromePath: 'browser/chrome' }, android: { adbPath: '../adb' }, serve: { dir: 'site' } }, home);
+  const own = await loadConfig(tmp);
+  assert.equal(own.local.chromePath, join(home, 'browser', 'chrome'));
+  assert.equal(own.android.adbPath, join(home, '..', 'adb'));
+  assert.equal(own.serve.dir, join(home, 'site'));
+  write({ serve: { dir: 'public/été 1' } });
+  assert.equal((await loadConfig(tmp)).serve.dir, join(tmp, 'public', 'été 1'));
+  assert.equal((await loadConfig(tmp, { serve: { dir: '../other' } })).serve.dir, join(tmp, '..', 'other'));
+});
+
+test('a project can neither choose a program, nor serve what is outside of it, nor turn off their checks', async () => {
+  const dir = resolve(tmp, '..', 'my dist');
+  for (const [settings, name, remedy, own] of [
+    [{ android: { adbPath: 'tools/adb' } }, 'android.adbPath', /set CDPHONE_ADB to its path/,
+      { android: { adbPath: join(tmp, 'tools', 'adb') } }],
+    [{ local: { chromePath: resolve(tmp, 'chrome') } }, 'local.chromePath', /set CDPHONE_CHROME to its path/,
+      { local: { chromePath: join(tmp, 'chrome') } }],
+    [{ gateway: { raw: true } }, 'gateway.raw', /all the same/, { gateway: { raw: true } }],
+    [{ serve: { dir: '../my dist' } }, 'serve.dir', /run "cdphone up --serve (["']).+\/my dist\1"/, { serve: { dir } }],
+    [{ serve: { dir: '\\\\server.example\\share' } }, process.platform === 'win32' ? 'serve.dir' : '', /share\/"/,
+      { serve: { dir: '\\\\server.example\\share\\' } }],
+  ] as const) {
+    write({}, home);
+    write(settings);
+    const { config, warnings: [warning = '', ...others] } = await loadWithWarnings();
+    if (!name) continue;
+    assert.deepEqual([config, others], [DEFAULTS, []], name);
+    const place = `${join(tmp, FILE)}: "${name}" is ignored, as `;
+    assert.ok(warning.startsWith(place) && warning.includes('. Remove this setting. '), warning);
+    assert.match(warning, remedy);
+    // The line to write means the same in the file of the user, where a relative path would start from somewhere else.
+    const end = ` in ${join(home, FILE)}, which counts for every project.`;
+    const [, line = ''] = /, (?:or )?write (".*\})/.exec(warning) ?? [];
+    assert.ok(warning.endsWith(line + end), warning);
+    writeText(`{ ${line} }`, home);
+    const next = await loadWithWarnings();
+    for (const [section, values] of Object.entries(own)) {
+      assert.deepEqual(next.config[section as 'serve'], { ...DEFAULTS[section as 'serve'], ...values }, line);
+    }
+    // Whoever has followed the advice only has to remove the line.
+    const instead = `That of ${join(home, FILE)} is used instead: remove this setting.`;
+    assert.ok(next.warnings[0]?.endsWith(instead), next.warnings[0]);
+  }
+  Object.assign(process.env, { CDPHONE_CHROME: 'other', CDPHONE_ADB: 'other' });
+  write({ android: { adbPath: 'adb' }, local: { chromePath: 'chrome' } });
+  assert.deepEqual((await loadWithWarnings()).warnings.map((warning) => warning.split('. ').at(-1)), [
+    'CDPHONE_ADB is used instead: remove this setting.', 'CDPHONE_CHROME is used instead: remove this setting.',
+  ]);
   write({ serve: { dir } });
-  assert.equal((await loadConfig(tmp)).serve.dir, dir);
+  const served = await loadWithWarnings(tmp, { serve: { dir } });
+  assert.equal(served.config.serve.dir, dir);
+  assert.match(served.warnings.join(), /\. --serve is used instead: remove this setting\.$/);
+  // Each of them is told, and the rest of the file still counts.
+  write({
+    android: { adbPath: 'adb', reversePorts: [3000] }, local: { chromePath: 'a' }, serve: { dir: '.', port: 1 },
+  });
+  const { config, warnings } = await loadWithWarnings();
+  assert.deepEqual([config.serve, config.android.reversePorts], [{ dir: tmp, port: 1 }, [3000]]);
+  assert.equal(warnings.length, 2);
+});
+
+test('a link of a project does not lead the served directory out of it', async () => {
+  const link = join(tmp, 'site');
+  // Unlike a link, Windows lets anyone make a junction.
+  symlinkSync(home, link, 'junction');
+  write({ serve: { dir: 'site' } });
+  const { config, warnings } = await loadWithWarnings();
+  assert.equal(config.serve.dir, null);
+  assert.match(warnings.join(), /"serve\.dir" is ignored/);
+});
+
+test('what a project may not choose keeps the value of the user, without a word if the project has none', async () => {
+  const own = {
+    serve: { dir: resolve(tmp, '..') }, gateway: { raw: true },
+    local: { chromePath: resolve(home, 'chrome') }, android: { adbPath: resolve(home, 'adb') },
+  };
+  write(own, home);
+  // The defaults, as in the documentation.
+  write({ ...DEFAULTS, serve: { port: 4780 }, gateway: { basePort: 9222 } });
+  const { config, warnings } = await loadWithWarnings();
+  assert.deepEqual(warnings, []);
+  assert.deepEqual([config.local.chromePath, config.android.adbPath], [own.local.chromePath, own.android.adbPath]);
+  assert.deepEqual([config.serve.dir, config.gateway.raw], [own.serve.dir, true]);
+  // It can only ask for more protection.
+  write({ gateway: { raw: false }, serve: { dir: null } });
+  const { gateway, serve } = await loadConfig(tmp);
+  assert.deepEqual([gateway.raw, serve.dir], [false, null]);
+});
+
+test('the directory of the user is no project', async () => {
+  write({ android: { adbPath: 'adb' }, serve: { dir: '..' } }, home);
+  const { config, warnings } = await loadWithWarnings(home);
+  assert.deepEqual([config.android.adbPath, warnings], [join(home, 'adb'), []]);
+});
+
+test('a variable of the environment goes before the files', async () => {
+  write({ local: { chromePath: 'chrome' }, android: { adbPath: 'adb' } }, home);
+  Object.assign(process.env, { CDPHONE_CHROME: 'other', CDPHONE_ADB: 'other' });
+  // What looks for these programs reads it, and names it when it is wrong.
+  const { local, android } = await loadConfig(tmp);
+  assert.deepEqual([local.chromePath, android.adbPath], [null, null]);
 });
 
 test('a file saved with a byte order mark is accepted', async () => {
@@ -155,8 +273,9 @@ test('every setting can be written in the file', async () => {
     aliases: { phone: 'R5CT1234:chrome' },
     timeouts: { commandMs: 1, openMs: 2, upMs: 3, adbMs: 4 },
   };
-  write(full);
+  write(full, home);
   assert.deepEqual(await loadConfig(tmp), full);
+  write({}, home);
   write(DEFAULTS);
   assert.deepEqual(await loadConfig(tmp), DEFAULTS);
 });

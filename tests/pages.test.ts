@@ -14,7 +14,8 @@ import { fakeBrowser } from './helpers/fake-browser.js';
 import { html, openPage, serve } from './helpers/page.js';
 import { png } from './helpers/png.js';
 
-const timeoutMs = 10_000;
+// A slow computer can take more than 10 seconds to say that nothing answers at an address.
+const timeoutMs = 30_000;
 
 test('navigate to a data: URL then evaluate document.title', async (t) => {
   const opened = await openPage(t);

@@ -1,6 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { ToolError } from './errors.js';
+import { holds, isInside } from './files.js';
+import { shellArgument } from './shell.js';
+import { stateDir } from './state.js';
 
 export interface Config {
   serve: {
@@ -84,33 +87,116 @@ const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
   timeouts: { commandMs: milliseconds, openMs: milliseconds, upMs: milliseconds, adbMs: milliseconds },
 };
 
-export async function loadConfig(cwd: string, overrides: DeepPartial<Config> = {}): Promise<Config> {
-  const file = await readConfigFile(join(cwd, FILE_NAME));
+type Settings = { [S in keyof Config]?: Partial<Config[S]> };
+type Warn = (warning: string) => void;
+
+/**
+ * The configuration of a project, over that of the user, which is the same file in the state directory. "warn" is told
+ * what is ignored.
+ */
+export async function loadConfig(
+  cwd: string,
+  overrides: DeepPartial<Config> = {},
+  warn: Warn = () => {},
+): Promise<Config> {
+  const home = stateDir();
+  const own = await readSettings(home);
+  const isServed = Boolean(overrides.serve?.dir);
+  const project = resolve(cwd) === home ? {}
+    : withoutHarm(await readSettings(cwd), cwd, { own, home, isServed, warn });
   const pick = <S extends keyof Config>(section: S): Config[S] => ({
     ...structuredClone(DEFAULTS[section]),
-    ...file[section],
+    ...own[section],
+    ...project[section],
     ...withoutUndefined(overrides[section]),
   });
-  const fromCwd = (path: string | null) => (path === null ? null : resolve(cwd, path));
 
   const serve = pick('serve');
   const local = pick('local');
   const android = pick('android');
+  // What looks for these programs reads the variables, and names them when there is nothing at their path.
+  const { CDPHONE_CHROME, CDPHONE_ADB } = process.env;
   return {
-    serve: { ...serve, dir: fromCwd(serve.dir) },
+    serve: { ...serve, dir: serve.dir === null ? null : resolve(cwd, serve.dir) },
     gateway: pick('gateway'),
-    local: { ...local, chromePath: fromCwd(local.chromePath) },
-    android: { ...android, adbPath: fromCwd(android.adbPath) },
+    local: { ...local, chromePath: CDPHONE_CHROME ? null : local.chromePath },
+    android: { ...android, adbPath: CDPHONE_ADB ? null : android.adbPath },
     aliases: pick('aliases'),
     timeouts: pick('timeouts'),
   };
+}
+
+/** The settings of the file in this directory, from where its relative paths start. */
+async function readSettings(dir: string): Promise<Settings> {
+  const settings = await readConfigFile(join(dir, FILE_NAME));
+  const { serve, local, android } = settings;
+  if (serve?.dir) serve.dir = resolve(dir, serve.dir);
+  if (local?.chromePath) local.chromePath = resolve(dir, local.chromePath);
+  if (android?.adbPath) android.adbPath = resolve(dir, android.adbPath);
+  return settings;
+}
+
+/**
+ * Leaves out what only the user may choose. A project can come from anyone, and to run cdphone in it must neither start
+ * a program that it brings, nor let others read the files of the user or drive the browser. "own" is what the user has
+ * chosen, in the file of the directory "home", and "isServed" whether the command names the directory to serve.
+ */
+function withoutHarm(
+  project: Settings,
+  dir: string,
+  { own, home, isServed, warn }: { own: Settings; home: string; isServed: boolean; warn: Warn },
+): Settings {
+  const { serve, gateway, local, android } = project;
+  const ownFile = join(home, FILE_NAME);
+  /** "remedy" comes before the line to write in the file of the user, unless "instead" or this file already counts. */
+  const ignore = <S extends Section>(section: S, key: keyof Config[S] & string, what: {
+    reason: string; remedy: string; instead?: string | false | undefined;
+  }) => {
+    const { reason, remedy, instead } = what;
+    const value = project[section]?.[key];
+    const used = instead || (own[section]?.[key] && `That of ${ownFile}`);
+    const line = `"${section}": { "${key}": ${JSON.stringify(typeof value === 'string' ? toWrite(value) : value)} }`;
+    warn(`${join(dir, FILE_NAME)}: "${section}.${key}" is ignored, as ${reason}. ${used
+      ? `${used} is used instead: remove this setting.`
+      : `Remove this setting. ${remedy} write ${line} in ${ownFile}, which counts for every project.`}`);
+    delete project[section]?.[key];
+  };
+  const program = (variable: string) => ({
+    reason: 'a project may not choose a program to run',
+    remedy: `If you trust this program, set ${variable} to its path, or`,
+    instead: process.env[variable] && variable,
+  });
+  if (android?.adbPath) ignore('android', 'adbPath', program('CDPHONE_ADB'));
+  if (local?.chromePath) ignore('local', 'chromePath', program('CDPHONE_CHROME'));
+  // Without a path, they would hide those of the user.
+  delete android?.adbPath;
+  delete local?.chromePath;
+  if (gateway?.raw) {
+    ignore('gateway', 'raw', {
+      reason: 'a project may not turn off the checks of the ports', remedy: 'To turn them off all the same,',
+    });
+  }
+  // As written first: only to look at the path of another computer can give it the password of the user on Windows.
+  if (serve?.dir && !(isInside(resolve(dir), serve.dir) && holds(dir, serve.dir))) {
+    ignore('serve', 'dir', {
+      reason: `${serve.dir} is outside of the project`,
+      remedy: `To serve this directory all the same, run "cdphone up --serve ${shellArgument(toWrite(serve.dir))}", or`,
+      instead: isServed && '--serve',
+    });
+  }
+  return project;
+}
+
+/** A path as anyone can write it in the file or in a shell, where a backslash has another meaning. */
+function toWrite(path: string): string {
+  return process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
 }
 
 function withoutUndefined(section: object = {}): object {
   return Object.fromEntries(Object.entries(section).filter(([, value]) => value !== undefined));
 }
 
-async function readConfigFile(file: string): Promise<{ [S in keyof Config]?: Partial<Config[S]> }> {
+async function readConfigFile(file: string): Promise<Settings> {
   let text: string;
   try {
     text = await readFile(file, 'utf8');
@@ -129,7 +215,7 @@ async function readConfigFile(file: string): Promise<{ [S in keyof Config]?: Par
 
   const problem = findProblem(content);
   if (problem) throw new ToolError('config_invalid', `${file}: ${problem}`);
-  return content as { [S in keyof Config]?: Partial<Config[S]> };
+  return content as Settings;
 }
 
 function findProblem(content: unknown): string | undefined {

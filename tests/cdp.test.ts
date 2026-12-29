@@ -11,7 +11,9 @@ import { promisify } from 'node:util';
 import { CdpClient, whenCrashed } from '../src/cdp/client.js';
 import { activateTarget, closeTarget, getVersion, listTargets, newTarget } from '../src/cdp/http.js';
 import { ToolError } from '../src/core/errors.js';
-import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchOptions } from '../src/drivers/local-chrome.js';
+import {
+  findChrome, launchChrome, nameOfBrowser, sweepOrphanBrowsers, type LaunchOptions,
+} from '../src/drivers/local-chrome.js';
 import { chromeOrSkip, replacePorts, sharedChrome, useLauncher, watchBrowsers } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
@@ -277,6 +279,24 @@ test('findChrome takes the explicit path, then CDPHONE_CHROME, and never falls b
   assert.throws(() => findChrome(), (e) => failsWith('chrome_not_found', /CDPHONE_CHROME/)(e)
     && restarts.test((e as ToolError).hint));
   assert.match(new ToolError('chrome_not_found', 'No browser').hint, restarts);
+});
+
+test('a browser is called by its own name, although most of them say that they are Chrome', () => {
+  for (const [path, name, product = 'Chrome'] of [
+    ['C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe', 'Brave'],
+    ['C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'Edge', 'Edg'],
+    ['C:\\Users\\ann\\AppData\\Local\\Chromium\\Application\\chrome.exe', 'Chromium'],
+    ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'Chrome'],
+    // Only the program counts, and not where it is.
+    ['D:\\chromium-1234\\chrome-win64\\chrome.exe', 'Chrome', 'HeadlessChrome'],
+    ['/home/brave/bin/google-chrome', 'Chrome'],
+    ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', 'Brave'],
+    ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', 'Edge', 'Edg'],
+    ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', 'Chrome'],
+    ['/usr/bin/microsoft-edge-stable', 'Edge', 'Edg'], ['/usr/bin/brave-browser', 'Brave'],
+    ['/usr/bin/chromium-browser', 'Chromium'], ['/usr/bin/vivaldi-stable', 'Vivaldi'],
+    ['/opt/start-browser', 'Edge', 'Edg'], ['/opt/start-browser', 'Example', 'Example'],
+  ]) assert.equal(nameOfBrowser(path!, product), name, path);
 });
 
 test('findChrome looks for Chrome, then Edge, Brave and Chromium', {

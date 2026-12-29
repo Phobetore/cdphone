@@ -151,11 +151,8 @@ async function run(): Promise<Envelope<unknown> | undefined> {
   ({ json } = flags);
   switch (command) {
     case 'up': {
-      // Otherwise, the service writes its log here.
-      if (!flags.foreground) out.wait('Starting the service');
-      const { data, warnings, ...started } = await up(flags);
+      const { data, ...started } = await up(flags, out);
       ({ stopped } = started);
-      for (const warning of warnings) out.warn(warning);
       return ok(data, { startedAt });
     }
     case 'down': {
@@ -175,7 +172,7 @@ async function run(): Promise<Envelope<unknown> | undefined> {
 
 /** In a terminal, prints each result as it comes, then what to conclude. */
 async function doctor({ target, timeoutMs }: Flags): Promise<CheckResult[]> {
-  const config = await loadConfig(process.cwd(), { timeouts: { commandMs: timeoutMs } });
+  const config = await loadConfig(process.cwd(), { timeouts: { commandMs: timeoutMs } }, out.warn);
   const { android, timeouts: { adbMs, commandMs } } = config;
   const adbPath = findAdb(android.adbPath);
   const adb = adbPath === null ? null : new Adb(realExec(adbPath), Math.min(adbMs, commandMs));

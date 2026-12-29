@@ -56,6 +56,18 @@ export async function findInstalled(
   return undefined;
 }
 
+/** Whether Firefox is installed on a phone and not disabled. cdphone only says so: it has another protocol. */
+export async function hasFirefox(adb: Adb, serial: string): Promise<boolean> {
+  try {
+    const list = await adb.shell(serial, 'cmd package list packages -e org.mozilla');
+    return /^package:org\.mozilla\.(?:firefox|firefox_beta|fenix)\r?$/m.test(list);
+  } catch (e) {
+    // The oldest versions of Android do not have this command either.
+    if (toToolError(e).code === 'internal') return false;
+    throw e;
+  }
+}
+
 /** What opens an application, or brings it back to the front, as its icon does. */
 export async function launcherOf(adb: Adb, serial: string, pkg: string): Promise<string | undefined> {
   return (await resolveActivity(adb, serial, `-c android.intent.category.LAUNCHER ${pkg}`))?.activity;

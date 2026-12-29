@@ -24,7 +24,7 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 | `doctor` | Looks for what prevents cdphone from working. A service or a browser that is not started yet is no problem, as `open` starts them. While the service runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
-| `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `http://` can be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `open <url, port or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `5173` opens `http://localhost:5173`, unless a file has this name. With a colon, as in `:5173/admin`, it is always the port. `http://` can also be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
 | `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, so leave out `await`, unless you add `--no-await` to start something long and get the answer at once. `--background` leaves the page [where it is](#the-page-in-use), even behind another application. |
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. Without it, the image goes in the directory `cdphone-out`, which you may want git to ignore. In a terminal with 24-bit colour, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. Use `--timeout` when another program reads them: if it stops, cdphone only notices it with the next message. |
@@ -99,7 +99,7 @@ phone, its dialog boxes wait for you, while cdphone accepts those of the page th
 A page hidden by another tab, or by another application of the phone, draws nothing and takes no touch. So each command
 brings its page to the front, except `console`, `eval --background` and `shot --source screen`, which shows the screen
 as it is. If a script of yours works [through the port](scripting.md#puppeteer-playwright-and-others) at the same time,
-this hides its tab.
+this hides its tab, and a line on the error output says so: call `page.bringToFront()` in the script before it goes on.
 
 `eval --background` does not wake the phone either. A page that is hidden still runs its scripts and uses the network,
 but its timers go off once per second at most, and `requestAnimationFrame` never does. After a while, Android can freeze
@@ -137,6 +137,21 @@ to open. The command then fails, and touches nothing:
 - When something covers the centre of the element, such as a banner, the error names it.
 
 Both also look inside the open shadow roots, but not inside the frames, which only take coordinates.
+
+A place inside an element, as in a game, needs coordinates. They start from the part of the page that can be seen, which
+the keyboard of a phone makes smaller and moves, while `getBoundingClientRect()` counts from the whole window. So take
+`visualViewport` away from it, as this script does for the centre of a canvas, once it is in view:
+
+```js
+(() => {
+  const canvas = document.querySelector('canvas');
+  canvas.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const { x, y, width, height } = canvas.getBoundingClientRect();
+  return [x + width / 2 - visualViewport.offsetLeft, y + height / 2 - visualViewport.offsetTop];
+})()
+```
+
+Run it with `cdphone eval --file place.js`, then give the two numbers to `touch`. `--selector` needs none of this.
 
 Every touch tells what was under the first finger: the button, the link or the field if there was one, or else the
 element itself. If it is disabled, a line on the error output says so, as the page may then ignore the touch.
@@ -265,7 +280,7 @@ $ cdphone console --since 2 -t local --json
 | `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the computer, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
 | `down` | `wasRunning`, and `warnings` if it was: a list of what could not be cleaned up, such as the settings of a phone that is gone. |
 | `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
-| `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Also `targets`. |
+| `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Some have `otherBrowsers`. Also `targets`. |
 | `open` | `url`, the address after any redirection, and `status`, the HTTP status, or `null` where there is none, as for `about:blank`. |
 | `eval` | `type`, the JavaScript type, and `value`, which is `null` for `undefined`. With `--no-await`, a promise gives the type `promise` and the value `null`. |
 | `shot` | `path`, the full path of the image, `width` and `height`, its size in pixels, and `bytes`, the size of the file. |
@@ -275,6 +290,7 @@ $ cdphone console --since 2 -t local --json
 | `key` | Nothing: `{}`. |
 | `touch` | `hit`, what was under the first finger: its `tag`, its `text`, cut after 80 characters, and a `selector` that finds it again, or `null` if there is none. It is `null` when there was nothing, as out of the page, and left out when the page was too busy to tell. What is typed in a field is never given. |
 
+- `otherBrowsers` lists the browsers of a phone that cdphone sees and does not drive yet: `["Firefox"]`.
 - The `label` of a device is the name that a phone is sold under, or else its model. Its `state` is `ready`, `locked`,
   `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one comes with an `error`, which looks like that of
   a command.

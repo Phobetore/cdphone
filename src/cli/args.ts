@@ -1,6 +1,7 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { parseDuration } from '../core/config.js';
 import { ToolError, toToolError } from '../core/errors.js';
+import { shellArgument } from '../core/shell.js';
 import { version } from '../core/version.js';
 import { ANDROID_KEYS, isAndroidKey, KEY_NAMES, MAX_ANDROID_TIMES, parseKey } from '../pages/keys.js';
 import { nearest } from './nearest.js';
@@ -83,7 +84,7 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
   doctor: { usage: ['doctor'], options: ['target'] },
   status: { usage: ['status'], options: [] },
   devices: { usage: ['devices'], options: [] },
-  open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
+  open: { usage: ['open <url|port|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
   eval: {
     usage: ['eval <expr> | --file <script.js>  [--no-await] [--background]'],
     options: ['target', 'file', 'no-await', 'background', 'current-tab'],
@@ -133,6 +134,21 @@ const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser show
 
 const KEYS_HELP = `The keys are ${KEY_NAMES.join(', ')} and any character, alone or as in ctrl+a. Those of Android are `
   + `${ANDROID_KEYS.join(', ')}. For several characters, use "cdphone type".`;
+
+type ValueOption = {
+  [O in Option]: (typeof OPTIONS)[O]['type'] extends 'string' ? O : never
+}[Option];
+
+/** A value for each option that takes one, to show how to write it. */
+const SAMPLES: Record<ValueOption, string> = {
+  target: 'local', timeout: '30s', serve: 'site', 'wait-for': '"window.isReady"', file: 'script.js', out: 'page.png',
+  source: 'screen', since: '12', ms: '500', selector: '"#send"', text: '"Sign in"', into: '"#email"', times: '3',
+};
+
+/** What the options that count something accept. No value that starts with a dash is one. */
+const AMOUNTS = {
+  since: 'a positive number', ms: 'a positive number', times: 'a whole number above 0', timeout: 'a positive duration',
+};
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
@@ -199,12 +215,9 @@ export function parseCli(argv: string[]): Parsed {
   const flags: Flags = { json };
   for (const [name, value] of Object.entries(others)) flags[camelCase(name)] = value;
   if (timeout !== undefined) flags.timeoutMs = parseDuration(timeout);
-  if (since !== undefined) flags.since = toNumber('--since', since, AMOUNT, usage);
-  if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage);
-  if (times !== undefined) {
-    if (!/^0*[1-9]\d*$/.test(times)) throw misused(`--times must be a whole number above 0, not "${times}"`, usage);
-    flags.times = Number(times);
-  }
+  if (since !== undefined) flags.since = toNumber('--since', since, AMOUNT, usage, AMOUNTS.since);
+  if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage, AMOUNTS.ms);
+  if (times !== undefined) flags.times = toNumber('--times', times, /^0*[1-9]\d*$/, usage, AMOUNTS.times);
 
   const { timeoutMs, source, wait, waitFor, background, currentTab } = flags;
   if (timeoutMs === 0) throw misused('--timeout must be more than 0', usage);
@@ -230,8 +243,9 @@ function split(argv: string[]) {
   } catch (e) {
     const command = argv.find((arg): arg is CommandName => Object.hasOwn(COMMANDS, arg));
     const lines = command && COMMANDS[command];
-    // Some of these messages are on several lines.
-    const message = toToolError(e).message.replace(/\s*\n\s*/g, ' ');
+    const { message } = toToolError(e);
+    const about = valueProblem(message, argv, command);
+    if (about) throw misused(about.message, lines?.usage, undefined, about.help);
     // Node goes on with how to give a value that starts with a dash. Only a number, an expression or a text can be one.
     const isValue = /^Unknown option '-[^-]/.test(message) && ['eval', 'type', 'touch'].includes(command ?? '');
     const [, unknown = ''] = /^Unknown option '(--?[\w-]+)/.exec(message) ?? [];
@@ -241,6 +255,38 @@ function split(argv: string[]) {
       nearestOption(unknown, lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS)),
     );
   }
+}
+
+/** What to say of a value that is missing, or too much. Node tells it in several lines, without any example. */
+function valueProblem(message: string, argv: string[], command?: CommandName) {
+  const [, known, takesNone] = /^Option '(--?[\w-]+)[^']*' (?:argument|(does not take))/.exec(message) ?? [];
+  if (!known) return undefined;
+  if (takesNone) return { message: `${known} takes no value` };
+  const name = (known === '-t' ? 'target' : known.slice(2)) as ValueOption;
+  const isWithout = (arg: string, i: number) => (
+    [known, `--${name}`].includes(arg) && (argv[i + 1] ?? '-').startsWith('-')
+  );
+  const place = argv.findIndex(isWithout);
+  const [typed = known, next] = place < 0 ? [] : argv.slice(place, place + 2);
+  const [, option] = /^--([\w-]+)/.exec(next ?? '') ?? [];
+  const isOption = next === undefined || /^-[th](?:=|$)/.test(next) || Object.hasOwn(OPTIONS, option ?? '');
+  const sample = command === 'type' && name === 'file' ? 'notes.txt' : SAMPLES[name];
+  if (!isOption && Object.hasOwn(AMOUNTS, name)) {
+    return {
+      message: `${typed} must be ${AMOUNTS[name as keyof typeof AMOUNTS]}, not "${next}"`,
+      help: `Write it as in ${typed} ${sample}.`,
+    };
+  }
+  if (!isOption) {
+    return {
+      message: `The value of ${typed} starts with a dash`,
+      help: `Write it after an equals sign: --${name}=${shellArgument(next)}`,
+    };
+  }
+  return {
+    message: `${typed} needs a value${next === undefined ? '' : `, and "${next}" is another option`}`,
+    help: `Write it after the option, such as ${typed} ${sample}.`,
+  };
 }
 
 /** A letter alone stands for the only option that starts with it, as in many other tools. */
@@ -261,7 +307,7 @@ function checkArguments(command: string, args: string[], flags: Flags, usage: st
   }
   const { file, clear, times = 1 } = flags;
   const [first, second] = args;
-  if (command === 'open' && !first) throw misused('Give an address or a file to open', usage);
+  if (command === 'open' && !first) throw misused('Give an address, a port of this computer or a file to open', usage);
   if (command === 'eval') {
     if (!first && file === undefined) throw misused('Give an expression, or a script with --file', usage);
     if (first && file !== undefined) throw misused('Give either an expression or --file, not both', usage);
@@ -309,8 +355,8 @@ function checkGesture([kind = '', ...args]: string[], { ms, selector, text }: Fl
   if (!duration && ms !== undefined) throw misused(`"touch ${kind}" has no option --ms`, [line]);
 }
 
-function toNumber(name: string, text: string, format: RegExp, usage: string[]): number {
-  if (!format.test(text)) throw misused(`${name} must be a number, not "${text}"`, usage);
+function toNumber(name: string, text: string, format: RegExp, usage: string[], expected = 'a number'): number {
+  if (!format.test(text)) throw misused(`${name} must be ${expected}, not "${text}"`, usage);
   return Number(text);
 }
 

@@ -58,8 +58,8 @@ function detailOf({ id, ok, skipped, detail }: CheckResult): string {
   // This one is about the browser of this computer.
   const isElsewhere = skipped && detail.startsWith('Not needed');
   if (id !== 'browsers' || isElsewhere || !(ok || skipped)) return shown;
-  // The names of the sockets of Android, and the browser that a phone does not use, only help with a problem here.
-  return shown.split(BROWSER_HERE)[0]!.replace(/: [^;]*_devtools_remote[^;]*/g, '');
+  // The browser that a phone does not use only helps with a problem here.
+  return shown.split(BROWSER_HERE)[0]!;
 }
 
 /** The end of "doctor": how many problems there are, or what to do now. */

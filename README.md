@@ -38,7 +38,7 @@ commands about a page take `-t local` too.
 ## Use
 
 ```sh
-cdphone open http://localhost:5173        # a site, even one served by your computer
+cdphone open 5173                         # localhost:5173 of your computer, or any address
 cdphone eval "innerWidth"                 # run JavaScript in the page
 cdphone shot --out page.png               # take a screenshot
 cdphone console --follow                  # follow the console and the errors

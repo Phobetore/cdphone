@@ -35,7 +35,7 @@ const catalogue: Record<ErrorCode, { exitCode: number; hint: string }> = {
   adb_not_found: {
     exitCode: 3,
     hint: `Install adb with "${INSTALL_ADB[process.platform] ?? 'sudo apt install adb'}", then open a new terminal. `
-      + 'If it is already installed, add it to PATH, or set android.adbPath in cdphone.config.json.',
+      + 'If it is already installed, add it to PATH, or set CDPHONE_ADB to its path.',
   },
   chrome_not_found: {
     exitCode: 3,

@@ -17,6 +17,7 @@ import { callService } from '../service/client.js';
 import { startedWithout } from '../service/registry.js';
 import type { ServiceStatus } from '../service/server.js';
 import type { Flags } from './args.js';
+import type { Output } from './commands.js';
 
 export interface Started {
   data: ServiceStatus & { alreadyRunning: boolean };
@@ -45,15 +46,18 @@ const DOWN_LIMIT_MS = 60_000;
 const LOCK_LIMIT_MS = 120_000;
 
 /** Starts the service, unless one is already running. */
-export async function up(flags: Flags): Promise<Started & { warnings: string[] }> {
+export async function up(flags: Flags, out: Pick<Output, 'warn' | 'wait'>): Promise<Started> {
   const config = await loadConfig(process.cwd(), {
     serve: { dir: flags.serve },
     local: { enabled: flags.noLocal ? false : undefined },
     android: { enabled: flags.noAndroid ? false : undefined },
-  });
-  const started = await findOrStart(config, startBudget(config, flags.timeoutMs), { foreground: flags.foreground });
-  const { data } = started;
-  return { ...started, warnings: data.alreadyRunning ? checkRequest(data, flags, config) : [] };
+  }, out.warn);
+  const { foreground } = flags;
+  // Otherwise, the service writes its log here.
+  if (!foreground) out.wait(STARTING);
+  const started = await findOrStart(config, startBudget(config, flags.timeoutMs), { foreground });
+  if (started.data.alreadyRunning) for (const warning of checkRequest(started.data, flags, config)) out.warn(warning);
+  return started;
 }
 
 /** The time that a start can take, or all the steps of a command when --timeout limits it. */
@@ -248,7 +252,7 @@ async function startApart({ config, cwd, budget }: Start): Promise<Started> {
 function spawnService({ config, cwd, dir }: { config: Config; cwd: string; dir: string }) {
   const logPath = join(dir, LOG_FILE);
   const log = openLog(logPath);
-  const { CDPHONE_CHROME: chrome } = process.env;
+  const { CDPHONE_CHROME: chrome, CDPHONE_ADB: adb } = process.env;
   const child = spawn(process.execPath, [SERVICE], {
     // Windows does not let anyone remove or rename a directory where a program runs, and the service, or the adb server
     // that it starts, can run for days.
@@ -258,6 +262,7 @@ function spawnService({ config, cwd, dir }: { config: Config; cwd: string; dir: 
     env: {
       ...process.env,
       ...(chrome && { CDPHONE_CHROME: resolve(cwd, chrome) }),
+      ...(adb && { CDPHONE_ADB: resolve(cwd, adb) }),
       CDPHONE_HOME: dir,
       CDPHONE_SERVICE_OPTS: JSON.stringify({ config, cwd }),
     },

@@ -88,7 +88,7 @@ cdphone down
 
 If it gave no warning, delete `~/.cdphone`. It holds the state of the service, its log, the port given to each browser,
 which tab cdphone has opened there, and the screen setting that each phone had before. A phone that did not get this
-setting back would keep its screen on.
+setting back would keep its screen on. Keep the `cdphone.config.json` that you may have written there.
 
 If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
 `cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that

@@ -208,15 +208,28 @@ test('up says at once why the service cannot start', async (t) => {
   assert.ok(blocked.message.includes(home), blocked.message);
 });
 
-test('a relative CDPHONE_CHROME starts from the directory of the project', async (t) => {
+test('the paths of the programs in the environment start from the directory of the command', async (t) => {
   const { dir, call } = await newProject(t);
   const path = join('browsers', 'chrome.exe');
   setEnv(t, { CDPHONE_CHROME: path });
-  await call('up', '--no-android');
-  // There is no such file, and the answer says where the service has looked.
-  const { data: { devices: [pc] } } = await call('devices');
-  assert.equal(pc.error.code, 'chrome_not_found');
+  await call('up');
+  // There are no such files, and the answer says where the service has looked.
+  const { data: { devices: [pc, phones] } } = await call('devices');
+  assert.deepEqual([pc.error.code, phones.error.code], ['chrome_not_found', 'adb_not_found']);
   assert.ok(pc.error.message.includes(join(dir, path)), pc.error.message);
+  assert.ok(phones.error.message.includes(join(dir, 'no-adb-here')), phones.error.message);
+});
+
+test('a project does not choose a program to run, and each command says that it is ignored', async (t) => {
+  const { dir, answer } = await newProject(t, { local: { enabled: false } });
+  writeConfig(dir, { android: { adbPath: process.execPath } });
+  // Even those that fail.
+  for (const args of [['doctor'], ['up', '--serve', 'missing'], ['up'], ['devices'], ['eval', '--file', 'missing']]) {
+    const { stdout, stderr } = await answer(...args);
+    assert.match(stderr, /^warning: .*json: "android\.adbPath" is ignored, .* CDPHONE_ADB is used instead: .*\n/);
+    assert.equal(stderr.split('is ignored').length, 2, args.join(' '));
+    assert.ok(!stdout.includes(JSON.stringify(process.execPath)), stdout);
+  }
 });
 
 test('the log starts again once it is large, and the previous one is kept', async (t) => {
@@ -1389,8 +1402,8 @@ test('open a file that the running service does not serve gives the commands to 
   await follow(/outside the served directory/, [['up', '--serve', join(dir, 'other')]]);
 });
 
-test('open takes an address of this computer without http://, unless a file has this name', async (t) => {
-  const { dir, call, pretend } = await newProject(t);
+test('open takes a port or an address of this computer without http://, unless a file has this name', async (t) => {
+  const { dir, answer, pretend } = await newProject(t);
   let received: unknown;
   pretend(await serve(t, { '/v1/open': (req, res) => {
     void json(req).then((body) => {
@@ -1398,8 +1411,9 @@ test('open takes an address of this computer without http://, unless a file has 
       res.end(JSON.stringify({ ok: true, durationMs: 1, data: { url: 'x', status: 200 } }));
     });
   } }));
-  const place = async (argument: string) => {
-    await call('open', argument, '--timeout', '5s');
+  const place = async (argument: string, said = '') => {
+    const { code, stderr } = await answer('open', argument, '--timeout', '5s');
+    assert.deepEqual([code, stderr], [0, said], argument);
     const { timeoutMs: _, ...rest } = received as Record<string, unknown>;
     return rest;
   };
@@ -1408,10 +1422,22 @@ test('open takes an address of this computer without http://, unless a file has 
   ]) {
     assert.deepEqual(await place(address), { url: `http://${address}` });
   }
+  for (const [port, url] of [
+    ['5173', 'http://localhost:5173'], [':5173', 'http://localhost:5173'], ['65535', 'http://localhost:65535'],
+    [':80/a?b=1#c', 'http://localhost:80/a?b=1#c'], [':3000?a', 'http://localhost:3000?a'],
+  ] as const) assert.deepEqual(await place(port), { url }, port);
   // Windows takes the part after the colon for a stream of this file, which is there all the same.
   writeFileSync(join(dir, 'localhost:5173'), '');
   const serveIt = { dir, port: 0, isImplicit: true };
   assert.deepEqual(await place('localhost:5173'), { file: join(dir, 'localhost:5173'), serve: serveIt });
+  for (const name of ['5173', '20261228']) writeFileSync(join(dir, name), '');
+  // The browser may not show such a file, and nothing else would tell that the server was not asked.
+  const said = (port: string) => `5173 is a file here. For the server on port 5173, write ":${port}".\n`;
+  assert.deepEqual(await place('5173', said('5173')), { file: join(dir, '5173'), serve: serveIt });
+  assert.deepEqual(await place('5173?a', said('5173?a')), { file: join(dir, '5173'), ending: '?a', serve: serveIt });
+  assert.deepEqual(await place(':5173'), { url: 'http://localhost:5173' });
+  // No port has this number.
+  assert.deepEqual(await place('20261228'), { file: join(dir, '20261228'), serve: serveIt });
 });
 
 test('open refuses what is neither a file nor an address', async (t) => {
@@ -1422,11 +1448,17 @@ test('open refuses what is neither a file nor an address', async (t) => {
     ['missing.html', `File not found: ${join(dir, 'missing.html')}`, /http:\/\//],
     ['site', `${join(dir, 'site')} is a directory`, /index\.html/],
     ['ftp://example.com/a', 'File not found', /http:\/\//],
-    ['example.com', `File not found: ${join(dir, 'example.com')}`, /^Check .* must start with http:\/\//],
+    ['example.com', `File not found: ${join(dir, 'example.com')}`, /^Check .* starts with http:.* :5173\/admin\.$/],
     ['example.com:8080', '"example.com:8080" is not', /"http:\/\/example\.com:8080"/],
     ['127.0.0.10:80', '"127.0.0.10:80" is not', /"http:\/\/127\.0\.0\.10:80"/],
     ['192.168.1.5:3000/a?b=1', '"192.168.1.5:3000/a?b=1" is not', /"http:\/\/192\.168\.1\.5:3000\/a\?b=1"/],
     ['localhost', '"localhost" is not', /"http:\/\/localhost"/],
+    ['0', 'There is no port 0', /from 1 to 65535/],
+    [':70000/a', 'There is no port 70000', /from 1 to 65535/],
+    // As likely a file that is missing.
+    ['2026/index.html', 'File not found', /^For the server on port 2026, write ":2026\/index\.html"\. For a file, /],
+    ['5173?x=1', 'File not found', /^For the server on port 5173, write ":5173\?x=1"\./],
+    ['70000/a', 'File not found', /^Check the path/],
   ] as const) {
     const error = await failure('open', argument, ...target);
     assert.deepEqual([error.code, error.exitCode], ['bad_usage', 2], argument);

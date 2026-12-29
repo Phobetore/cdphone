@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import type { Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { Adb, findAdb, realExec, type Exec } from '../src/adb/adb.js';
+import { Adb, findAdb, realExec, withoutAdb, type Exec } from '../src/adb/adb.js';
 import { serverAddress } from '../src/adb/server.js';
 import { ToolError } from '../src/core/errors.js';
 import { cleanUp } from './helpers/cleanup.js';
@@ -393,11 +393,11 @@ test('a program that cannot be found → adb_not_found with the command that ins
 const PROGRAM = process.platform === 'win32' ? 'adb.exe' : 'adb';
 
 /** A directory where nothing finds adb, and a function that puts a file with its name there. */
-function withoutAdb(t: TestContext) {
+function nowhere(t: TestContext) {
   const root = tempDir(t);
   setEnv(t, {
     PATH: '', ANDROID_HOME: undefined, ANDROID_SDK_ROOT: undefined, LOCALAPPDATA: undefined, HOME: root,
-    USERPROFILE: root,
+    USERPROFILE: root, CDPHONE_ADB: undefined,
   });
   const install = (...path: string[]) => {
     const dir = join(root, ...path);
@@ -409,7 +409,7 @@ function withoutAdb(t: TestContext) {
 }
 
 test('findAdb looks at its argument, PATH, ANDROID_HOME, ANDROID_SDK_ROOT, then the SDK of Android Studio', (t) => {
-  const { root, install } = withoutAdb(t);
+  const { root, install } = nowhere(t);
   setEnv(t, {
     PATH: ['', join(root, 'absent'), join(root, 'été 1')].join(delimiter),
     ANDROID_HOME: join(root, 'home'),
@@ -432,7 +432,7 @@ test('findAdb looks at its argument, PATH, ANDROID_HOME, ANDROID_SDK_ROOT, then 
 });
 
 test('findAdb knows where Android Studio installs the SDK on macOS and on Linux, without any variable', (t) => {
-  const { install } = withoutAdb(t);
+  const { install } = nowhere(t);
   const places = {
     darwin: install('Library', 'Android', 'sdk', 'platform-tools'), linux: install('Android', 'Sdk', 'platform-tools'),
   };
@@ -441,22 +441,39 @@ test('findAdb knows where Android Studio installs the SDK on macOS and on Linux,
   assert.equal(findAdb(null, 'win32'), null);
 });
 
-test('findAdb does not replace a wrong path with another adb', (t) => {
-  const { root, install } = withoutAdb(t);
-  install('bin');
+test('findAdb takes that of CDPHONE_ADB, and does not replace a wrong path with another adb', (t) => {
+  const { root, install } = nowhere(t);
+  const [inPath, chosen, typo] = [install('bin'), install('chosen'), join(root, 'typo', PROGRAM)];
   setEnv(t, { PATH: join(root, 'bin') });
-  assert.equal(findAdb(join(root, 'typo', PROGRAM)), null);
+  assert.equal(findAdb(), inPath);
+  assert.equal(findAdb(typo), null);
+  const sample = `, which must name the program itself, such as .../platform-tools/${PROGRAM}, or `;
+  const wrong = withoutAdb(typo, ' Then try again.');
+  assert.deepEqual([wrong.message, wrong.hint], [`There is no adb at ${typo}`,
+    `Correct android.adbPath${sample}remove it to use the adb of this computer. Then try again.`]);
+  setEnv(t, { CDPHONE_ADB: chosen });
+  assert.equal(findAdb(), chosen);
+  assert.equal(findAdb(inPath), inPath);
+  setEnv(t, { CDPHONE_ADB: typo });
+  assert.equal(findAdb(), null);
+  const { code, message, hint } = withoutAdb();
+  assert.deepEqual([code, message], ['adb_not_found', `CDPHONE_ADB is set, but there is no adb at ${typo}`]);
+  assert.equal(hint, `Correct CDPHONE_ADB${sample}unset it to use the adb of this computer.`);
+  // The directory of adb is easily given in its place.
+  setEnv(t, { CDPHONE_ADB: join(root, 'chosen') });
+  assert.equal(findAdb(), null);
+  assert.ok(withoutAdb().hint.includes(`the program itself, such as ${chosen}, or unset it`), withoutAdb().hint);
 });
 
 test('findAdb ignores a directory named like adb', (t) => {
-  const { root } = withoutAdb(t);
+  const { root } = nowhere(t);
   mkdirSync(join(root, 'bin', PROGRAM), { recursive: true });
   setEnv(t, { PATH: join(root, 'bin') });
   assert.equal(findAdb(), null);
 });
 
 test('findAdb accepts quoted entries in PATH', { skip: process.platform !== 'win32' }, (t) => {
-  const { root, install } = withoutAdb(t);
+  const { root, install } = nowhere(t);
   const adb = install('tools; more');
   const quoted = `"${join(root, 'tools; more')}"`;
   for (const path of [quoted, `C:\\absent;${quoted};C:\\absent`, `"C:\\absent";${quoted}`]) {

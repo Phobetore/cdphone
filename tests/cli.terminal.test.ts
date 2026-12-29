@@ -190,7 +190,7 @@ test('in a terminal, a mistake gets a short answer, and the same exit code', asy
   assert.equal(code, 2);
   assert.match(JSON.parse((await run('shto')).stdout).error.hint, /^Did you mean "shot"\?\nUsage:\n  cdphone up /);
   assert.match((await runInTerminal({})).stdout, /\n  Try\n    cdphone open \S+\n/);
-  assert.match((await runInTerminal({}, 'open', '--help')).stdout, /\n  Usage\n    cdphone open <url\|file> /);
+  assert.match((await runInTerminal({}, 'open', '--help')).stdout, /\n  Usage\n    cdphone open <url\|port\|file> /);
 });
 
 test('in a terminal, a site typed without https:// gets the address to copy', async (t) => {

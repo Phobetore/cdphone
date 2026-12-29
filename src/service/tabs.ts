@@ -37,6 +37,29 @@ export async function listTabs(handle: TargetHandle, budget: Budget, onSilence?:
 }
 
 /**
+ * To be called just before cdphone shows a tab, with the id of the one that it has until then, if any. Gives what tells
+ * then whether the tab shown, by its id, has taken the place of a tab of somebody else.
+ *
+ * The pages cannot tell it: Playwright makes all of them believe that they are visible, and one can take a while to
+ * come back with its application. In the list, a tab that was in front of its window already keeps its place when it is
+ * shown again, even after a tab opened in the background or in another window. Any other one becomes the first.
+ */
+export async function watchFront(
+  handle: TargetHandle,
+  budget: Budget,
+  ownId: string | undefined,
+): Promise<(shownId: string) => Promise<boolean>> {
+  const first = async () => {
+    const look = new Budget('Looking at the tabs', Math.min(BROWSER_ANSWER_LIMIT_MS, budget.left / 3), {
+      signal: budget.signal,
+    });
+    return (await listTabs(handle, look).catch(() => []))[0]?.id;
+  };
+  const before = await first();
+  return async (shownId) => before !== undefined && before !== ownId && await first() === shownId;
+}
+
+/**
  * Android freezes a browser that stays behind the other applications: it then accepts connections, and never answers.
  * So one that is silent is brought to the front, then asked again. As it may only be slow, the first request goes on
  * meanwhile: to begin it again would lose the time that it has already taken.

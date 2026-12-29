@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Adb, findAdb, realExec, type Exec } from '../adb/adb.js';
+import { Adb, findAdb, realExec, withoutAdb, type Exec } from '../adb/adb.js';
 import { serverAddress, type ServerAddress } from '../adb/server.js';
 import type { Config } from '../core/config.js';
 import { fail, ok, type Ok } from '../core/envelope.js';
@@ -100,7 +100,7 @@ function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reve
     const adbPath = findAdb(android.adbPath);
     const exec = adbExec ?? (adbPath === null ? undefined : realExec(adbPath));
     const server = adbExec ? adbServer : serverAddress();
-    drivers.push(!exec ? withoutAdb(android.adbPath) : createAndroidDriver({
+    drivers.push(!exec ? driverWithoutAdb(android.adbPath) : createAndroidDriver({
       adb: new Adb(exec, timeouts.adbMs, { server, log }),
       reversePorts,
       savedSettings: { read: readScreenSettings, write: writeScreenSettings },
@@ -112,12 +112,9 @@ function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reve
 }
 
 /** Says that adb is missing in place of the phones. The browser of this computer does not need it. */
-function withoutAdb(adbPath: string | null): Driver {
+function driverWithoutAdb(adbPath: string | null): Driver {
   const failure = async (): Promise<never> => {
-    const message = adbPath ? `There is no adb at ${adbPath}` : 'adb was not found on this computer';
-    throw new ToolError('adb_not_found', message, {
-      hint: `${hintFor('adb_not_found')} Then run "cdphone down" and "cdphone up".`,
-    });
+    throw withoutAdb(adbPath, ' Then run "cdphone down" and "cdphone up".');
   };
   return { name: 'android', start: async () => {}, scan: failure, acquire: failure, stop: async () => {} };
 }
@@ -176,6 +173,10 @@ class Service implements RunningService {
         serve: (wanted, call) => this.#serve(wanted, call),
         portForPhones: (port) => this.#portForPhones(port),
         listTargets,
+        portInUse: (id) => {
+          const gateway = this.#gateways.get(id);
+          return gateway?.isInUse ? gateway.port : undefined;
+        },
         pageOf: (id) => this.#pageOf(id),
         isStopping: () => this.#isStopping,
         log,

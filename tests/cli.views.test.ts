@@ -62,6 +62,22 @@ test('devices shows each phone with its browsers, what to give to -t, and what t
   assert.ok(show('devices', several, {}, { columns: 64 }).includes('-t R5CT1234:chrome   :9222'));
 });
 
+test('devices shows a browser that cdphone does not drive in its place, without anything to give to -t', () => {
+  const withFirefox = { ...phone('R5CT1234', 'Pixel 8'), otherBrowsers: ['Firefox'] };
+  assert.equal(show('devices', { devices: [withFirefox], targets: [pixel[0]!] }), [
+    '',
+    '  ● Pixel 8        R5CT1234',
+    '    ├ Chrome 151   -t R5CT1234         127.0.0.1:9222',
+    '    └ Firefox      not supported yet',
+    '',
+    '  Without -t, the commands go to Chrome on Pixel 8.',
+    '',
+  ].join('\n'));
+  const alone = { ...phone('R5CT1234', 'Pixel 8', 'no_browser', 'Open one.'), otherBrowsers: ['Firefox'] };
+  const narrow = show('devices', { devices: [alone], targets: [] }, {}, { columns: 34 });
+  assert.ok(narrow.includes('\n    └ Firefox  not supported yet\n'), narrow);
+});
+
 test('what designates a phone can be copied as it is, even when its serial number has spaces', () => {
   // As the one that adb gives to a phone over Wi-Fi, when another one has the same name.
   const serial = 'adb-R5CT1234-abCDef (2)._adb-tls-connect._tcp';
@@ -417,10 +433,10 @@ test('doctor keeps its two columns when a path is long, and leaves out what only
     `                                   C:\\${'folder\\'.repeat(5)}`,
     '                                   folder\\folder\\adb.exe',
   ].join('\n'));
-  const sockets = 'R5CT1234: chrome_devtools_remote, webview_devtools_remote_42; R6: no browser is open';
-  const detail = `${sockets}${BROWSER_HERE}${path}`;
-  assert.equal(lines(check('browsers', { ok: true, detail }), { columns }), (
-    '✓ A browser is open on the phone   R5CT1234; R6: no browser is open'
+  const names = 'Redmi A5: Brave, WebView of com.example.shop; R6: no browser is open';
+  const detail = `${names}${BROWSER_HERE}${path}`;
+  assert.equal(lines(check('browsers', { ok: true, detail }), { columns: 120 }), (
+    '✓ A browser is open on the phone   Redmi A5: Brave, WebView of com.example.shop; R6: no browser is open'
   ));
   const blocked = `Not checked, because of the problem with "adb"${BROWSER_HERE}${path}`;
   assert.equal(lines(check('browsers', { skipped: true, detail: blocked }), { columns }), (
@@ -431,7 +447,7 @@ test('doctor keeps its two columns when a path is long, and leaves out what only
     '– Browser of the phone             No browser is open yet. "cdphone open" opens Brave on Pixel 8'
   ));
   // A problem is told in full.
-  assert.match(lines(check('browsers', { detail })), /chrome_devtools_remote[^]*On this computer, cdphone uses/);
+  assert.match(lines(check('browsers', { detail })), /Redmi A5: Brave[^]*On this computer, cdphone uses/);
 });
 
 test('doctor ends with the number of problems, or with a command to try', () => {

@@ -6,6 +6,7 @@ import { quoteForDeviceShell } from '../src/adb/parse.js';
 import { listTargets } from '../src/cdp/http.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
 import { createAndroidDriver } from '../src/drivers/android.js';
+import { nameBehind } from '../src/drivers/sockets.js';
 import type { Driver } from '../src/drivers/types.js';
 import { sharedChrome } from './helpers/chrome.js';
 import { failsWith } from './helpers/errors.js';
@@ -107,6 +108,47 @@ test('a ready device with a chrome socket yields target SERIAL:chrome with its v
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   assert.deepEqual(handle.descriptor, target);
   assert.ok((await listTargets(await handle.cdpBase(), 10_000)).length > 0);
+});
+
+test('Firefox is told next to the browsers that can be driven, and looked for once for each connection', async (t) => {
+  const nothing = () => {};
+  const { driver, fake } = setUp({
+    [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) }, browsers: { 'org.mozilla.firefox': nothing } },
+    // Another application of the same maker, then an Android that does not know the command.
+    [WIFI]: { browsers: { 'org.mozilla.thunderbird': nothing } },
+    R6: { shell: { 'cmd package list packages -e org.mozilla': new Error('cmd: inaccessible or not found') } },
+  });
+  await driver.start();
+  const { devices, targets } = await scanToTheEnd(driver);
+  assert.deepEqual(devices.map(({ otherBrowsers }) => otherBrowsers), [['Firefox'], undefined, undefined]);
+  assert.deepEqual(devices.map(({ state }) => state), ['ready', 'no_browser', 'no_browser']);
+  assert.deepEqual(targets.map(({ id }) => id), [`${SERIAL}:chrome`]);
+  await scanToTheEnd(driver);
+  assert.equal(fake.received(`${SERIAL} shell cmd package list`).length, 1);
+  // Another emulator can come back with the same serial number.
+  const phone = fake.phones[SERIAL]!;
+  fake.unplug(SERIAL);
+  await scanToTheEnd(driver);
+  phone.browsers = {};
+  fake.replug(SERIAL);
+  const { devices: next } = await scanToTheEnd(driver);
+  assert.equal(next.find(({ serial }) => serial === SERIAL)?.otherBrowsers, undefined);
+  await driver.stop();
+});
+
+test('what is behind a socket has a name without any driver, through a port that is closed at once', async (t) => {
+  const brave = await versionPort(t, { 'Android-Package': 'com.brave.browser' });
+  const fake = new FakeAdb({ [SERIAL]: {
+    sockets: { [CHROME]: brave, webview_devtools_remote_18279: await versionPort(t, {}), webview_devtools_remote_1: 1 },
+    shell: { 'cat /proc/18279/cmdline': 'com.example.shop\0' },
+  } });
+  const adb = new Adb(fake.exec, 5000);
+  assert.equal(await nameBehind(adb, SERIAL, CHROME), 'Brave');
+  assert.equal(await nameBehind(adb, SERIAL, 'webview_devtools_remote_18279'), 'WebView of com.example.shop');
+  assert.equal(await nameBehind(adb, SERIAL, 'webview_devtools_remote_1'), 'a WebView that does not answer');
+  assert.deepEqual([...fake.forwards], []);
+  fake.unplug(SERIAL);
+  assert.equal(await nameBehind(adb, SERIAL, CHROME), 'a browser that does not answer');
 });
 
 test('a webview socket yields SERIAL:webview:<package> read from /proc/<pid>/cmdline', async (t) => {

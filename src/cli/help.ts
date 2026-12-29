@@ -24,8 +24,9 @@ export const GUIDES: Record<CommandName, Guide> = {
   open: {
     summary: 'Open an address, or a file of this computer',
     more: 'The page stays open, and the next commands act on it. On a phone, this also opens the browser if needed. '
-      + 'Before localhost:<port>, http:// can be left out.',
-    examples: ['open https://example.com', 'open site/index.html -t local'],
+      + 'A port stands for the server of this computer that uses it: 5173 opens http://localhost:5173, and :5173/admin '
+      + 'one of its pages.',
+    examples: ['open 5173', 'open site/index.html -t local'],
   },
   eval: {
     summary: 'Run JavaScript in the page and show its value',

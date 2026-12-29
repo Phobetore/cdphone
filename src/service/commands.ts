@@ -7,7 +7,7 @@ import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
 import { lockedScreen } from '../drivers/app.js';
 import { browserFor, notOpen } from '../drivers/browsers.js';
-import { placeOf } from '../drivers/names.js';
+import { isWebView, placeOf } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import { hitAt, locate, nameOf as elementName, type Touched, type Wanted } from '../pages/elements.js';
@@ -49,6 +49,8 @@ export interface CommandContext {
   /** Gives the port of this computer that adb has to lead a phone to, for it to reach the server of this one. */
   portForPhones(port: number): Promise<number>;
   listTargets(): ListedTarget[];
+  /** The port of a target, when a program is connected there. */
+  portInUse(id: string): number | undefined;
   pageOf(id: string): CurrentPage;
   isStopping(): boolean;
   log: (line: string) => void;
@@ -65,6 +67,8 @@ interface Work {
   handle: TargetHandle;
   page: CurrentPage;
   budget: Budget;
+  /** To be called when another tab is hidden, if this can disturb anyone. */
+  onHide?: () => void;
   /** Does something in this page, or in the tab that the browser shows when the command asks for it. */
   use<T>(work: (session: PageSession) => Promise<T>, opts?: UseOptions): Promise<T>;
 }
@@ -134,11 +138,11 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const url = await addressOf(body, call, ctx);
       const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
       const port = localPortOf(url);
-      return onTarget('open', body, call, async ({ handle, page, budget }) => {
-        if (port === undefined) return page.open(handle, url, waitFor, budget);
+      return onTarget('open', body, call, async ({ handle, page, budget, onHide }) => {
+        if (port === undefined) return page.open(handle, url, waitFor, budget, onHide);
         const hostPort = await bringPort(handle, port, budget);
         try {
-          return await page.open(handle, hostPort === undefined ? url : withoutIpv6(url), waitFor, budget);
+          return await page.open(handle, hostPort === undefined ? url : withoutIpv6(url), waitFor, budget, onHide);
         } catch (e) {
           const isRelayed = hostPort !== port;
           throw await explainLocal(toToolError(e), port, isRelayed ? undefined : handle.descriptor.serial, serve.port);
@@ -308,8 +312,10 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       if (wakes !== 'never') await wake(handle, budget, wakes === 'always' || !handle.bringToFront);
       const page = ctx.pageOf(target.id);
       const place = wantsShown ? page.shown : page;
+      const onHide = hidingNote(name, handle, call);
       return await work({
-        handle, page, budget, use: (workInPage, options) => place.use(handle, budget, workInPage, options),
+        handle, page, budget, onHide,
+        use: (workInPage, options) => place.use(handle, budget, workInPage, { ...options, onHide }),
       });
     } catch (e) {
       call.signal.throwIfAborted();
@@ -319,6 +325,22 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const { message, hint, retryable, details } = error;
       throw new ToolError('timeout', message.replace(/\d+ ms$/, `${timeoutMs} ms`), { hint, retryable, details });
     }
+  }
+
+  /** Tells once that the tab of a script may be hidden: its page then draws nothing, and the script can wait on it. */
+  function hidingNote(name: string, handle: TargetHandle, call: Call): (() => void) | undefined {
+    const { id } = handle.descriptor;
+    const port = ctx.portInUse(id);
+    // A WebView has no other tab.
+    if (port === undefined || isWebView(id)) return undefined;
+    let isTold = false;
+    return () => {
+      if (isTold) return;
+      isTold = true;
+      const choice = name === 'open' ? '' : ' To work on the tab that is shown instead, add --current-tab.';
+      call.note(`A program is connected to port ${port}, and this command has hidden the tab that ${placeOf(handle)} `
+        + `was showing. If it is that of your script, call page.bringToFront() there.${choice}`);
+    };
   }
 
   /** Does something that needs the page on the screen until its end, which usually takes "usualMs". */

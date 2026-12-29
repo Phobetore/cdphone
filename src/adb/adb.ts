@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
+import { hintFor, MAX_DELAY_MS, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { isFile } from '../core/files.js';
 import { PNG_SIGNATURE } from '../core/png.js';
 import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
@@ -12,6 +12,7 @@ export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<Exec
 interface ExecResult { code: number; stdout: Buffer; stderr: string }
 
 const WINDOWS = process.platform === 'win32';
+const PROGRAM = WINDOWS ? 'adb.exe' : 'adb';
 const OUTPUT_LENGTH = 2000;
 /** The server has just answered another command when it is asked for a port. */
 const SERVER_LIMIT_MS = 3000;
@@ -23,9 +24,10 @@ const SDK_AT_HOME: { [platform in NodeJS.Platform]?: string[] } = {
   darwin: ['Library', 'Android', 'sdk'], linux: ['Android', 'Sdk'],
 };
 
-/** The path of adb, or null. A path given explicitly is never replaced by another adb. */
+/** The path of adb, or null. A path given explicitly, or by CDPHONE_ADB, is never replaced by another adb. */
 export function findAdb(explicit?: string | null, platform: NodeJS.Platform = process.platform): string | null {
-  if (explicit) return isFile(explicit) ? resolve(explicit) : null;
+  const chosen = explicit || process.env.CDPHONE_ADB;
+  if (chosen) return isFile(chosen) ? resolve(chosen) : null;
   const { ANDROID_HOME, ANDROID_SDK_ROOT, LOCALAPPDATA } = process.env;
   const atHome = SDK_AT_HOME[platform];
   const directories = [
@@ -35,7 +37,27 @@ export function findAdb(explicit?: string | null, platform: NodeJS.Platform = pr
     ...(LOCALAPPDATA ? [join(LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools')] : []),
     ...(atHome ? [join(homedir(), ...atHome, 'platform-tools')] : []),
   ];
-  return directories.map((dir) => resolve(dir, WINDOWS ? 'adb.exe' : 'adb')).find(isFile) ?? null;
+  return directories.map((dir) => resolve(dir, PROGRAM)).find(isFile) ?? null;
+}
+
+/** What to say when "findAdb" gives nothing. */
+export function withoutAdb(explicit?: string | null, advice = ''): ToolError {
+  const { CDPHONE_ADB } = process.env;
+  const path = explicit || CDPHONE_ADB;
+  if (!path) {
+    const hint = hintFor('adb_not_found') + advice;
+    return new ToolError('adb_not_found', 'adb was not found on this computer', { hint });
+  }
+  const [message, name, removal] = explicit
+    ? [`There is no adb at ${explicit}`, 'android.adbPath', 'remove it']
+    : [`CDPHONE_ADB is set, but there is no adb at ${resolve(path)}`, 'CDPHONE_ADB', 'unset it'];
+  // Often the directory of adb instead of adb itself.
+  const inside = resolve(path, PROGRAM);
+  const sample = isFile(inside) ? inside : `.../platform-tools/${PROGRAM}`;
+  return new ToolError('adb_not_found', message, {
+    hint: `Correct ${name}, which must name the program itself, such as ${sample}, or ${removal} to use the adb of `
+      + `this computer.${advice}`,
+  });
 }
 
 function pathEntries(): string[] {
@@ -123,7 +145,7 @@ function cannotRun(adbPath: string, args: string[], { code, message }: NodeJS.Er
   }
   return new ToolError('internal', `${adbPath} cannot run "${commandLine(args)}": ${message}`, {
     hint: 'Run this command in a terminal to see what is wrong. If adb does not start there either, install it again, '
-      + 'or correct android.adbPath in cdphone.config.json.',
+      + 'or correct its path, in CDPHONE_ADB or android.adbPath.',
   });
 }
 

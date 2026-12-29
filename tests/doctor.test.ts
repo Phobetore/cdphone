@@ -12,6 +12,7 @@ import { ToolError, type ErrorBody } from '../src/core/errors.js';
 import { writePorts } from '../src/core/state.js';
 import { doctorExitCode, runDoctor, type CheckResult, type DoctorContext } from '../src/doctor/checks.js';
 import { openOwnTab, type OwnTab } from '../src/doctor/own-tab.js';
+import { nameBehind } from '../src/drivers/sockets.js';
 import type { DeviceStatus } from '../src/drivers/types.js';
 import { PageSession } from '../src/pages/page-session.js';
 import { callService, STOPPING } from '../src/service/client.js';
@@ -58,6 +59,9 @@ interface Setting extends Partial<Omit<DoctorContext, 'config'>> { config?: Deep
 
 /** The ports of the targets of a test are often invented, and could be those of another browser of this computer. */
 const noTab = async (): Promise<never> => { throw new Error('this test has no browser'); };
+const nameOf = async (_adb: Adb, _serial: string, socket: string) => (
+  socket === 'chrome_devtools_remote' ? 'Chrome' : `WebView of ${SHOP}`
+);
 
 /** Runs the checks. Node stands for the browser of this computer, which only has to be a file here. */
 async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}, ...setting }: Setting = {}) {
@@ -69,7 +73,7 @@ async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}
     android: { ...DEFAULTS.android, ...config.android },
   } as Config;
   const results = await runDoctor({
-    config: settings, adb: new Adb(exec, 5000), call: callService, openTab: noTab, ...setting,
+    config: settings, adb: new Adb(exec, 5000), call: callService, openTab: noTab, nameOf, ...setting,
   });
   assert.deepEqual(results.map(({ id }) => id), IDS);
   for (const { id, skipped, ok: isOk, detail } of results) assert.ok(detail && !(skipped && isOk), id);
@@ -198,6 +202,7 @@ test('everything fine → all ok, exit 0', async (t) => {
   const { visited } = await watchSessions(t, chrome.base);
   const { ok: passed, exitCode, of } = await examine({}, {
     adb: new Adb(exec, 5000),
+    nameOf: nameBehind,
     config: { ...config, android: { enabled: true, adbPath: null }, local: { enabled: true } },
     openTab: openOwnTab,
   });
@@ -208,7 +213,7 @@ test('everything fine → all ok, exit 0', async (t) => {
     ['node', process.versions.node],
     ['adb', '35.0.2'],
     ['devices', `${NAME} (${SERIAL})`],
-    ['browsers', 'chrome_devtools_remote'],
+    ['browsers', `${NAME}: Chrome`],
     // Several browsers can be installed on a computer, and which one is used is not obvious.
     ['browsers', process.execPath],
     ['service', String(process.pid)],
@@ -220,9 +225,13 @@ test('everything fine → all ok, exit 0', async (t) => {
   }
 
   await checkSame();
-  // Only what reads: the settings and the ports of the phone are those of the service.
-  const reads = /^(version|devices -l|-s \S+ shell (getprop|dumpsys window( && echo \S+)?|cat \/proc\/net\/unix))$/;
-  assert.deepEqual(sent.filter((command) => !reads.test(command)), []);
+  // Only what reads: the settings and the ports of the phone are those of the service. A port of this computer leads to
+  // the browser while it is asked for its name.
+  const reads = /^(version|devices -l|-s \S+ shell (getprop|dumpsys window( && echo \S+)?|cat \/proc\/net\/unix|cmd .*))$/;
+  assert.deepEqual(sent.filter((command) => !reads.test(command)), [
+    `-s ${SERIAL} forward tcp:0 localabstract:chrome_devtools_remote`,
+    `-s ${SERIAL} forward --remove tcp:${chrome.port}`,
+  ]);
 });
 
 test('the checks attach to no tab of the user, and what these tabs said is not known afterwards', async (t) => {
@@ -250,7 +259,8 @@ test('the checks attach to no tab of the user, and what these tabs said is not k
   assert.ok(!visited.has(own.id));
 });
 
-test('adb missing → adb red with the install command, later device checks skipped, exit 3', async () => {
+test('adb missing → adb red with the install command, later device checks skipped, exit 3', async (t) => {
+  setEnv(t, { CDPHONE_ADB: undefined });
   const { call } = fakeService();
   const { red, skipped, exitCode, of } = await examine({}, { adb: null, call });
   assert.deepEqual([red, exitCode], [['adb'], 3]);
@@ -361,6 +371,45 @@ test('a browser that "open" can open is no problem, and nothing is opened to che
   const other = await examine({ [SERIAL]: closed, [OTHER]: {} }, {});
   assert.deepEqual(other.red, []);
   assert.match(other.of('browsers').detail, /opens Brave on Pixel 8(?!, )/);
+});
+
+test('a browser that never says its name leaves time for the other checks, and no port open', async (t) => {
+  withoutService(t);
+  const silent = Number(new URL(await serve(t, { '/json/version': () => {} })).port);
+  const limits: (number | undefined)[] = [];
+  const run = async (commandMs: number, forwardMs: number) => {
+    const fake = new FakeAdb({ [SERIAL]: { sockets: { chrome_devtools_remote: silent } } });
+    const exec: Exec = async (args, opts) => {
+      if (args.includes('tcp:0')) await sleep(forwardMs);
+      return fake.exec(args, opts);
+    };
+    const result = await examine({}, {
+      adb: new Adb(exec, 5000),
+      nameOf: (...args) => { limits.push(args[3]); return nameBehind(...args); },
+      config: { timeouts: { ...DEFAULTS.timeouts, commandMs } },
+    });
+    assert.ok(limits.at(-1)! <= commandMs / 3, `${limits.at(-1)} ms of ${commandMs}`);
+    assert.deepEqual([...fake.forwards], []);
+    assert.equal(fake.received('forward --remove').length, 1);
+    return result;
+  };
+  const { red, of } = await run(3000, 0);
+  assert.deepEqual(red, []);
+  assert.ok(of('browsers').detail.startsWith(`${NAME}: a browser that does not answer. `), of('browsers').detail);
+  // adb can be the one that is slow. The port only comes once the check has been given up.
+  const late = await run(1000, 1500);
+  assert.deepEqual([late.red[0], late.of('browsers').code], ['browsers', 'timeout']);
+});
+
+test('Firefox is named, whether cdphone can use another browser of the phone or not', async () => {
+  const browsers = { 'org.mozilla.firefox': () => {} };
+  const note = `Firefox is on ${NAME}, but cdphone does not drive it yet. On this computer, cdphone uses `;
+  const fine = await examine({ [SERIAL]: { ...FINE, browsers } }, fakeService());
+  assert.deepEqual(fine.red, []);
+  assert.ok(fine.of('browsers').detail.startsWith(`${NAME}: Chrome. ${note}`), fine.of('browsers').detail);
+  const alone = await examine({ [SERIAL]: { browsers } }, fakeService({ targets: [] }));
+  assert.deepEqual(alone.red, ['browsers']);
+  assert.match(alone.of('browsers').detail, /^No browser that cdphone can use is installed .* Firefox is on SM-S901U, /);
 });
 
 test('no browser to open → browsers red', async () => {
@@ -527,7 +576,7 @@ test('a browser that comes during the checks is told as such', async () => {
 });
 
 test('every target of the phones is tried, and the problem names the one that fails', async () => {
-  const [brave, second] = [`${SERIAL}:brave`, `${OTHER}:chrome`];
+  const [brave, second] = [`${SERIAL}:brave`, OTHER];
   const service = fakeService({
     devices: [[ready(), { ...ready(OTHER), state: 'no_browser' }]],
     targets: [targetOf('local:default'), targetOf(PHONE), targetOf(brave)],
@@ -542,7 +591,7 @@ test('every target of the phones is tried, and the problem names the one that fa
   assert.deepEqual(service.evaluated.sort(), [PHONE, brave, second].sort());
   assert.deepEqual(red, ['page_eval']);
   // Both phones have the same name.
-  assert.equal(of('page_eval').detail, `chrome on ${NAME} (${OTHER}): No browser can be used`);
+  assert.equal(of('page_eval').detail, `${NAME} (${OTHER}): No browser can be used`);
   assert.equal(of('page_eval').hint, 'Bring it to the front.');
 });
 
@@ -682,19 +731,21 @@ test('a browser that never answers is told, even when a WebView of its phone can
     return { red, evaluated: service.evaluated, ...of('page_eval') };
   };
   const [alone, both, named, byDevice, webView, silentWebView] = await Promise.all([
-    check([WEBVIEW], { broken: PHONE }),
-    check([WEBVIEW, other], { broken: PHONE }),
+    check([WEBVIEW], { broken: SERIAL }),
+    check([WEBVIEW, other], { broken: SERIAL }),
     check([WEBVIEW], { target: PHONE, broken: PHONE }),
-    check([WEBVIEW], { target: SERIAL, broken: PHONE }),
+    check([WEBVIEW], { target: SERIAL, broken: SERIAL }),
     check([WEBVIEW], { target: WEBVIEW }),
     check([PHONE], { target: WEBVIEW, broken: WEBVIEW }),
   ]);
   for (const { red, detail, hint = '' } of [alone, both, named, byDevice]) {
-    assert.deepEqual([red, detail.replace(` (${SERIAL})`, '')], [['page_eval'], `chrome on ${NAME}: No page is open`]);
+    // Nobody knows which browser this is, unless the user names it.
+    const place = red === named.red ? `chrome on ${NAME}` : NAME;
+    assert.deepEqual([red, detail.replace(` (${SERIAL})`, '')], [['page_eval'], `${place}: No page is open`]);
     assert.ok(hint.startsWith(problem.hint), hint);
     assert.match(hint, advice);
   }
-  assert.deepEqual(both.evaluated.sort(), [other, PHONE].sort());
+  assert.deepEqual(both.evaluated.sort(), [other, SERIAL].sort());
   assert.equal(webView.detail, `"1+1" gave 2 in webview:${SHOP} on ${NAME}`);
   assert.equal(silentWebView.hint, problem.hint);
 });
@@ -777,6 +828,19 @@ test('every browser of this computer in the configuration is checked, even one t
   const named = await examine({}, { ...fakeService({ devices }), config, adb: null, target: 'local:default' });
   assert.deepEqual([named.red, named.of('page_eval').detail],
     [[], '"1+1" gave 2 in local:default. local: vulkan did not open its port. Leave it out.']);
+});
+
+test('the browser of this computer has a name, unless there are several', async () => {
+  const [first, second] = [targetOf('local:default', 9322), targetOf('local:vulkan', 9323)];
+  for (const [targets, places] of [
+    [[first], ['Chrome on this computer']], [[first, second], ['local:default', 'local:vulkan']],
+  ] as const) {
+    const config = { local: { enabled: true, backends: targets.map(({ id }) => id.slice(6)) } };
+    const service = fakeService({ devices: [[PC]], targets: [...targets] });
+    const { red, of } = await examine({}, { ...service, config, adb: null, target: 'local' });
+    assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${places.join(', ')}`]);
+    assert.equal(of('ports').detail, places.map((place, i) => `${place} has port ${9322 + i}`).join(', '));
+  }
 });
 
 test('what the service says of a phone that is ready is told', async () => {

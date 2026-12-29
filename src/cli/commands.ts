@@ -6,6 +6,7 @@ import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
+import { LAST_PORT } from '../core/ports.js';
 import { readState } from '../core/state.js';
 import { version } from '../core/version.js';
 import type { ConsoleEntry, Gesture, Press } from '../pages/page-session.js';
@@ -63,7 +64,7 @@ export async function runOnService(
   out: Output,
   argv: string[],
 ): Promise<Envelope<unknown> | undefined> {
-  const config = await loadConfig(process.cwd());
+  const config = await loadConfig(process.cwd(), {}, out.warn);
   const budget = startBudget(config, flags.timeoutMs);
   const [first = ''] = positionals;
   const activity = ACTIVITIES[command] ?? `Opening ${first}`;
@@ -73,6 +74,10 @@ export async function runOnService(
   switch (command) {
     case 'open': {
       const page = fileIn(first);
+      const [, port] = /^(\d+)(?:[?#]|$)/.exec(first) ?? [];
+      if (page && isPort(port)) {
+        out.note(`${port} is a file here. For the server on port ${port}, write ":${first}".`);
+      }
       return page
         ? openFile(page, config, flags, budget, argv, (place, limitMs) => (
           open(place, flags, <T>(body?: object) => ask<T>(body, limitMs), out)
@@ -253,9 +258,17 @@ function isNotServed(details: unknown): boolean {
   return typeof details === 'object' && details !== null && 'served' in details;
 }
 
+const isPort = (text?: string) => Number(text) >= 1 && Number(text) <= LAST_PORT;
+
 function checkAddress(text: string, { style }: Output): string {
   if (/^(?:https?|data|about):/i.test(text)) return text;
-  // The usual address of a development server, which rarely has a certificate.
+  // A development server gives its port, and often nothing else.
+  const [, colon, port, rest] = /^(:?)(\d+)((?:[/?#].*)?)$/s.exec(text) ?? [];
+  if (port && (colon || !rest)) {
+    if (isPort(port)) return `http://localhost:${Number(port)}${rest}`;
+    throw new ToolError('bad_usage', `There is no port ${port}`, { hint: `Give a port from 1 to ${LAST_PORT}.` });
+  }
+  // The usual address of such a server, which rarely has a certificate.
   if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(text)) return `http://${text}`;
   if (/^(?:localhost|[\w.-]+:\d+|\d+(?:\.\d+){3})(?:[:/?#]|$)/i.test(text)) {
     throw new ToolError('bad_usage', `"${text}" is not a complete address`, { hint: `Write "http://${text}".` });
@@ -273,7 +286,10 @@ function checkAddress(text: string, { style }: Output): string {
     });
   }
   throw new ToolError('bad_usage', `File not found: ${resolve(text)}`, {
-    hint: 'Check the path of this file. An address must start with http://, https://, data: or about:.',
+    // The name of a directory can be a number, such as that of a year.
+    hint: isPort(port) ? `For the server on port ${port}, write ":${text}". For a file, check its path.`
+      : 'Check the path of this file. An address starts with http:// or https://, or is a port of this computer, as in '
+        + '5173 or :5173/admin.',
   });
 }
 

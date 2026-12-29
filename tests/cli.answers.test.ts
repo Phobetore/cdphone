@@ -7,6 +7,7 @@ import { FakeAdb, type FakePhone } from './helpers/fake-adb.js';
 import { freePort } from './helpers/network.js';
 import { serve } from './helpers/page.js';
 import { runService, testConfig } from './helpers/service.js';
+import { setEnv } from './helpers/system.js';
 
 // Scripts compare these texts, or look for words in them.
 const HELP = `Examples:
@@ -20,7 +21,7 @@ Usage:
   cdphone doctor [--target <id|alias|serial>]
   cdphone status
   cdphone devices
-  cdphone open <url|file> [--wait-for <expr>] [--wait]
+  cdphone open <url|port|file> [--wait-for <expr>] [--wait]
   cdphone eval <expr> | --file <script.js>  [--no-await] [--background]
   cdphone shot [--out <file.png>] [--source page|screen] [--no-preview]
   cdphone console [--since <seq>] [--follow]
@@ -86,7 +87,8 @@ const checkAnswers = async (
 
 test('without a service, a program gets these answers to the letter', async (t) => {
   // Node only has to be there: no browser is started.
-  const project = await newProject(t, { local: { chromePath: process.execPath } });
+  setEnv(t, { CDPHONE_CHROME: process.execPath });
+  const project = await newProject(t);
   const tap = 'cdphone touch tap <x> <y>';
   await checkAnswers(project, [
     [['--help'], HELP, 0],
@@ -94,12 +96,14 @@ test('without a service, a program gets these answers to the letter', async (t) 
     [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}${CURRENT_TAB_HELP}`, 0],
     [['touch', 'tap', '1'], misused('\\"touch tap\\" takes <x> <y>', `Usage: ${tap}`), 2],
     [['doctor', 'x'], misused('Unexpected argument \\"x\\"', 'Usage: cdphone doctor [--target <id|alias|serial>]'), 2],
-    [['info', '-t'], misused("Option '-t, --target <value>' argument missing", 'Usage: cdphone info'), 2],
+    [['info', '-t'], misused('-t needs a value',
+      'Write it after the option, such as -t local.\\nUsage: cdphone info'), 2],
     [['launch'], misused('There is no command \\"launch\\"', JSON.stringify(
       HELP.slice(HELP.indexOf('Usage:')).trimEnd(),
     ).slice(1, -1)), 2],
     [['open', 'example.com'], misused('File not found: <dir>/example.com',
-      'Check the path of this file. An address must start with http://, https://, data: or about:.'), 2],
+      'Check the path of this file. An address starts with http:// or https://, or is a port of this computer, as in '
+        + '5173 or :5173/admin.'), 2],
     [['doctor', '-t', 'local'], `{"ok":true,"durationMs":0,"data":{"checks":[${[
       `{"id":"node","ok":true,"skipped":false,"detail":"Node.js ${process.versions.node}"}`,
       ...['adb', 'devices', 'authorization', 'screen'].map((id) => `{"id":"${id}",${NOT_NEEDED}"}`),

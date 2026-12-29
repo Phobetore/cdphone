@@ -4,7 +4,8 @@ import { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { absenceOf, isOnScreen, notShown, showApp, type AppState } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
-import type { PageSession } from '../pages/page-session.js';
+import type { Limits, PageSession } from '../pages/page-session.js';
+import { watchFront } from './tabs.js';
 
 /** How long a page can take to say whether it is shown. */
 const ANSWER_LIMIT_MS = 1000;
@@ -36,6 +37,8 @@ type Log = (line: string) => void;
 export interface UseOptions {
   /** Whether the work is of no use, or never ends, on a page that is not on the screen. */
   mustBeShown?: boolean;
+  /** Called when the page has taken the place of a tab of somebody else. */
+  onHide?: () => void;
 }
 
 interface ShowOptions extends UseOptions {
@@ -60,21 +63,26 @@ export async function showPage(
   handle: TargetHandle,
   budget: Budget,
   log: Log,
-  { mustBeShown = false, app, isCurrentTab = false, canBeSlow = false }: ShowOptions = {},
+  { mustBeShown = false, app, isCurrentTab = false, canBeSlow = false, onHide }: ShowOptions = {},
 ): Promise<ToolError | undefined> {
   const { signal } = budget;
+  const showTab = async (limits: () => Limits) => {
+    if (isCurrentTab) return;
+    const { tabId } = page;
+    const hasHidden = onHide && await watchFront(handle, budget, tabId);
+    await page.bringToFront(limits());
+    if (await hasHidden?.(tabId)) onHide?.();
+  };
   if (!handle.bringToFront) {
-    if (!isCurrentTab) await page.bringToFront({ timeoutMs: budget.left, signal });
+    await showTab(() => ({ timeoutMs: budget.left, signal }));
     return undefined;
   }
-  const showTab = async () => {
-    if (!isCurrentTab) await unlessSilent(page.bringToFront(limitsOf(budget)), signal);
-  };
+  const tryToShowTab = () => unlessSilent(showTab(() => limitsOf(budget)), signal);
 
   let state = await displayOf(page, budget);
   if (state === 'shown') {
     // Its tab is in front already, but may not have the focus.
-    if (mustBeShown) await showTab();
+    if (mustBeShown) await tryToShowTab();
     return undefined;
   }
   const isSlow = state === 'still' && canBeSlow;
@@ -93,7 +101,7 @@ export async function showPage(
   // It is slow to draw, most of the time. Android sees the application, but not which of its screens this is.
   const isAccepted = isSlow ? app !== 'brought' : state === 'still' && app === 'in front' && !mustBeShown;
   if (isAccepted) return absenceOf(handle, NOT_DRAWN_YET);
-  await showTab();
+  await tryToShowTab();
 
   const display = new Budget('Displaying the page', Math.min(limitMs, budget.left / 2));
   // A page that does not answer can be blocked by a script: waiting would only take time from the command.

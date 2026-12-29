@@ -876,6 +876,79 @@ test('with currentTab, a tab opened in the background is left alone, even though
   await closeTabs(base, [news, bank]);
 });
 
+test('a command says that it hides the tab of a script, even when every page believes that it is shown', async (t) => {
+  const setup = await localService(t);
+  if (!setup) return;
+  const { ask, target, targets } = setup;
+  const base = `http://127.0.0.1:${(await targets())[0]!.gatewayPort}`;
+  const noteOf = async (command: string, body: object) => {
+    const answer = await ask(command, { target, timeoutMs, ...body });
+    assert.ok(answer.ok, JSON.stringify(answer));
+    return answer.note;
+  };
+  const clients: CdpClient[] = [];
+  const connect = async (wsUrl = '') => {
+    const client = await CdpClient.connect(wsUrl, { timeoutMs });
+    clients.push(client);
+    cleanUp(t, () => client.close());
+    return client;
+  };
+  // As Playwright does in each tab that it finds.
+  const believe = async (page: CdpClient) => {
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    const { result } = await page.send<{ result: { value: string } }>('Runtime.evaluate', {
+      expression: 'document.visibilityState',
+    });
+    assert.equal(result.value, 'visible');
+  };
+  const script = await connect((await newTarget(base, html('<title>script</title>'), timeoutMs)).webSocketDebuggerUrl);
+  await believe(script);
+  const url = html('<title>opened</title>');
+  assert.match(await noteOf('open', { url }) ?? '', new RegExp(
+    '^A program .* hidden the tab that \\w+ on this computer was showing\\. .* page\\.bringToFront\\(\\) there\\.$',
+  ));
+  const opened = await connect((await tabTitled(base, 'opened')).webSocketDebuggerUrl);
+  await believe(opened);
+  const look = ['eval', { expression: '1' }] as const;
+  assert.equal(await noteOf(...look), undefined);
+  await script.send('Page.bringToFront');
+  assert.match(await noteOf(...look) ?? '', /hidden the tab .* add --current-tab\.$/);
+  await script.send('Page.bringToFront');
+  assert.match(await noteOf('open', { url }) ?? '', /hidden the tab .* there\.$/);
+
+  // The page of "open" hides none of these: one is itself, the others are gone, behind it, or in another window.
+  const browser = await connect((await getVersion(base, timeoutMs)).webSocketDebuggerUrl);
+  const { browserContextId } = await browser.send<{ browserContextId: string }>('Target.createBrowserContext');
+  const create = (params?: object) => (
+    browser.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', ...params })
+  );
+  for (const [what, act] of [
+    ['its own page', async () => {
+      await script.send('Page.bringToFront');
+      await opened.send('Page.bringToFront');
+    }],
+    ['a closed tab', async () => {
+      const { targetId } = await create();
+      await closeTabs(base, (await listTabs(base)).filter(({ id }) => id === targetId));
+    }],
+    ['a tab in the background', () => create({ background: true })],
+    ['another context', async () => {
+      const { targetId } = await create({ browserContextId });
+      const apart = await connect((await listTabs(base)).find((tab) => tab.id === targetId)?.webSocketDebuggerUrl);
+      await believe(apart);
+      await apart.send('Page.bringToFront');
+    }],
+  ] as const) {
+    await act();
+    assert.equal(await noteOf(...look), undefined, what);
+  }
+
+  // Nobody is disturbed any more.
+  await script.send('Page.bringToFront');
+  await Promise.all(clients.map((client) => client.close()));
+  assert.equal(await noteOf(...look), undefined);
+});
+
 test('currentTab is for the browser of this computer too, where the commands use its tabs without it', async (t) => {
   const running = await localService(t);
   if (!running) return;

@@ -20,7 +20,12 @@ import type { TargetHandle } from '../drivers/types.js';
 /** What to do with a message that sets the size of the page, when the page is on a real screen. */
 export type MetricsPolicy = 'ignore' | 'pass' | 'refuse';
 
-export interface Gateway { port: number; close(): Promise<void> }
+export interface Gateway {
+  port: number;
+  /** Whether a program is connected at this moment. */
+  readonly isInUse: boolean;
+  close(): Promise<void>;
+}
 
 interface GatewayOptions {
   /** 0 lets the system choose a free port. */
@@ -38,6 +43,8 @@ interface GatewayOptions {
   requestTimeoutMs?: number;
 }
 
+/** Where Chrome keeps the pages of its own DevTools. */
+const DEVTOOLS = 'devtools://devtools/bundled';
 const METRICS_METHOD = 'Emulation.setDeviceMetricsOverride';
 const TEXT = 'text/plain; charset=utf-8';
 // The limit of Chrome itself. The address of a new page can be a whole page, as a data: address.
@@ -113,7 +120,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     await closed;
   };
   let closing: Promise<void> | undefined;
-  return { port, close: () => closing ??= close() };
+  return {
+    port,
+    // Without looking inside, a connection for one request cannot be told from the others.
+    get isInUse() { return (opts.raw ? sockets : webSockets.clients).size > 0; },
+    close: () => closing ??= close(),
+  };
 }
 
 function createPipe({ handle, log }: GatewayOptions): Server {
@@ -657,8 +669,10 @@ export function rewriteDebuggerUrls<T>(json: T, gatewayPort: number): T {
   return JSON.parse(JSON.stringify(json), (key, value: unknown) => {
     if (typeof value !== 'string') return value;
     if (key === 'webSocketDebuggerUrl') return value.replace(/^(wss?:\/\/)[^/]*/, (_, scheme) => `${scheme}${host}`);
-    // The page of the DevTools can be on a web site. Only the browser that it connects to changes.
-    if (key === 'devtoolsFrontendUrl') return value.replace(/([?&]wss?=)[^/&]*/, (_, name) => `${name}${host}`);
+    // Often a page of a web site, which the gateway refuses. The same one inside Chrome can connect.
+    if (key === 'devtoolsFrontendUrl') {
+      return value.replace(/([?&]wss?=)[^/&]*/, `$1${host}`).replace(/^[^?]*\//, `${DEVTOOLS}/`);
+    }
     return value;
   }) as T;
 }

@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { ToolError, toToolError } from '../core/errors.js';
 import { isInside, realPathOf } from '../core/files.js';
 import { listenOnLocalhost } from '../core/ports.js';
+import { stateDir } from '../core/state.js';
 
 export interface StaticServer {
   port: number;
@@ -78,7 +79,8 @@ export async function startStaticServer({ isImplicit = false, ...opts }: StaticO
   const stats = await stat(root).catch(() => undefined);
   if (!stats?.isDirectory()) {
     throw new ToolError('bad_usage', `There is no directory at ${root}`, {
-      hint: 'Give an existing directory to "cdphone up --serve", or correct serve.dir in cdphone.config.json.',
+      hint: 'Give an existing directory to "cdphone up --serve", or correct serve.dir in the cdphone.config.json that '
+        + `names this one: that of the project, or yours, in ${stateDir()}.`,
     });
   }
 

@@ -47,19 +47,28 @@ function rowsOf(device: DeviceStatus, targets: ListedTarget[], style: Style): Ro
   const problem = isReady ? '' : yellow(state.replace('_', ' '));
   const name = `${isReady ? green(signs.on) : yellow(signs.off)} ${bold(cut(labelOf(device)))}`;
   const browsers = targets.filter((target) => target.serial === serial);
+  const others = device.otherBrowsers ?? [];
+  const branch = (i: number) => {
+    const isLast = i === browsers.length + others.length - 1;
+    return { sign: dim(isLast ? signs.last : signs.fork), side: isLast ? ' ' : dim(signs.side) };
+  };
   return [
     // One status stands for all the phones when none can be looked at.
     serial === 'android'
       ? { name, selector: problem, port: '' }
       : { name, selector: dim(onOneLine(serial)), port: problem },
     ...browsers.map((target, i) => {
-      const isLast = i === browsers.length - 1;
+      const { sign, side } = branch(i);
       return {
-        name: `  ${dim(isLast ? signs.last : signs.fork)} ${cut(browserName(target))}`,
+        name: `  ${sign} ${cut(browserName(target))}`,
         selector: cyan(`-t ${shellArgument(onOneLine(selectorOf(target, targets, device)))}`),
         port: target.gatewayPort ?? yellow('no port yet'),
-        side: isLast ? ' ' : dim(signs.side),
+        side,
       };
+    }),
+    ...others.map((other, i) => {
+      const { sign, side } = branch(browsers.length + i);
+      return { name: `  ${sign} ${cut(onOneLine(other))}`, selector: dim('not supported yet'), port: '', side };
     }),
   ];
 }

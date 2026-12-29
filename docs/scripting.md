@@ -65,11 +65,18 @@ $ cdphone devices
 The first browser of a phone usually gets 9222, that of this computer 9322, and the first WebView 9422, or the next free
 port. A target then keeps its port from one start of the service to the next, so a script can keep the address.
 
+To look at a page with the DevTools of Chrome, open `http://127.0.0.1:9222/json/list` in Chrome on your computer, then
+copy the `devtoolsFrontendUrl` of this page into the address bar.
+
 ### Keep your own tabs and sessions safe
 
 The browser of a phone is the one that you use every day, and all its tabs share the same cookies. A script connected to
 its port can read, change and close all of them, and most libraries were written for a browser that nobody else uses:
 
+- `browser.pages()` of Puppeteer and `context.pages()` of Playwright give **your** tabs too. The first one is rarely
+  that of the script: `goto()` would replace your page, and a loop that closes them would close everything.
+- `browser.close()` of Puppeteer asks the whole browser to close, with all of its tabs. End with `browser.disconnect()`.
+  That of Playwright only disconnects, and leaves open the pages that `context.newPage()` has opened.
 - `context.clearCookies()` of Playwright signs you out of **every** site, and `context.storageState()` writes your
   sessions in a file. Do not call them there. `route()` and `addInitScript()` of that context act in your tabs too.
 - While a script is paused in a debugger, a tab of yours that opens a window can freeze for good.
@@ -81,7 +88,8 @@ To avoid all of this, from the safest to the lightest:
    port, and its name for `-t`.
 2. Give your site a name of its own under `.localhost`, such as `http://tests.localhost:5173`. It reaches your computer
    like `localhost`, and has cookies and storage of its own.
-3. Only use the pages that the script has opened itself, with `newPage()`, and close them one by one.
+3. Only use the pages that the script has opened itself, with `newPage()`, and close them one by one with
+   `page.close()`, as below.
 
 With [Puppeteer](https://pptr.dev) (`npm install puppeteer-core`):
 
@@ -131,6 +139,8 @@ $ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
   seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.
 - Puppeteer and Playwright wait for the page to draw before they click. When the browser can have been left behind
   another application, call `page.bringToFront()` first: the click would otherwise wait for good.
+- A download that a Playwright script waits for fails with `canceled`, as Playwright has the browser write it in a
+  temporary directory of the computer, which the phone does not have.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

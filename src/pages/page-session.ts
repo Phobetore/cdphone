@@ -111,6 +111,8 @@ const whenCalled = (read: string) => `async function (name) {
 }`;
 
 export class PageSession {
+  /** The id of its tab, as the browser lists it. */
+  readonly tabId: string;
   readonly #client: CdpClient;
   readonly #disconnected = new AbortController();
   #entries: ConsoleEntry[] = [];
@@ -143,7 +145,9 @@ export class PageSession {
         + 'Allow more time with --timeout if the page is slow.',
       signal,
     });
-    const session = new PageSession(await CdpClient.connect(wsUrl, { timeoutMs, signal }), { isGuest, ...options });
+    const tabId = wsUrl.slice(wsUrl.lastIndexOf('/') + 1);
+    const client = await CdpClient.connect(wsUrl, { timeoutMs, signal });
+    const session = new PageSession(tabId, client, { isGuest, ...options });
     try {
       await session.#run(budget, async () => {
         // Chrome then tells at once that the page has crashed. It would never answer the next ones.
@@ -159,9 +163,11 @@ export class PageSession {
   }
 
   private constructor(
+    tabId: string,
     client: CdpClient,
     { firstSeq = 1, isGuest, onCrash = () => {}, onMove = () => {} }: SessionOptions,
   ) {
+    this.tabId = tabId;
     this.#client = client;
     this.#lastSeq = firstSeq - 1;
     void client.closed.then(() => this.#disconnected.abort());

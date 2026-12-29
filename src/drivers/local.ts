@@ -2,7 +2,9 @@ import { arch, cpus, release, version } from 'node:os';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import type { Config } from '../core/config.js';
 import { ToolError, toToolError } from '../core/errors.js';
-import { findChrome, launchChrome, sweepOrphanBrowsers, type LaunchedChrome } from './local-chrome.js';
+import {
+  findChrome, launchChrome, nameOfBrowser, sweepOrphanBrowsers, type LaunchedChrome,
+} from './local-chrome.js';
 import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
 const SERIAL = 'local';
@@ -20,7 +22,7 @@ const CAPABILITIES: Capabilities = {
 
 interface Slot {
   readonly backend: string;
-  browser?: { chrome: LaunchedChrome; version: CdpVersion };
+  browser?: { chrome: LaunchedChrome; version: CdpVersion; path: string };
   /** Why the last launch failed, and when to try another one. */
   failure?: { error: ToolError; retryAt: number };
 }
@@ -73,7 +75,8 @@ class LocalDriver implements Driver {
       throw new ToolError('unsupported_on_target', `${id} cannot ${action}`);
     };
     return {
-      descriptor: describe(slot.backend, browserOf(slot).version),
+      descriptor: describe(slot.backend, browserOf(slot)),
+      deviceName: this.#slots.length === 1 ? 'this computer' : undefined,
       cdpBase: async () => browserOf(slot).chrome.base,
       wake: async () => {},
       isLocked: async () => false,
@@ -101,7 +104,7 @@ class LocalDriver implements Driver {
     if (this.#slots.length === 0) return { devices: [], targets: [] };
     await Promise.all(this.#slots.map((slot) => this.#keepRunning(slot)));
 
-    const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? describe(backend, browser.version) : []));
+    const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? describe(backend, browser) : []));
     const status: DeviceStatus = {
       serial: SERIAL, label: 'This computer', driver: 'local', state: targets.length > 0 ? 'ready' : 'unavailable',
     };
@@ -136,7 +139,8 @@ class LocalDriver implements Driver {
       onCleanUp: (work) => this.#finishLater(work),
     });
     try {
-      return { chrome, version: await getVersion(chrome.base, Math.max(FIRST_ANSWER_LIMIT_MS, deadline - Date.now())) };
+      const version = await getVersion(chrome.base, Math.max(FIRST_ANSWER_LIMIT_MS, deadline - Date.now()));
+      return { chrome, version, path: chromePath };
     } catch (e) {
       this.#finishLater(chrome.kill());
       if (toToolError(e).code !== 'timeout') throw e;
@@ -158,13 +162,13 @@ class LocalDriver implements Driver {
   }
 }
 
-function describe(backend: string, { Browser }: CdpVersion): TargetDescriptor {
-  const [name = '', number = ''] = Browser.split('/');
+function describe(backend: string, { version: { Browser }, path }: NonNullable<Slot['browser']>): TargetDescriptor {
+  const [product = '', number = ''] = Browser.split('/');
   return {
     id: `${SERIAL}:${backend}`,
     driver: 'local',
     serial: SERIAL,
-    browser: { slug: backend, name, version: number },
+    browser: { slug: backend, name: nameOfBrowser(path, product), version: number },
     capabilities: CAPABILITIES,
   };
 }

@@ -32,6 +32,7 @@ interface Message { id: number; method: string; params?: Record<string, any> }
  *   neither an image nor a touch gets an answer.
  * - This lasts until the application really comes back, for example through adb. The page then takes the touches that
  *   wait for it, except those of the connections that were closed meanwhile.
+ * - It lists first the tab that was opened or shown last.
  *
  * The scripts that it is sent run for real, in a page that has nothing more than what the tests need.
  */
@@ -78,7 +79,10 @@ export async function coveredBrowser(t: Cleanable, app: string) {
   };
   const show = (tab: Tab, what: string) => {
     if (!isInFront) tooEarly.push(what);
-    if (front !== tab) setVisible(front, false);
+    if (front !== tab) {
+      setVisible(front, false);
+      tabs.unshift(...tabs.splice(tabs.indexOf(tab), 1));
+    }
     front = tab;
     // The address bar takes the focus with a new tab.
     focused = what === 'Page.bringToFront' ? tab : undefined;
@@ -87,7 +91,7 @@ export async function coveredBrowser(t: Cleanable, app: string) {
   };
   const addTab = (url: string, what: string): Tab => {
     const tab: Tab = { id: `${tabs.length + 1}`, url, isVisible: false, changes: 1, worlds: new Map(), frames: [] };
-    tabs.unshift(tab);
+    tabs.push(tab);
     show(tab, what);
     return tab;
   };

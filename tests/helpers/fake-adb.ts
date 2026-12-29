@@ -260,6 +260,10 @@ export class FakeAdb {
           const pkg = command.slice(RESOLVE_LAUNCHER.length);
           return pkg in phone.browsers ? activityLines(`${pkg}/${MAIN_ACTIVITY}`) : 'No activity found\n';
         }
+        if (command === 'cmd package list packages -e org.mozilla') {
+          const found = Object.keys(phone.browsers).filter((pkg) => pkg.includes('org.mozilla'));
+          return found.map((pkg) => `package:${pkg}\n`).join('');
+        }
         if (command.startsWith('am start ')) return this.#startActivity(phone, command);
         if (command.startsWith('input keyevent ')) {
           for (const key of command.split(' ').slice(2)) phone.onKey(key);

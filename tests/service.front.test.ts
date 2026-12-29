@@ -38,20 +38,23 @@ async function timed<T>(work: Promise<T>): Promise<{ ms: number; result: T }> {
 
 /**
  * A phone whose browser can go behind another application, and a service that uses it. Without "tells", this version of
- * Android does not say what is on the screen.
+ * Android does not say what is on the screen. "pageMs" is how long after its application a page comes back.
  */
 async function phoneToLeave(
   t: TestContext,
-  { tells = true, app = BRAVE, socket = 'chrome_devtools_remote', now }: {
-    tells?: boolean; app?: string; socket?: string; now?: () => number;
+  { tells = true, app = BRAVE, socket = 'chrome_devtools_remote', pageMs = 0, now }: {
+    tells?: boolean; app?: string; socket?: string; pageMs?: number; now?: () => number;
   } = {},
 ) {
   const browser = await coveredBrowser(t, app);
   const android = { obeys: true };
+  let arrival: NodeJS.Timeout | undefined;
   const show = (seen: string[]) => {
     if (tells) phone.seen = seen;
-    if (seen.includes(app)) browser.comeBack();
-    else browser.leave();
+    clearTimeout(arrival);
+    if (!seen.includes(app)) browser.leave();
+    else if (pageMs > 0) arrival = setTimeout(browser.comeBack, pageMs);
+    else browser.comeBack();
   };
   /** Another tool asks a tab to come to the front, without the service knowing it: by default, that of "open". */
   const activate = (tab = `${browser.urls.length}`) => (
@@ -87,6 +90,13 @@ async function phoneToLeave(
   const starts = () => fake.received('am start').length;
   return { ...service, activate, adb, android, browser, fake, phone, script, show, starts, watch };
 }
+
+/** Runs a command that has to succeed, and gives what the user is told besides its result. */
+const noteFrom = (ask: Awaited<ReturnType<typeof runService>>['ask']) => async (command: string, body: object = {}) => {
+  const answer = await ask(command, { timeoutMs, ...body });
+  assert.ok(answer.ok, JSON.stringify(answer));
+  return answer.note;
+};
 
 test('the simulated browser believes that it is visible once asked to, and draws only when it is', async (t) => {
   const browser = await coveredBrowser(t, BRAVE);
@@ -670,6 +680,75 @@ test('a tab behind another one is not a browser behind another application', asy
   await page.send('Page.bringToFront');
   await Promise.all(touches);
   assert.equal(browser.onScreen, url);
+});
+
+test('a command that hides the tab of a script says so once, and only then', async (t) => {
+  const { ask, browser, call, script, show, targets } = await phoneToLeave(t);
+  await call('open', { url, timeoutMs });
+  const { connect, page } = await script();
+  const client = await connect('browser');
+  const noteOf = noteFrom(ask);
+  const [{ gatewayPort } = { gatewayPort: 0 }] = await targets();
+  const showOwn = () => client.send('Target.createTarget', { url: 'https://script.example/' });
+  for (const [command, body, choice] of [
+    ['touch', TAP, ' To work .* --current-tab\\.'], ['shot', {}, ' To work .*'],
+    ['eval', { expression: '1' }, ' To work .*'], ['open', { url }, ''],
+  ] as const) {
+    await showOwn();
+    const hides = `connected to port ${gatewayPort}, .* hidden the tab that Brave on SM-S901U was showing\\.`;
+    const text = new RegExp(`^A program is ${hides} .* page\\.bringToFront\\(\\) there\\.${choice}$`);
+    assert.match(await noteOf(command, body) ?? '', text, command);
+    assert.equal(browser.onScreen, url);
+    assert.equal(await noteOf(command, body), undefined, command);
+  }
+  // The page of "open" can be the one that the script shows.
+  await page.send('Page.bringToFront');
+  assert.equal(await noteOf('shot'), undefined);
+  // The script goes back to its tab while the command works.
+  await showOwn();
+  browser.whileLoading(async () => { await showOwn(); });
+  assert.match(await noteOf('open', { url: `${url}next` }) ?? '', /^A program is .* there\.$/);
+  assert.equal(browser.onScreen, `${url}next`);
+  browser.whileLoading(async () => {});
+
+  // These leave the tabs as they are.
+  await showOwn();
+  for (const [command, body] of [
+    ['console', {}], ['eval', { expression: '1', background: true }], ['eval', { expression: '1', currentTab: true }],
+  ] as const) assert.equal(await noteOf(command, body), undefined, command);
+  // Nobody is disturbed any more.
+  await Promise.all([client.close(), page.close()]);
+  assert.equal(await noteOf('eval', { expression: '1' }), undefined);
+});
+
+for (const [which, phone] of [
+  ['Android does not say what is in front', { tells: false }],
+  ['the page comes back after its application', { pageMs: 300 }],
+] as const) {
+  test(`no command says that it has hidden a tab when none was shown, even if ${which}`, async (t) => {
+    const { ask, call, script, show } = await phoneToLeave(t, phone);
+    await call('open', { url, timeoutMs });
+    await (await script()).connect('browser');
+    for (const [command, body] of [
+      ['eval', { expression: '1' }], ['touch', TAP], ['shot', {}], ['open', { url }],
+    ] as const) {
+      show([HOME]);
+      assert.equal(await noteFrom(ask)(command, body), undefined, command);
+    }
+  });
+}
+
+test('a WebView has no tab to hide', async (t) => {
+  const app = 'com.example.shop';
+  const { ask, call, script } = await phoneToLeave(t, { app, socket: 'webview_devtools_remote_20628' });
+  const target = `${SERIAL}:webview:${app}`;
+  await call('open', { target, url, timeoutMs });
+  // Another page of the same application.
+  const client = await (await script()).connect('browser');
+  await client.send('Target.createTarget', { url: 'https://script.example/' });
+  for (const [command, body] of [['shot', {}], ['open', { url }]] as const) {
+    assert.equal(await noteFrom(ask)(command, { target, ...body }), undefined, command);
+  }
 });
 
 test('a script is told that the browser stays behind, once for all that waits, and then goes on', async (t) => {

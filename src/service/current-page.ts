@@ -12,7 +12,7 @@ import { openOnDevice } from '../gateway/gateway.js';
 import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
 import { showAppOf, showPage, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { ShownTab } from './shown-tab.js';
-import { baseOf, hasTabsOfUser, listTabs, waitForTabs, type OnSilence } from './tabs.js';
+import { baseOf, hasTabsOfUser, listTabs, waitForTabs, watchFront, type OnSilence } from './tabs.js';
 import { Turns } from './turns.js';
 
 /** How long one tab can keep the others from being tried. */
@@ -128,7 +128,7 @@ export class CurrentPage {
     handle: TargetHandle,
     budget: Budget,
     work: (page: PageSession) => Promise<T>,
-    { canStayBehind = false, mustBeShown }: UseOptions & { canStayBehind?: boolean } = {},
+    { canStayBehind = false, mustBeShown, onHide }: UseOptions & { canStayBehind?: boolean } = {},
   ): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
     const { page, end } = live ? this.#begin(live) : await this.#turns.take(budget, async () => {
@@ -144,7 +144,7 @@ export class CurrentPage {
       if (canStayBehind) return await work(page);
       // What the page says of itself can be wrong, and Android knows.
       const app = mustBeShown ? await showAppOf(() => page, handle, budget, this.log) : undefined;
-      return await workOnShown(page, handle, budget, this.log, work, { mustBeShown, app });
+      return await workOnShown(page, handle, budget, this.log, work, { mustBeShown, app, onHide });
     } catch (e) {
       throw await this.#explain(e, page, handle, budget);
     } finally {
@@ -158,15 +158,16 @@ export class CurrentPage {
     url: string,
     waitFor: string | true | undefined,
     budget: Budget,
+    onHide?: () => void,
   ): Promise<{ url: string; status: number | null }> {
     return this.#turns.take(budget, async () => {
       this.#handle = handle;
       // Before the browser opens or shows any tab. A WebView has none, and its page is enough to tell.
       if (!isWebView(handle.descriptor.id)) await showApp(handle, budget, this.log);
-      const { page, isLoading } = await this.#pageToLoad(handle, url, budget);
+      const { page, isLoading } = await this.#pageToLoad(handle, url, budget, onHide);
       const limits = () => ({ waitFor, timeoutMs: budget.left, signal: budget.signal });
       const show = (canBeSlow: boolean) => (
-        showPage(page, handle, budget, this.log, { mustBeShown: true, canBeSlow })
+        showPage(page, handle, budget, this.log, { mustBeShown: true, canBeSlow, onHide })
       );
       try {
         // The page to leave may have stopped drawing for good.
@@ -238,15 +239,20 @@ export class CurrentPage {
     handle: TargetHandle,
     url: string,
     budget: Budget,
+    onHide: (() => void) | undefined,
   ): Promise<{ page: PageSession; isLoading: boolean }> {
     // A WebView opens no tab: there is only the page that its application shows.
     const isInApp = isWebView(handle.descriptor.id);
     const last = !this.#tab && !isInApp ? await this.#takeBack(handle, budget) : undefined;
-    const known = this.#isOpened || isInApp ? await this.#responding(handle, budget, last) : undefined;
+    const known = this.#isOpened || isInApp ? await this.#responding(handle, budget, onHide, last) : undefined;
     if (!known && !isInApp) {
       this.#isLeaving = true;
       try {
-        return await this.#openTab(handle, url, budget);
+        // The tab in use is closed then, if "open" had made it.
+        const hasHidden = onHide && await watchFront(handle, budget, this.#isOwn ? this.#tab?.id : undefined);
+        const opened = await this.#openTab(handle, url, budget);
+        if (await hasHidden?.(opened.page.tabId)) onHide?.();
+        return opened;
       } finally {
         this.#isLeaving = false;
       }
@@ -291,6 +297,7 @@ export class CurrentPage {
   async #responding(
     handle: TargetHandle,
     budget: Budget,
+    onHide: (() => void) | undefined,
     listed?: CdpTargetInfo,
   ): Promise<PageSession | undefined> {
     const { left, signal } = budget;
@@ -299,7 +306,7 @@ export class CurrentPage {
       const page = this.#live() ?? await (listed ? this.#attach(listed, probe)
         : this.#returnToTab(handle, probe, this.#bringerOf(handle, probe)));
       if (!page) return undefined;
-      await showPage(page, handle, probe, this.log);
+      await showPage(page, handle, probe, this.log, { onHide });
       await page.evaluate('0', { userGesture: false, timeoutMs: probe.left, signal });
       return page;
     } catch (e) {

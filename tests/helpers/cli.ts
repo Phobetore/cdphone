@@ -47,11 +47,10 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
   writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({
     serve: { port: 0 },
     gateway: { basePort: await freePort() },
-    android: { adbPath: 'no-adb-here' },
     local,
   }));
 
-  const options = () => ({ cwd: dir, env: { ...process.env, CDPHONE_HOME: home } });
+  const options = () => ({ cwd: dir, env: { ...process.env, CDPHONE_HOME: home, CDPHONE_ADB: 'no-adb-here' } });
   const start = (...args: string[]) => (
     spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', 'pipe', 'pipe'] })
   );

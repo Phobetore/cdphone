@@ -153,12 +153,12 @@ export function replacePorts(t: TestContext, portFor: (realPort: number) => numb
 
 /**
  * Gives the processes of the browsers launched from now on. With a script, Node runs it in place of each of them, with
- * the path of the browser and its options in process.argv.
+ * the path of the browser and its options in process.argv. With another path, the program there is run in their place.
  */
-export function watchBrowsers(t: TestContext, script?: string): () => ChildProcess[] {
+export function watchBrowsers(t: TestContext, script?: string, otherPath?: string): () => ChildProcess[] {
   const { spawn } = childProcess;
   const { mock } = t.mock.method(childProcess, 'spawn', (path: string, args: string[], options: SpawnOptions) => {
-    if (script === undefined) return spawn(path, args, options);
+    if (script === undefined) return spawn(otherPath ?? path, args, options);
     return spawn(process.execPath, ['-e', script, '--', path, ...args], options);
   });
   syncBuiltinESMExports();

@@ -3,15 +3,13 @@ import {
   parseAwake, parseDeviceName, parseDevtoolsInodes, parseGlesLine, parseKeyguard, parseProperties, parseVisibleApps,
   quoteForDeviceShell, VISIBLE_APPS, type AdbDevice,
 } from '../adb/parse.js';
-import { getVersion, type CdpVersion } from '../cdp/http.js';
 import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
 import type { AndroidKey } from '../pages/keys.js';
-import {
-  browserFor, findInstalled, launcherOf, nameForSlug, noneInstalled, notOpen, slugForPackage,
-} from './browsers.js';
+import { browserFor, findInstalled, hasFirefox, launcherOf, noneInstalled, notOpen } from './browsers.js';
 import { placeOf } from './names.js';
 import { ReversePorts } from './reverse-ports.js';
-import type { Capabilities, DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
+import { identify, pidOf } from './sockets.js';
+import type { DeviceStatus, Driver, ScanResult, TargetDescriptor, TargetHandle } from './types.js';
 
 const STAY_ON = 'global stay_on_while_plugged_in';
 // Emulators of the same version all have the same "ro.serialno".
@@ -35,10 +33,6 @@ const FAILURE_LIMIT = 3;
 
 const KEY_CODES: Record<AndroidKey, string> = {
   back: 'KEYCODE_BACK', 'home-screen': 'KEYCODE_HOME', recents: 'KEYCODE_APP_SWITCH',
-};
-
-const CAPABILITIES: Capabilities = {
-  cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real',
 };
 
 interface AndroidOptions {
@@ -84,6 +78,8 @@ interface Phone {
   losses: number;
   /** What it is called, read once for each connection. Empty when it does not say. */
   name?: string;
+  /** Whether Firefox is installed, read once for each connection too. */
+  hasFirefox?: boolean;
   /** What to call it in a sentence, even once it is gone: its last name, or else its model or its serial number. */
   label: string;
   /** The activities that bring its applications to the front, by package. */
@@ -318,7 +314,10 @@ class AndroidDriver implements Driver {
         ? phone.known ?? failed(notAnswering(this.#nameOf(phone)))
         : notReady(device.state);
       const label = labelOf(device, phone?.name);
-      const status: DeviceStatus = { serial: device.serial, label, driver: 'android', ...outcome };
+      const status: DeviceStatus = {
+        serial: device.serial, label, driver: 'android', ...outcome,
+        ...(phone?.hasFirefox && { otherBrowsers: ['Firefox'] }),
+      };
       return { status, targets };
     });
     return { devices: results.map(({ status }) => status), targets: results.flatMap(({ targets }) => targets) };
@@ -381,7 +380,7 @@ class AndroidDriver implements Driver {
 
   async #stateOf(phone: Phone): Promise<Outcome> {
     const portProblems = await this.#openReversePorts(phone);
-    await allDone([this.#keepScreenOn(phone), this.#readName(phone)]);
+    await allDone([this.#keepScreenOn(phone), this.#readName(phone), this.#lookForFirefox(phone)]);
 
     if (await this.#isLocked(phone)) {
       const next = phone.stayOnProblem ?? 'Its screen then stays on while it is plugged in.';
@@ -421,6 +420,14 @@ class AndroidDriver implements Driver {
       rethrowIfUnreachable(e);
       phone.name = '';
     }
+  }
+
+  async #lookForFirefox(phone: Phone): Promise<void> {
+    if (phone.hasFirefox !== undefined) return;
+    phone.hasFirefox = await hasFirefox(this.#adb, phone.serial).catch((e: unknown) => {
+      rethrowIfUnreachable(e);
+      return false;
+    });
   }
 
   async #screenOf(serial: string): Promise<Screen> {
@@ -535,24 +542,15 @@ class AndroidDriver implements Driver {
   async #identify(phone: Phone, socket: Socket): Promise<void> {
     if (socket.target || this.#now() < socket.retryAt) return;
     try {
-      const version = await getVersion(await this.#openPort(phone, socket), ANSWER_LIMIT_MS);
-      const target = describe(phone.serial, socket.name, version, await this.#packageOf(phone, socket, version));
+      const base = await this.#openPort(phone, socket);
+      const target = await identify(this.#adb, phone.serial, socket.name, base, ANSWER_LIMIT_MS);
       // Two processes of one application can each have a socket.
       const isTaken = [...phone.sockets.values()].some((other) => other.target?.id === target.id);
-      socket.target = isTaken ? { ...target, id: `${target.id}:${pidOf(socket) ?? socket.name}` } : target;
+      socket.target = isTaken ? { ...target, id: `${target.id}:${pidOf(socket.name) ?? socket.name}` } : target;
     } catch (e) {
       rethrowIfUnreachable(e);
       socket.retryAt = this.#now() + RETRY_DELAY_MS;
     }
-  }
-
-  async #packageOf(phone: Phone, socket: Socket, version: CdpVersion): Promise<string | undefined> {
-    const pid = pidOf(socket);
-    const name = version['Android-Package']
-      ?? (pid && await this.#adb.shell(phone.serial, `cat /proc/${pid}/cmdline`))
-      ?? (socket.name === 'chrome_devtools_remote' ? 'com.android.chrome' : '');
-    // Leaves out the name of a process, as in "com.example.app:web", and whatever a shell could take for a command.
-    return /^[\w.]+/.exec(name)?.[0];
   }
 
   /** Works on a port already open too: adb may have dropped it since, with the connection to the phone. */
@@ -738,11 +736,6 @@ export async function readSockets(adb: Adb, serial: string, name: string): Promi
   return parseDevtoolsInodes(table);
 }
 
-/** Whether this DevTools socket is that of a page inside an application, and not of a browser. */
-export function isWebViewSocket(name: string): boolean {
-  return name.startsWith('webview_devtools_remote');
-}
-
 /** What to do about a browser whose socket is open on this phone, and that gives no answer there. */
 export function silentBrowserHint(phone: string): string {
   return `A browser is open on ${phone}, but does not answer. Bring it to the front, then wait 10 seconds.`;
@@ -771,6 +764,7 @@ function disconnect(phone: Phone): void {
   phone.usedAt = -Infinity;
   // Two emulators can have the same serial number, one after the other.
   phone.name = undefined;
+  phone.hasFirefox = undefined;
   phone.launchers.clear();
   phone.reversePorts.forget();
   forget(phone);
@@ -831,25 +825,6 @@ export function notReady(state: string): Outcome {
         hint: `adb gives the state of the phone as "${state}". Restart the phone normally, then plug it in again.`,
       };
   }
-}
-
-function describe(serial: string, socket: string, { Browser }: CdpVersion, app: string | undefined): TargetDescriptor {
-  const isInApp = isWebViewSocket(socket);
-  const prefix = socket.replace(/_devtools_remote.*$/, '');
-  const slug = isInApp ? `webview:${app ?? prefix}` : slugForPackage(app ?? prefix);
-  const [product = '', version = ''] = Browser.split('/');
-  const name = isInApp ? 'WebView' : nameForSlug(slug) ?? product;
-  return {
-    id: `${serial}:${slug}`,
-    driver: 'android',
-    serial,
-    browser: { slug, name, version, ...(app !== undefined && { package: app }) },
-    capabilities: CAPABILITIES,
-  };
-}
-
-function pidOf({ name }: Socket): string | undefined {
-  return /_(\d+)$/.exec(name)?.[1];
 }
 
 /** The values of stay_on_while_plugged_in are numbers, or "null" when it was never set. */
