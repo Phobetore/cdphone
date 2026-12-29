@@ -221,8 +221,12 @@ test('nor for one that has asked for no waiting, which Chrome does not tell that
   // The pages of the client itself are not held back either.
   await script.ask('Target.createTarget', { url: `${page.site}/` });
   const { sessionId } = script.attached().at(-1)!;
+  const evaluate = async (expression: string) => (
+    (await script.ask('Runtime.evaluate', { expression, userGesture: true }, sessionId)).result.result.value
+  );
+  await until(() => evaluate('self.beats > 0'), 'the page of the client starts');
   const count = script.attached().length;
-  await script.ask('Runtime.evaluate', { expression: 'o.click()', userGesture: true }, sessionId);
+  await evaluate('o.click()');
   await until(() => script.attached().length > count, 'the client is told of its window');
 });
 
