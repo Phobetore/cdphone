@@ -1,4 +1,5 @@
-# Pushing a tag such as v0.1.0 tests this version, then publishes it on npm and on GitHub.
+# Pushing a tag such as v0.1.0 tests this version, publishes it on GitHub and sends it to npm, where it waits for the
+# approval of the maintainer.
 name: Release
 
 on:
@@ -59,9 +60,10 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Publish on npm
-        # npm trusts this workflow, without any token, and signs where the package comes from.
-        run: npm publish ./cdphone.tgz --ignore-scripts
+      - name: Send to npm
+        # npm trusts this workflow, without any token, and signs where the package comes from. Nobody can install this
+        # version before the maintainer has approved it on npmjs.com.
+        run: npm stage publish ./cdphone.tgz --ignore-scripts
       - name: Publish on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
