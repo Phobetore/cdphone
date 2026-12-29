@@ -16,6 +16,8 @@ export interface Config {
   local: { enabled: boolean; backends: string[]; chromePath: string | null; headless: boolean };
   android: { enabled: boolean; adbPath: string | null; reversePorts: number[] };
   aliases: Record<string, string>;
+  /** What the commands use without -t: an alias, the id of a target, or what names a phone. */
+  target: string | null;
   timeouts: { commandMs: number; openMs: number; upMs: number; adbMs: number };
 }
 
@@ -30,6 +32,7 @@ export const DEFAULTS: Config = {
   local: { enabled: true, backends: ['default'], chromePath: null, headless: true },
   android: { enabled: true, adbPath: null, reversePorts: [] },
   aliases: {},
+  target: null,
   timeouts: { commandMs: 30_000, openMs: 30_000, upMs: 20_000, adbMs: 10_000 },
 };
 
@@ -50,12 +53,16 @@ const milliseconds: Rule = {
   accepts: integerFrom(1, Number.MAX_SAFE_INTEGER),
 };
 
-const aliasRule: Rule = {
-  expected: 'an object that gives a target id for each alias',
-  accepts: (v) => isObject(v) && Object.values(v).every(isText),
+/** What has no keys of its own. */
+const wholes: { [K in 'aliases' | 'target']: Rule } = {
+  aliases: {
+    expected: 'an object that gives a target id for each alias',
+    accepts: (v) => isObject(v) && Object.values(v).every(isText),
+  },
+  target: { expected: 'what -t takes, or null', accepts: path.accepts },
 };
 
-type Section = Exclude<keyof Config, 'aliases'>;
+type Section = Exclude<keyof Config, keyof typeof wholes>;
 
 const rules: { [S in Section]: { [K in keyof Config[S]]: Rule } } = {
   serve: {
@@ -104,7 +111,7 @@ export async function loadConfig(
   const isServed = Boolean(overrides.serve?.dir);
   const project = resolve(cwd) === home ? {}
     : withoutHarm(await readSettings(cwd), cwd, { own, home, isServed, warn });
-  const pick = <S extends keyof Config>(section: S): Config[S] => ({
+  const pick = <S extends Exclude<keyof Config, 'target'>>(section: S): Config[S] => ({
     ...structuredClone(DEFAULTS[section]),
     ...own[section],
     ...project[section],
@@ -115,13 +122,14 @@ export async function loadConfig(
   const local = pick('local');
   const android = pick('android');
   // What looks for these programs reads the variables, and names them when there is nothing at their path.
-  const { CDPHONE_CHROME, CDPHONE_ADB } = process.env;
+  const { CDPHONE_CHROME, CDPHONE_ADB, CDPHONE_TARGET } = process.env;
   return {
     serve: { ...serve, dir: serve.dir === null ? null : resolve(cwd, serve.dir) },
     gateway: pick('gateway'),
     local: { ...local, chromePath: CDPHONE_CHROME ? null : local.chromePath },
     android: { ...android, adbPath: CDPHONE_ADB ? null : android.adbPath },
     aliases: pick('aliases'),
+    target: CDPHONE_TARGET || ({ ...DEFAULTS, ...own, ...project }.target ?? null),
     timeouts: pick('timeouts'),
   };
 }
@@ -221,8 +229,9 @@ async function readConfigFile(file: string): Promise<Settings> {
 function findProblem(content: unknown): string | undefined {
   if (!isObject(content)) return 'the file must hold a JSON object';
   for (const [section, settings] of Object.entries(content)) {
-    if (section === 'aliases') {
-      if (!aliasRule.accepts(settings)) return `"aliases" must be ${aliasRule.expected}`;
+    if (Object.hasOwn(wholes, section)) {
+      const { accepts, expected } = wholes[section as keyof typeof wholes];
+      if (!accepts(settings)) return `"${section}" must be ${expected}`;
       continue;
     }
     if (!Object.hasOwn(rules, section)) return unknownKey(section, Object.keys(DEFAULTS));

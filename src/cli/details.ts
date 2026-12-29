@@ -1,12 +1,14 @@
 import { readFile } from 'node:fs/promises';
+import { loadConfig } from '../core/config.js';
 import { decodePng } from '../core/png.js';
 import { callService } from '../service/client.js';
+import { isNewAlias, KNOW_ALIAS } from '../service/selector.js';
 import type { ServiceStatus } from '../service/server.js';
 import type { Parsed } from './args.js';
 import { gestureOf } from './commands.js';
 import { drawImage } from './ui/preview.js';
 import type { Style } from './ui/style.js';
-import { neededSelector, placeOf } from './views/devices.js';
+import { neededSelector, placeOf, selectorOf } from './views/devices.js';
 import type { Details } from './views/result.js';
 
 const ANSWER_LIMIT_MS = 2000;
@@ -18,8 +20,15 @@ const OTHER_ROWS = 6;
 /** Gets what the terminal shows of a result that succeeded besides its data. */
 export async function detailsOf({ command, positionals, flags }: Parsed, target?: string): Promise<Details> {
   switch (command) {
-    case 'open':
-      return { place: await findPlace(target) };
+    case 'open': {
+      const { targets, devices = [] } = await askStatus();
+      const opened = targets.find(({ id }) => id === target);
+      if (!opened) return { place: target };
+      const device = devices.find(({ serial }) => serial === opened.serial);
+      return {
+        place: placeOf(opened, devices), unseen: opened.headless && selectorOf(opened, targets, device),
+      };
+    }
     case 'type':
       return { hasText: Boolean(positionals[0] || flags.file), place: await findPlace(target) };
     case 'key':
@@ -29,8 +38,12 @@ export async function detailsOf({ command, positionals, flags }: Parsed, target?
     case 'up':
     case 'status':
     case 'devices': {
-      const { devices, drivers } = await askStatus();
-      return { devices, drivers };
+      const config = await loadConfig(process.cwd());
+      const usual = config.target ?? undefined;
+      const { devices, drivers, usualProblem: problem } = await askStatus(usual);
+      const usualProblem = problem && [`${problem}.`, isNewAlias(usual, problem, config) && KNOW_ALIAS]
+        .filter(Boolean).join(' ');
+      return { devices, drivers, usual, usualProblem };
     }
     default:
       return {};
@@ -43,14 +56,14 @@ async function findPlace(id: string | undefined): Promise<string | undefined> {
   return target ? placeOf(target, devices) : id;
 }
 
-/** What a command to try has to give to -t, if anything. */
+/** What a command to try has to give to -t, if anything, when the user has chosen no target for all of them. */
 export async function findSelector(): Promise<string | undefined> {
   const { targets, devices = [] } = await askStatus();
   return neededSelector(targets, devices);
 }
 
-async function askStatus(): Promise<ServiceStatus> {
-  const answer = await callService<ServiceStatus>('status', { devices: true }, { timeoutMs: ANSWER_LIMIT_MS });
+async function askStatus(usual?: string): Promise<ServiceStatus> {
+  const answer = await callService<ServiceStatus>('status', { devices: true, usual }, { timeoutMs: ANSWER_LIMIT_MS });
   if (answer.ok) return answer.data;
   throw new Error(answer.error.message);
 }

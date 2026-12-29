@@ -8,8 +8,8 @@ import type { KnownTab } from '../core/state.js';
 import { showApp } from '../drivers/app.js';
 import { isWebView, placeOf } from '../drivers/names.js';
 import type { TargetHandle } from '../drivers/types.js';
-import { openOnDevice } from '../gateway/gateway.js';
-import { latest, PageSession, type ConsoleEntry } from '../pages/page-session.js';
+import { openOnDevice } from '../gateway/opening.js';
+import { latest, PageSession, type ConsoleEntry, type DialogRule } from '../pages/page-session.js';
 import { showAppOf, showPage, tryToShowApp, workOnShown, type UseOptions } from './front.js';
 import { ShownTab } from './shown-tab.js';
 import { baseOf, hasTabsOfUser, listTabs, waitForTabs, watchFront, type OnSilence } from './tabs.js';
@@ -91,9 +91,14 @@ export class CurrentPage {
   /** Whether "open" is going to another tab. A new command then waits for this tab. */
   #isLeaving = false;
   #releases = 0;
+  /** What "open" does with each page that it goes to. */
+  #onAttach: (session: PageSession) => void = () => {};
 
   constructor(private readonly log: (line: string) => void, private readonly memory?: TabMemory) {
-    this.shown = new ShownTab(log);
+    this.shown = new ShownTab(log, undefined, () => {
+      const page = this.#isLeaving ? undefined : this.#live();
+      return page && { page, begin: () => this.#begin(page).end };
+    });
   }
 
   /** Whether the console can be read without attaching to a page: after a crash, it still tells what happened. */
@@ -128,7 +133,7 @@ export class CurrentPage {
     handle: TargetHandle,
     budget: Budget,
     work: (page: PageSession) => Promise<T>,
-    { canStayBehind = false, mustBeShown, onHide }: UseOptions & { canStayBehind?: boolean } = {},
+    { canStayBehind = false, mustBeShown, onHide, dialogs }: UseOptions & { canStayBehind?: boolean } = {},
   ): Promise<T> {
     const live = this.#isLeaving ? undefined : this.#live();
     const { page, end } = live ? this.#begin(live) : await this.#turns.take(budget, async () => {
@@ -140,6 +145,7 @@ export class CurrentPage {
       };
       return this.#begin(this.#live() ?? await find());
     });
+    const leaveDialogs = dialogs && page.answerDialogs(dialogs);
     try {
       if (canStayBehind) return await work(page);
       // What the page says of itself can be wrong, and Android knows.
@@ -148,6 +154,7 @@ export class CurrentPage {
     } catch (e) {
       throw await this.#explain(e, page, handle, budget);
     } finally {
+      leaveDialogs?.();
       end();
     }
   }
@@ -158,9 +165,9 @@ export class CurrentPage {
     url: string,
     waitFor: string | true | undefined,
     budget: Budget,
-    onHide?: () => void,
+    { onHide, dialogs }: Pick<UseOptions, 'onHide' | 'dialogs'> = {},
   ): Promise<{ url: string; status: number | null }> {
-    return this.#turns.take(budget, async () => {
+    return this.#turns.take(budget, () => this.#withDialogs(dialogs, async () => {
       this.#handle = handle;
       // Before the browser opens or shows any tab. A WebView has none, and its page is enough to tell.
       if (!isWebView(handle.descriptor.id)) await showApp(handle, budget, this.log);
@@ -173,7 +180,7 @@ export class CurrentPage {
         // The page to leave may have stopped drawing for good.
         const problem = await show(true);
         const arrival = (isLoading && await page.awaitLoad(url, limits())) || await page.navigate(url, limits());
-        // The session does not tell it when the tab was already on this page, and only goes to another part of it.
+        // The session does not tell it of a page that the tab was already loading.
         this.#tab!.url = arrival.url;
         // The user may have left the browser while the page was loading. In a tab that was seen to draw, a page that
         // does not yet is a heavy one.
@@ -184,7 +191,21 @@ export class CurrentPage {
       } finally {
         void this.remember();
       }
-    });
+    }));
+  }
+
+  /** Does the work of "open", and answers the dialog boxes of each page that it goes to. */
+  async #withDialogs<T>(rule: DialogRule | undefined, work: () => Promise<T>): Promise<T> {
+    const ends: (() => void)[] = [];
+    this.#onAttach = (session) => { if (rule) ends.push(session.answerDialogs(rule)); };
+    const live = this.#live();
+    if (live) this.#onAttach(live);
+    try {
+      return await work();
+    } finally {
+      this.#onAttach = () => {};
+      for (const end of ends) end();
+    }
   }
 
   /** Notes the tab made by "open" and its address, for the next service. Never rejects. */
@@ -303,7 +324,7 @@ export class CurrentPage {
     const { left, signal } = budget;
     const probe = new Budget('Looking at the page in use', Math.min(PROBE_LIMIT_MS, left / 3), { signal });
     try {
-      const page = this.#live() ?? await (listed ? this.#attach(listed, probe)
+      const page = this.#live() ?? await (listed ? this.#attach(handle, listed, probe)
         : this.#returnToTab(handle, probe, this.#bringerOf(handle, probe)));
       if (!page) return undefined;
       await showPage(page, handle, probe, this.log, { onHide });
@@ -319,7 +340,7 @@ export class CurrentPage {
   async #returnToTab(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession | undefined> {
     if (!this.#tab || this.#session?.crashed) return undefined;
     const tab = await this.#findTab(handle, budget, onSilence);
-    return tab && this.#attach(tab, budget);
+    return tab && this.#attach(handle, tab, budget);
   }
 
   /** The tab in use, as the browser lists it now, or undefined when it is no longer there. */
@@ -376,7 +397,7 @@ export class CurrentPage {
       const { left } = budget;
       const isOnlyOneLeft = index === tabs.length - 1;
       try {
-        return await this.#attach(tab, budget, isOnlyOneLeft ? left : Math.min(ATTACH_LIMIT_MS, left / 2));
+        return await this.#attach(handle, tab, budget, isOnlyOneLeft ? left : Math.min(ATTACH_LIMIT_MS, left / 2));
       } catch (e) {
         budget.signal?.throwIfAborted();
         failure ??= e;
@@ -414,7 +435,7 @@ export class CurrentPage {
     this.#isOpened = true;
     this.#isOwn = isOwn || previous?.id === tab.id;
     try {
-      return { page: await this.#attach(tab, budget), isLoading };
+      return { page: await this.#attach(handle, tab, budget), isLoading };
     } catch (e) {
       const { code, message } = toToolError(e);
       throw code === 'target_not_found' ? withoutItsTab(handle, message) : e;
@@ -455,7 +476,12 @@ export class CurrentPage {
     throw withoutNewTab(handle, failures[0]!, isSlow);
   }
 
-  async #attach(tab: CdpTargetInfo, { left, signal }: Budget, timeoutMs = left): Promise<PageSession> {
+  async #attach(
+    { descriptor: { headless } }: TargetHandle,
+    tab: CdpTargetInfo,
+    { left, signal }: Budget,
+    timeoutMs = left,
+  ): Promise<PageSession> {
     const releases = this.#releases;
     await this.#session?.close();
     const { entries = [], cursor = 0 } = this.#session ? this.console() : {};
@@ -463,6 +489,7 @@ export class CurrentPage {
       timeoutMs,
       signal,
       firstSeq: cursor + 1,
+      isAlone: () => headless === true,
       onCrash: () => this.log('the page has crashed'),
       onMove: (url) => { tab.url = url; },
     });
@@ -478,6 +505,7 @@ export class CurrentPage {
     this.#past = entries;
     this.#session = session;
     this.#tab = tab;
+    this.#onAttach(session);
     return session;
   }
 }

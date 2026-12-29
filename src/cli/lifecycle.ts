@@ -9,9 +9,12 @@ import { Budget } from '../core/budget.js';
 import { loadConfig, type Config } from '../core/config.js';
 import { ToolError, toToolError, withTimeout, type ErrorBody } from '../core/errors.js';
 import { realPathOf } from '../core/files.js';
+import { connectedPorts } from '../core/ports.js';
 import {
-  cannotWrite, isAlive, isInUse, openStateDir, readState, retryWhileInUse, stateDir, type State,
+  cannotWrite, isAlive, isInUse, openStateDir, PHONE_RECORDS, readScreenSettings, readState, retryWhileInUse, stateDir,
+  type State,
 } from '../core/state.js';
+import { version } from '../core/version.js';
 import type { Driver } from '../drivers/types.js';
 import { callService } from '../service/client.js';
 import { startedWithout } from '../service/registry.js';
@@ -46,7 +49,7 @@ const DOWN_LIMIT_MS = 60_000;
 const LOCK_LIMIT_MS = 120_000;
 
 /** Starts the service, unless one is already running. */
-export async function up(flags: Flags, out: Pick<Output, 'warn' | 'wait'>): Promise<Started> {
+export async function up(flags: Flags, out: Pick<Output, 'note' | 'warn' | 'wait'>): Promise<Started> {
   const config = await loadConfig(process.cwd(), {
     serve: { dir: flags.serve },
     local: { enabled: flags.noLocal ? false : undefined },
@@ -55,9 +58,58 @@ export async function up(flags: Flags, out: Pick<Output, 'warn' | 'wait'>): Prom
   const { foreground } = flags;
   // Otherwise, the service writes its log here.
   if (!foreground) out.wait(STARTING);
+  const left = await replaceOldService(config, flags, out);
+  if (left) out.warn(`${left.message}. ${left.hint}`);
   const started = await findOrStart(config, startBudget(config, flags.timeoutMs), { foreground });
   if (started.data.alreadyRunning) for (const warning of checkRequest(started.data, flags, config)) out.warn(warning);
   return started;
+}
+
+/**
+ * Stops the service of another version, which goes on running after an update of cdphone, and says so. The next start
+ * has the same options, unless the configuration has others. A service that a program uses through a port is left as it
+ * is, with what to say of it.
+ */
+export async function replaceOldService(
+  config: Config,
+  { timeoutMs = DOWN_LIMIT_MS }: Flags,
+  out: Pick<Output, 'note' | 'warn'>,
+): Promise<ToolError | undefined> {
+  const isOld = async () => {
+    const state = await readState();
+    return state !== null && state.version !== version;
+  };
+  if (!await isOld()) return undefined;
+  const budget = new Budget('Stopping the service of another version', timeoutMs);
+  const lock = join(await openStateDir(), LOCK_FILE);
+  // Another command can be doing the same, and the next service is not to be stopped.
+  while (await takeLock(lock) !== 'taken') await sleep(Math.min(POLL_MS, budget.left));
+  try {
+    const running = await isOld() ? await findService(budget) : undefined;
+    // The file can be that of a service that is gone.
+    if (!running || running.version === version) return undefined;
+    const ports = running.targets.flatMap(({ gatewayPort }) => gatewayPort ?? []);
+    const [port] = await connectedPorts(ports);
+    if (port !== undefined) {
+      const message = `The service that runs is that of another version, cdphone ${running.version}`;
+      return new ToolError('bad_usage', message, {
+        hint: `A program is connected to port ${port}. Once it has ended, run "cdphone down", then this command again.`,
+      });
+    }
+    for (const warning of await stopService((await readState())!, budget) ?? []) out.warn(warning);
+    out.note(`The service of cdphone ${running.version} was still running, and gives way to that of cdphone `
+      + `${version}. The page in use has to be opened again.`);
+    keepOptions(config, running);
+    return undefined;
+  } finally {
+    await releaseLock(lock, process.pid, budget);
+  }
+}
+
+/** Gives the next service what somebody had chosen for this one. */
+function keepOptions(config: Config, { serve, drivers }: ServiceStatus): void {
+  if (serve && !serve.isImplicit) config.serve.dir ??= serve.dir;
+  for (const name of ['local', 'android'] as const) if (!drivers.includes(name)) config[name].enabled = false;
 }
 
 /** The time that a start can take, or all the steps of a command when --timeout limits it. */
@@ -124,7 +176,8 @@ export async function findRunning(budget: Budget): Promise<ServiceStatus | undef
   }
 }
 
-interface Stopped { wasRunning: boolean; warnings?: string[] }
+/** "restored" names the phones that this command itself gave their screen setting back, in place of the service. */
+interface Stopped { wasRunning: boolean; restored?: string[]; warnings?: string[] }
 
 /**
  * Resolves once the process of the service has ended. If a service is starting when this is called, waits for it, then
@@ -141,11 +194,48 @@ export async function down(flags: Flags): Promise<Stopped> {
     // While a start waits for the previous service to end, this is still the previous one.
     const told = state && await stopService(state, budget);
     if (told) warnings = [...warnings ?? [], ...told];
-    if (!isStarting) return warnings ? { wasRunning: true, warnings } : { wasRunning: false };
+    if (!isStarting && warnings) {
+      if (warnings.length > 0) return { wasRunning: true, warnings };
+      // One that was started without the phones, or without adb, knows nothing of those that are still changed.
+      const rest = await giveBack(budget).catch((e: unknown) => ({ warnings: [warningOf(toToolError(e))] }));
+      return { wasRunning: true, warnings, ...rest };
+    }
+    if (!isStarting) return { wasRunning: false, ...await giveBack(budget) };
     budget.hint = 'The service is still starting: run "cdphone down" again to wait for it.';
     await sleep(Math.min(POLL_MS, budget.left));
     // Looked at before the state: a start that ends in between has written its state by then.
     isStarting = await currentStart(lock) === start;
+  }
+}
+
+const warningOf = ({ message, hint }: ToolError) => `${message}. ${hint}`;
+
+/** Gives the phones back what a service has changed there and left so, or says which ones are still to be. */
+async function giveBack(budget: Budget): Promise<Pick<Stopped, 'restored' | 'warnings'>> {
+  if (Object.keys(await readScreenSettings()).length === 0) return {};
+  const lock = join(stateDir(), LOCK_FILE);
+  // The service that another command starts meanwhile does it.
+  if (await takeLock(lock) !== 'taken') return {};
+  try {
+    budget.hint = 'Check that the phone still responds, then run "cdphone down" again.';
+    const { android: { enabled, adbPath }, timeouts } = await loadConfig(process.cwd());
+    const [{ Adb, findAdb, realExec, withoutAdb }, { giveBackPhones }] = await Promise.all([
+      import('../adb/adb.js'), import('../drivers/android.js'),
+    ]);
+    const path = enabled ? findAdb(adbPath) : null;
+    const exec = path === null ? async () => {
+      if (enabled) throw withoutAdb(adbPath);
+      throw new ToolError('bad_usage', 'android.enabled is false in cdphone.config.json', {
+        hint: 'Remove it from the file.',
+      });
+    } : realExec(path);
+    const adb = new Adb(exec, timeouts.adbMs);
+    const giving = giveBackPhones({ adb, ...PHONE_RECORDS });
+    const { restored, problems } = await withTimeout(giving, budget.left, budget.step)
+      .catch((e: unknown) => { throw toToolError(e).code === 'timeout' ? budget.spent() : e; });
+    return { restored, warnings: problems.map(warningOf) };
+  } finally {
+    await releaseLock(lock, process.pid, budget);
   }
 }
 

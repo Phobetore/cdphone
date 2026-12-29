@@ -1,3 +1,5 @@
+import { withoutLogins } from './text.js';
+
 /** The rest of a text is left out: the time that these expressions take grows with the square of its length. */
 const LENGTH = 4000;
 
@@ -6,8 +8,7 @@ const LENGTH = 4000;
  * hold a password or a token, and people share the log to ask for help.
  */
 export function forLog(text: string): string {
-  return text
-    .slice(0, LENGTH)
-    .replace(/([a-z][\w+.-]*:\/\/)(?:[^\s/?#@]*@)?([^\s?#]*)(?:[?#]\S*)?/gi, '$1$2')
+  return withoutLogins(text).slice(0, LENGTH)
+    .replace(/([a-z][\w+.-]*:\/\/[^\s?#]*)(?:[?#]\S*)?/gi, '$1')
     .replace(/\bdata:[^\s,]*,.*/gi, 'data:...');
 }

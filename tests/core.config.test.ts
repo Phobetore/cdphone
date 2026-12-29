@@ -7,7 +7,7 @@ import { DEFAULTS, loadConfig, parseDuration } from '../src/core/config.js';
 import { ToolError } from '../src/core/errors.js';
 
 const FILE = 'cdphone.config.json';
-const NOT_FOR_TESTS = ['CDPHONE_HOME', 'CDPHONE_CHROME', 'CDPHONE_ADB'];
+const NOT_FOR_TESTS = ['CDPHONE_HOME', 'CDPHONE_CHROME', 'CDPHONE_ADB', 'CDPHONE_TARGET'];
 const environment = NOT_FOR_TESTS.map((name) => [name, process.env[name]] as const);
 
 /** A project, and the directory where the user has settings of their own. */
@@ -50,6 +50,7 @@ test('no file gives the defaults', async () => {
     local: { enabled: true, backends: ['default'], chromePath: null, headless: true },
     android: { enabled: true, adbPath: null, reversePorts: [] },
     aliases: {},
+    target: null,
     timeouts: { commandMs: 30000, openMs: 30000, upMs: 20000, adbMs: 10000 },
   });
 });
@@ -72,6 +73,19 @@ test('lists are replaced, aliases are merged', async () => {
   const c = await loadConfig(tmp, { aliases: { b: 'z:chrome' } });
   assert.deepEqual(c.local.backends, ['vulkan', 'swiftshader']);
   assert.deepEqual(c.aliases, { a: 'x:chrome', b: 'z:chrome' });
+});
+
+test('the usual target is that of the environment, then of the project, then of the user', async () => {
+  const targetOf = async () => (await loadConfig(tmp)).target;
+  write({ target: 'mine' }, home);
+  assert.equal(await targetOf(), 'mine');
+  write({ target: 'pixel' });
+  assert.equal(await targetOf(), 'pixel');
+  process.env.CDPHONE_TARGET = 'R5CT1234';
+  assert.equal(await targetOf(), 'R5CT1234');
+  delete process.env.CDPHONE_TARGET;
+  write({ target: null });
+  assert.equal(await targetOf(), null);
 });
 
 test('changing a loaded config leaves the defaults alone', async () => {
@@ -247,6 +261,8 @@ test('a value of the wrong type or out of range is reported by key', async () =>
     [{ android: { reversePorts: [65536] } }, '"android.reversePorts"'],
     [{ aliases: { phone: 1 } }, '"aliases"'],
     [{ aliases: ['phone'] }, '"aliases"'],
+    [{ target: {} }, '"target" must be'],
+    [{ target: '' }, '"target" must be'],
     [{ timeouts: { commandMs: '30s' } }, '"timeouts.commandMs"'],
     [{ timeouts: { openMs: 0 } }, '"timeouts.openMs"'],
     [{ timeouts: { upMs: 1.5 } }, '"timeouts.upMs"'],
@@ -271,6 +287,7 @@ test('every setting can be written in the file', async () => {
     local: { enabled: false, backends: ['vulkan'], chromePath: resolve(tmp, 'chrome'), headless: false },
     android: { enabled: false, adbPath: resolve(tmp, 'adb'), reversePorts: [3000, 8080] },
     aliases: { phone: 'R5CT1234:chrome' },
+    target: 'phone',
     timeouts: { commandMs: 1, openMs: 2, upMs: 3, adbMs: 4 },
   };
   write(full, home);

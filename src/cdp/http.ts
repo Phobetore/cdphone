@@ -1,6 +1,7 @@
 import { request, type ClientRequest } from 'node:http';
 import { text } from 'node:stream/consumers';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
+import { addressForMessage } from '../core/text.js';
 
 export interface CdpTargetInfo { id: string; type: string; title: string; url: string; webSocketDebuggerUrl: string }
 
@@ -23,11 +24,11 @@ export async function listTargets(base: string, timeoutMs: number, signal?: Abor
 }
 
 /**
- * Whether this is not a tab, but an empty page that a browser of Android keeps ready for the next one. It lists it at
- * times, and this page has no number, while the tabs have one.
+ * Whether this is not a tab, but a page that a browser of Android keeps for itself. It lists it at times, without an
+ * address, which even an empty tab has.
  */
-export function isSpare({ id, url }: CdpTargetInfo): boolean {
-  return url === '' && !/^\d+$/.test(id);
+export function isSpare({ url }: CdpTargetInfo): boolean {
+  return url === '';
 }
 
 export async function newTarget(base: string, url: string, timeoutMs: number): Promise<CdpTargetInfo> {
@@ -107,7 +108,7 @@ function encode(value: string): string {
 }
 
 function invalidAddress(address: string, cause: unknown): ToolError {
-  return new ToolError('bad_usage', `Invalid address "${address.slice(0, 200)}": ${toToolError(cause).message}`, {
+  return new ToolError('bad_usage', `Invalid address "${addressForMessage(address)}": ${toToolError(cause).message}`, {
     hint: 'Give a complete address, such as http://127.0.0.1:9222.',
   });
 }

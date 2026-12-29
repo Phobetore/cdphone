@@ -19,8 +19,11 @@ export type Wanted = { selector: string } | { text: string };
  */
 export type FieldState = 'ready' | 'read-only' | 'disabled' | 'no-text' | 'other' | 'unseen';
 
-/** What a finger touches, or null for nothing. A page may ignore the touch when it is disabled. */
-export interface Touched { hit: ElementInfo | null; isDisabled: boolean }
+/**
+ * What a finger touches, or null for nothing. A page may ignore the touch when it is disabled. "isZoomable" tells
+ * whether the page is wider than the screen: Android then takes two quick taps for a zoom.
+ */
+export interface Touched { hit: ElementInfo | null; isDisabled: boolean; isZoomable: boolean }
 
 /** Where to put a finger, in the visible part of the page, and what is there. */
 export interface Place extends Touched { x: number; y: number; hit: ElementInfo; field: FieldState }
@@ -264,15 +267,19 @@ const IN_PAGE = String.raw`
     });
     return x < left || y < top || x >= right || y >= bottom;
   };
+  const isZoomable = () => (
+    document.documentElement.scrollWidth > Math.ceil(visualViewport.width * visualViewport.scale)
+  );
   const touchedOn = (el) => {
     const control = controlOf(el);
     const target = (control.localName === 'label' && control.control) || control;
-    return { hit: describe(control), isDisabled: target.matches(':disabled, [aria-disabled=true]') };
+    const isDisabled = target.matches(':disabled, [aria-disabled=true]');
+    return { hit: describe(control), isDisabled, isZoomable: isZoomable() };
   };
   const hitAt = (x, y) => {
     const { offsetLeft, offsetTop } = visualViewport;
     const el = elementAt(x + offsetLeft, y + offsetTop);
-    return el ? touchedOn(el) : { hit: null, isDisabled: false };
+    return el ? touchedOn(el) : { hit: null, isDisabled: false, isZoomable: isZoomable() };
   };
 
   const fieldState = (el) => {

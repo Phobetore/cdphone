@@ -56,7 +56,8 @@ test('devices shows each phone with its browsers, what to give to -t, and what t
     '  ● This computer            local',
     '    └ Chrome 151             -t local              127.0.0.1:9224',
     '',
-    '  Several browsers are ready on phones: choose one with -t in each command.',
+    '  Several phones are connected: choose one with -t in each command, or for all of them with',
+    '  CDPHONE_TARGET.',
     '',
   ].join('\n'));
   assert.ok(show('devices', several, {}, { columns: 64 }).includes('-t R5CT1234:chrome   :9222'));
@@ -105,8 +106,8 @@ test('devices gives the browsers the same shape, however narrow the terminal is'
     '  ○ Galaxy A54              R58N30XX  unauthorized',
     '    → Unlock the phone, then accept the request.',
     '',
-    '  Several browsers are ready on phones: choose one with -t',
-    '  in each command.',
+    '  Several phones are connected: choose one with -t in each',
+    '  command, or for all of them with CDPHONE_TARGET.',
     '',
   ].join('\n'));
   // The serial number of a phone over Wi-Fi is long, and only takes a line of its own.
@@ -145,6 +146,12 @@ test('devices gives the shortest name that designates a browser, and never a ser
 test('devices ends with what a command does without -t, or with a command to try', () => {
   const one = { devices: [phone('R5CT1234', 'Pixel 8')], targets: [pixel[0]!, local] };
   assert.match(show('devices', one), /\n  Without -t, the commands go to Chrome on Pixel 8\.\n$/);
+  assert.match(show('devices', { ...one, targets: pixel }), /\n  Several browsers are ready on the phone: choose one /);
+  assert.match(show('devices', several, { usual: 'galaxy' }), /\n  Without -t, the commands go to galaxy, which CDP/);
+  const usualProblem = 'There is no target "tel".';
+  assert.match(show('devices', one, { usual: 'tel', usualProblem }), (
+    /\n  Without -t, the commands look for tel, which [^]* names, and\s+fail\.\s+There is no target "tel"\.\n$/
+  ));
   assert.match(show('devices', { devices: [computer], targets: [local] }), /\n  Try: cdphone open \S+ -t local\n$/);
   const closed = [computer, phone('R5CT1234', 'Pixel 8', 'no_browser', 'Open one.')];
   assert.match(show('devices', { devices: closed, targets: [local] }), /\n  Try: cdphone open https:\S+\n$/);
@@ -161,7 +168,10 @@ test('a command to try gets -t when it would not know where to go without it', (
   const closed = [phone('R5CT1234', 'Pixel 8', 'no_browser'), phone('R58N30XX', 'Galaxy A54', 'no_browser')];
   assert.equal(neededSelector([local], [computer, closed[0]!]), undefined);
   assert.equal(neededSelector([local], [computer, ...closed]), 'R5CT1234');
-  assert.equal(neededSelector([local, browser('B:chrome', 'Chrome', 1)], [computer, ...closed]), undefined);
+  const none = { ...closed[0]!, error: new ToolError('browser_not_running', 'None is installed').toBody() };
+  assert.equal(neededSelector([local], [computer, none, closed[1]!]), 'R58N30XX');
+  // Even when a single one is ready.
+  assert.equal(neededSelector([local, browser('B:chrome', 'Chrome', 1)], [computer, ...closed]), 'B');
   assert.equal(neededSelector([], []), undefined);
 });
 
@@ -206,6 +216,12 @@ test('up and status describe the service, then the devices like the command of t
   assert.match(show('status', { ...service, startedAt: new Date().toISOString() }), /since \d\d:\d\d\n/);
 });
 
+test('down names the phones that only get their screen setting back then', () => {
+  assert.equal(show('down', { wasRunning: false, restored: ['Redmi A5'] }), [
+    '✓ Nothing to stop: the service was not running', '✓ The screen of Redmi A5 can turn off again',
+  ].join('\n'));
+});
+
 test('down, open, touch and shot take one line, or two when the terminal is narrow', () => {
   const place = 'Chrome on Pixel 8';
   const url = 'https://example.com/';
@@ -214,6 +230,8 @@ test('down, open, touch and shot take one line, or two when the terminal is narr
   assert.equal(show('open', { url, status: 200 }, { place }), `✓ ${url}   200   ${place}   0.4 s`);
   assert.equal(show('open', { url: 'about:blank', status: null }, { place }), `✓ about:blank   ${place}   0.4 s`);
   assert.equal(show('open', { url, status: 200 }, { place }, { columns: 40 }), `✓ ${url}\n  200   ${place}   0.4 s`);
+  assert.equal(show('open', { url, status: 200 }, { place, unseen: 'local' }), `✓ ${url}   200   ${place}   0.4 s\n`
+    + '  This browser has no window: "cdphone shot -t local" shows the page.');
   assert.equal(show('open', { url: `${url}${'a'.repeat(50)}/end`, status: null }, {}, { columns: 32 }), [
     '✓ https://example…aaaaaaaaaa/end', '  0.4 s',
   ].join('\n'));
@@ -629,6 +647,6 @@ test('the help of a command gives its options with their meaning, and two exampl
   );
   assert.match(helpOf('shot'), /--no-preview/);
   // It is about browsers and not about phones, which can have several of them.
-  assert.match(helpOf('shot'), /-t, --target <browser> .*Not needed when a single browser is ready on the phones\./);
+  assert.match(helpOf('shot'), /-t, --target <browser> .*Not needed when a single phone .* a single browser ready\./);
   assert.match(helpOf('doctor'), /-t, --target <browser> Only check this browser, .*By default, all those of the/);
 });

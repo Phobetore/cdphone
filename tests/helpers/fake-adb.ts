@@ -13,7 +13,9 @@ const OTHER_SOCKETS = adbFixture('proc-net-unix.txt').replace(/^.*_devtools_remo
 
 const STAY_ON = 'global stay_on_while_plugged_in';
 const RESOLVE_LAUNCHER = 'cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ';
+const LIST_PACKAGES = /^cmd package list packages -e ?(\S*)$/;
 const ACTIVITIES = 'dumpsys activity activities | grep ';
+const ONLY_IN_FRONT = /^seen=\$\((.+)\); case "\$seen" in \*' ([\w.]+)\/'\*\|''\) (.+);; \*\) echo (\S+);; esac$/;
 const MAIN_ACTIVITY = 'com.google.android.apps.chrome.Main';
 
 export interface FakePhone {
@@ -224,6 +226,13 @@ export class FakeAdb {
         return `${(e as Error).message}\n`;
       }
     }
+    const [, look = '', pkg, action = '', otherwise] = ONLY_IN_FRONT.exec(command) ?? [];
+    if (pkg) {
+      let seen = '';
+      // "grep" fails when it finds nothing, and only its output counts here.
+      try { seen = this.#shell(phone, look); } catch {}
+      return seen === '' || seen.includes(` ${pkg}/`) ? this.#shell(phone, action) : `${otherwise}\n`;
+    }
     const [, first, word] = /^(.+) && echo (\S+)$/.exec(command) ?? [];
     if (first) return `${this.#shell(phone, first)}${word}\n`;
     if (command === `settings get ${STAY_ON}`) return `${phone.stayOn}\n`;
@@ -260,8 +269,9 @@ export class FakeAdb {
           const pkg = command.slice(RESOLVE_LAUNCHER.length);
           return pkg in phone.browsers ? activityLines(`${pkg}/${MAIN_ACTIVITY}`) : 'No activity found\n';
         }
-        if (command === 'cmd package list packages -e org.mozilla') {
-          const found = Object.keys(phone.browsers).filter((pkg) => pkg.includes('org.mozilla'));
+        const [, part] = LIST_PACKAGES.exec(command) ?? [];
+        if (part !== undefined) {
+          const found = ['android', ...Object.keys(phone.browsers)].filter((pkg) => pkg.includes(part));
           return found.map((pkg) => `package:${pkg}\n`).join('');
         }
         if (command.startsWith('am start ')) return this.#startActivity(phone, command);

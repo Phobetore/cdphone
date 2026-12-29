@@ -79,8 +79,6 @@ its port can read, change and close all of them, and most libraries were written
   That of Playwright only disconnects, and leaves open the pages that `context.newPage()` has opened.
 - `context.clearCookies()` of Playwright signs you out of **every** site, and `context.storageState()` writes your
   sessions in a file. Do not call them there. `route()` and `addInitScript()` of that context act in your tabs too.
-- While a script is paused in a debugger, a tab of yours that opens a window can freeze for good.
-- While Playwright is connected, a file that you download yourself can be lost.
 
 To avoid all of this, from the safest to the lightest:
 
@@ -127,6 +125,10 @@ $ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
 {"ok":true,"renderer":"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)","pixel":[102,153,51,255],"screenshotBytes":3265,"consoleLines":1,"touchSeen":true}
 ```
 
+cdphone itself takes care of two things. A tab of yours that opens a window never waits for a script, even one that is
+paused in a debugger or killed. And your downloads stay in the usual directory of the phone while Playwright is
+connected.
+
 ### What differs on a phone
 
 - When the browser does not open a tab for `/json/new`, cdphone uses `Target.createTarget`, or else asks Android to open
@@ -139,8 +141,11 @@ $ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
   seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.
 - Puppeteer and Playwright wait for the page to draw before they click. When the browser can have been left behind
   another application, call `page.bringToFront()` first: the click would otherwise wait for good.
-- A download that a Playwright script waits for fails with `canceled`, as Playwright has the browser write it in a
-  temporary directory of the computer, which the phone does not have.
+- A file that a script downloads goes where the phone puts all of its downloads, whatever the directory that the script
+  asks for, as the browser has a single one for all of its tabs. Playwright still tells of the download and of its end,
+  but `saveAs()` finds no file. Get it with `context.request.get(download.url())` instead.
+- Some browsers keep pages of their own that have no address and answer nothing. They are left out of the lists and of
+  what a script is told of, as Playwright would wait for them until it gives up.
 - When the cable is unplugged, the connections are closed. Once the phone is back, connect again to the same port.
 
 ## Let the page help

@@ -13,7 +13,7 @@ Add `-t local` if you use the browser of the computer and no phone.
 
 | `cdphone devices` says | What to do |
 |---|---|
-| `No phone is connected` | Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
+| `No phone is connected` | Turn on [USB debugging](phone.md) on the phone. Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
 | `unauthorized` | Unlock the phone and accept "Allow USB debugging". If you have and nothing changes, plug the phone in again, or run `adb kill-server`. If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
 | `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
 | `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
@@ -35,8 +35,16 @@ On Linux, `no permissions` means that your account cannot use the USB device. On
 
 - The page may be blocked by a script that never ends. `cdphone open` gets out of it, with a new tab. If the page shows
   one dialog box after the other, run it a second time.
+- With `--current-tab`, a dialog box may be open on the phone. Answer it, or add
+  [`--dialogs`](commands.md#the-dialog-boxes-of-the-page).
 - `--wait` waits for the promise that the page gives. See [Page hooks](page-hooks.md).
 - Another application may cover the browser of the phone, or ask you something. Look at its screen.
+
+## Several phones are connected
+
+A command then needs `-t`, even if a single phone is ready. An emulator counts too, and so does a phone that is
+connected both by USB and over Wi-Fi. To always use the same one, set the environment variable `CDPHONE_TARGET` to a
+part of its name, or write it as the `target` of the [configuration](configuration.md).
 
 ## The browser stays behind another application
 
@@ -75,20 +83,14 @@ and `cdphone eval "/Home/.test(document.title)"` gives `Invalid regular expressi
 ## The screen of the phone stays on after a crash
 
 cdphone keeps the screen on while it runs, and gives the setting its previous value back with `cdphone down`. If the
-service was killed, run any command, then `cdphone down`, with the phone connected.
+service was killed, connect the phone and run `cdphone down` all the same: it names the phones that are still changed.
 
 ## Start again from nothing
 
-Connect the phones that you have used, then run these commands:
-
-```sh
-cdphone up
-cdphone down
-```
-
-If it gave no warning, delete `~/.cdphone`. It holds the state of the service, its log, the port given to each browser,
-which tab cdphone has opened there, and the screen setting that each phone had before. A phone that did not get this
-setting back would keep its screen on. Keep the `cdphone.config.json` that you may have written there.
+Connect the phones that you have used, then run `cdphone down`. If it gave no warning, delete `~/.cdphone`. It holds the
+state of the service, its log, the port given to each browser, which tab cdphone has opened there, and the name and the
+previous screen setting of each phone. A phone that did not get this setting back would keep its screen on. Keep the
+`cdphone.config.json` that you may have written there.
 
 If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
 `cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that

@@ -2,6 +2,7 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { parseDuration } from '../core/config.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { shellArgument } from '../core/shell.js';
+import { addressForMessage } from '../core/text.js';
 import { version } from '../core/version.js';
 import { ANDROID_KEYS, isAndroidKey, KEY_NAMES, MAX_ANDROID_TIMES, parseKey } from '../pages/keys.js';
 import { nearest } from './nearest.js';
@@ -30,6 +31,7 @@ export interface Flags {
   into?: string;
   clear?: boolean;
   times?: number;
+  dialogs?: string;
   currentTab?: boolean;
   [k: string]: unknown;
 }
@@ -60,6 +62,7 @@ const OPTIONS = {
   into: { type: 'string' },
   clear: { type: 'boolean' },
   times: { type: 'string' },
+  dialogs: { type: 'string' },
   'current-tab': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
@@ -73,7 +76,8 @@ export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'ope
 export const COMMON: Option[] = ['timeout', 'json'];
 
 /**
- * The usages leave out --current-tab, and -t, which several commands take: "withTarget" adds this one for a terminal.
+ * The usages leave out --current-tab, --dialogs, and -t, which several commands take: "withTarget" adds this one for a
+ * terminal.
  */
 export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] }> = {
   up: {
@@ -84,25 +88,28 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
   doctor: { usage: ['doctor'], options: ['target'] },
   status: { usage: ['status'], options: [] },
   devices: { usage: ['devices'], options: [] },
-  open: { usage: ['open <url|port|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
+  open: {
+    usage: ['open <url|port|file> [--wait-for <expr>] [--wait]'],
+    options: ['target', 'wait', 'wait-for', 'dialogs'],
+  },
   eval: {
     usage: ['eval <expr> | --file <script.js>  [--no-await] [--background]'],
-    options: ['target', 'file', 'no-await', 'background', 'current-tab'],
+    options: ['target', 'file', 'no-await', 'background', 'dialogs', 'current-tab'],
   },
   shot: {
     usage: ['shot [--out <file.png>] [--source page|screen] [--no-preview]'],
-    options: ['target', 'out', 'source', 'no-preview', 'current-tab'],
+    options: ['target', 'out', 'source', 'no-preview', 'dialogs', 'current-tab'],
   },
   console: {
     usage: ['console [--since <seq>] [--follow]'],
     options: ['target', 'since', 'follow', 'current-tab'],
   },
-  info: { usage: ['info'], options: ['target', 'current-tab'] },
+  info: { usage: ['info'], options: ['target', 'dialogs', 'current-tab'] },
   type: {
     usage: ['type <text> | --file <path|->  [--into <selector>] [--clear]'],
-    options: ['target', 'file', 'into', 'clear', 'current-tab'],
+    options: ['target', 'file', 'into', 'clear', 'dialogs', 'current-tab'],
   },
-  key: { usage: ['key <name> [--times <n>]'], options: ['target', 'times', 'current-tab'] },
+  key: { usage: ['key <name> [--times <n>]'], options: ['target', 'times', 'dialogs', 'current-tab'] },
   touch: {
     usage: [
       'touch tap <x> <y>',
@@ -112,7 +119,7 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
       'touch tap --selector <css> | --text <words>',
       'touch hold --selector <css> | --text <words> --ms <n>',
     ],
-    options: ['target', 'ms', 'selector', 'text', 'current-tab'],
+    options: ['target', 'ms', 'selector', 'text', 'dialogs', 'current-tab'],
   },
 };
 
@@ -132,6 +139,8 @@ const EXAMPLES = `Examples:
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".';
 
+const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page, and no otherwise.';
+
 const KEYS_HELP = `The keys are ${KEY_NAMES.join(', ')} and any character, alone or as in ctrl+a. Those of Android are `
   + `${ANDROID_KEYS.join(', ')}. For several characters, use "cdphone type".`;
 
@@ -143,12 +152,17 @@ type ValueOption = {
 const SAMPLES: Record<ValueOption, string> = {
   target: 'local', timeout: '30s', serve: 'site', 'wait-for': '"window.isReady"', file: 'script.js', out: 'page.png',
   source: 'screen', since: '12', ms: '500', selector: '"#send"', text: '"Sign in"', into: '"#email"', times: '3',
+  dialogs: 'accept',
 };
 
 /** What the options that count something accept. No value that starts with a dash is one. */
 const AMOUNTS = {
   since: 'a positive number', ms: 'a positive number', times: 'a whole number above 0', timeout: 'a positive duration',
 };
+
+const UNKNOWN_OR_TEXT = '"cdphone type" has no such option, or its text starts with a dash';
+const TEXT_AFTER_DASHES = 'A text that starts with a dash goes last, after --, as in: cdphone type -- "-5". '
+  + 'Or write it in a file, for --file.';
 
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
@@ -194,6 +208,7 @@ export function plainAnswer(question: Question): string {
     ...(question.name === 'key' ? [KEYS_HELP] : []),
     ...(options.includes('target') ? [TARGET_HELP] : []),
     ...(options.includes('current-tab') ? [CURRENT_TAB_HELP] : []),
+    ...(options.includes('dialogs') ? [DIALOGS_HELP] : []),
   ].join('\n');
 }
 
@@ -219,10 +234,13 @@ export function parseCli(argv: string[]): Parsed {
   if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage, AMOUNTS.ms);
   if (times !== undefined) flags.times = toNumber('--times', times, /^0*[1-9]\d*$/, usage, AMOUNTS.times);
 
-  const { timeoutMs, source, wait, waitFor, background, currentTab } = flags;
+  const { timeoutMs, source, dialogs, wait, waitFor, background, currentTab } = flags;
   if (timeoutMs === 0) throw misused('--timeout must be more than 0', usage);
   if (source !== undefined && source !== 'page' && source !== 'screen') {
     throw misused(`--source must be page or screen, not "${source}"`, usage);
+  }
+  if (dialogs !== undefined && dialogs !== 'accept' && dialogs !== 'dismiss') {
+    throw misused(`--dialogs must be accept or dismiss, not "${dialogs}"`, usage);
   }
   if (wait && waitFor !== undefined) throw misused('Give either --wait or --wait-for, not both', usage);
   if (source === 'screen' && currentTab) throw misused('Give either --source screen or --current-tab, not both', usage);
@@ -234,7 +252,9 @@ export function parseCli(argv: string[]): Parsed {
 
 function commandNamed(name: string): CommandName {
   if (Object.hasOwn(COMMANDS, name)) return name as CommandName;
-  throw misused(`There is no command "${name}"`, undefined, nearest(name, Object.keys(COMMANDS), OTHER_NAMES));
+  // It can be an address, without "open".
+  const typed = addressForMessage(name);
+  throw misused(`There is no command "${typed}"`, undefined, nearest(name, Object.keys(COMMANDS), OTHER_NAMES));
 }
 
 function split(argv: string[]) {
@@ -246,14 +266,16 @@ function split(argv: string[]) {
     const { message } = toToolError(e);
     const about = valueProblem(message, argv, command);
     if (about) throw misused(about.message, lines?.usage, undefined, about.help);
-    // Node goes on with how to give a value that starts with a dash. Only a number, an expression or a text can be one.
-    const isValue = /^Unknown option '-[^-]/.test(message) && ['eval', 'type', 'touch'].includes(command ?? '');
+    // Node goes on with how to give a value that starts with a dash. Only a number or an expression can be one.
+    const isValue = /^Unknown option '-[^-]/.test(message) && ['eval', 'touch'].includes(command ?? '');
     const [, unknown = ''] = /^Unknown option '(--?[\w-]+)/.exec(message) ?? [];
-    throw misused(
-      isValue ? message : message.replace(/\. To specify a positional .*/, ''),
-      lines?.usage,
-      nearestOption(unknown, lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS)),
-    );
+    // Node gives a letter of "-text" as an option.
+    const isWhole = unknown.startsWith('--') || argv.includes(unknown);
+    const known = lines ? [...COMMON, ...lines.options] : Object.keys(OPTIONS);
+    const suggestion = isWhole ? nearestOption(unknown, known) : undefined;
+    // This can be the text itself, which no message repeats.
+    if (command === 'type') throw misused(UNKNOWN_OR_TEXT, lines?.usage, suggestion, TEXT_AFTER_DASHES);
+    throw misused(isValue ? message : message.replace(/\. To specify a positional .*/, ''), lines?.usage, suggestion);
   }
 }
 
@@ -316,7 +338,7 @@ function checkArguments(command: string, args: string[], flags: Flags, usage: st
     if (first !== undefined && file !== undefined) throw misused('Give either a text or --file, not both', usage);
     if (first === undefined && file === undefined && !clear) throw misused('Give a text, or a file with --file', usage);
     if (first === '' && !clear) throw misused('The text is empty', usage);
-    if (second !== undefined) throw misused(`Put the text between quotes: "${second}" is another argument`, usage);
+    if (second !== undefined) throw misused(`Put the text between quotes: it is in ${args.length} parts`, usage);
   }
   if (command === 'key') {
     if (!first) throw misused('Give the name of a key', usage);
@@ -328,7 +350,9 @@ function checkArguments(command: string, args: string[], flags: Flags, usage: st
     }
   }
   const extra = args[['open', 'eval', 'type', 'key'].includes(command) ? 1 : 0];
-  if (extra !== undefined) throw misused(`Unexpected argument "${extra}"`, usage);
+  if (extra === undefined) return;
+  const typed = command === 'open' ? addressForMessage(extra, { start: args[0] }) : extra;
+  throw misused(`Unexpected argument "${typed}"`, usage);
 }
 
 function checkGesture([kind = '', ...args]: string[], { ms, selector, text }: Flags, usage: string[]): void {
@@ -381,6 +405,7 @@ function usageText(usage?: string[]): string {
     lines.push('From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this '
       + 'computer.');
     lines.push('From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".');
+    lines.push('Those that act on a page take --dialogs accept, which answers yes to its questions, and no otherwise.');
   }
   return lines.length === 1 ? `Usage: ${lines[0]}` : ['Usage:', ...lines].join('\n  ');
 }

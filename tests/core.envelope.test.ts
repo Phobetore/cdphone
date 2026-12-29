@@ -23,6 +23,13 @@ test('fail envelope turns any thrown value into an internal error', () => {
   assert.equal(fail(new Error('boom'), { startedAt: Date.now() }).error.code, 'internal');
 });
 
+test('an error never gives the name and the password of an address', () => {
+  const address = 'http://ann:hunter2@h/';
+  const e = new ToolError('navigation_failed', `Cannot load ${address}`, { hint: `See ${address}` });
+  const { error: { message, hint } } = fail(e, { startedAt: Date.now() });
+  assert.deepEqual([message, hint], ['Cannot load http://h/', 'See http://h/']);
+});
+
 test('target is left out when no target is involved', () => {
   const meta = { startedAt: Date.now() };
   assert.equal('target' in ok(1, meta), false);

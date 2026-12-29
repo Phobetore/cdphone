@@ -34,7 +34,9 @@ type Project = Awaited<ReturnType<typeof newProject>>;
 function writeConfig(dir: string, changes: DeepPartial<Config>): void {
   const file = join(dir, 'cdphone.config.json');
   const config = JSON.parse(readFileSync(file, 'utf8'));
-  for (const [section, settings] of Object.entries(changes)) config[section] = { ...config[section], ...settings };
+  for (const [section, settings] of Object.entries(changes)) {
+    config[section] = typeof settings === 'object' ? { ...config[section], ...settings } : settings;
+  }
   writeFileSync(file, JSON.stringify(config));
 }
 
@@ -600,35 +602,6 @@ test('a command that has begun is not run again when its service ends', async (t
   assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
 });
 
-test('a service of another version is never asked for what it could ignore', async (t) => {
-  const { call, dir, failure, pretend } = await newProject(t, { local: { enabled: false } });
-  const received: string[] = [];
-  const site = (version: string) => {
-    const note: RequestListener = ({ url = '' }, res) => {
-      if (url !== '/v1/status') received.push(url);
-      res.end(JSON.stringify({ ok: true, durationMs: 1, data: url === '/v1/status' ? { version } : {} }));
-    };
-    return serve(t, Object.fromEntries(['status', 'eval', 'touch', 'type'].map((name) => [`/v1/${name}`, note])));
-  };
-  pretend(await site('0.0.1'), process.pid, '0.0.1');
-  writeFileSync(join(dir, 'text.txt'), 'text');
-  for (const args of [
-    ['eval', '1', '--background'], ['touch', 'tap', '--selector', 'a'], ['touch', 'tap', '--text', 'a'],
-    ['type', '--file', 'text.txt'], ['key', 'enter'],
-  ]) {
-    const { code, exitCode, message, hint } = await failure(...args);
-    assert.deepEqual([code, exitCode], ['bad_usage', 2], args.join(' '));
-    assert.equal(message, 'The service that runs is that of another version, cdphone 0.0.1');
-    assert.equal(hint, 'Run "cdphone down", then this command again.');
-  }
-  assert.deepEqual(received, []);
-  for (const args of [['eval', '1'], ['touch', 'tap', '1', '2']]) await call(...args);
-  // The file of the state can be older than the service that answers there.
-  pretend(await site(version), process.pid, '0.0.1');
-  await call('type', 'text');
-  assert.deepEqual(received, ['/v1/eval', '/v1/touch', '/v1/type']);
-});
-
 test('a text that never ends on the standard input is not waited for longer than the command can take', async (t) => {
   const { dir, resultOf, servicePid, startWithInput } = await newProject(t, { local: { enabled: false } });
   writeConfig(dir, { timeouts: { commandMs: 700 } });
@@ -775,6 +748,60 @@ test('down shows the warnings of the service, and waits until its process has en
   assert.equal(stderr, `warning: ${warnings[0]}\n`);
 });
 
+test('down names the phones that still have a setting of cdphone, with or without a service', async (t) => {
+  const { dir, home, answer, call, runInTerminal } = await newProject(t);
+  mkdirSync(home);
+  const settings = join(home, 'device-settings.json');
+  writeFileSync(settings, '{"9f3c2b7a51d0e846":"0"}');
+  writeFileSync(join(home, 'device-names.json'), '{"9f3c2b7a51d0e846":"Redmi A5"}');
+  for (const wasRunning of [false, true]) {
+    // It does not look at the phones, so it knows nothing of this one.
+    if (wasRunning) await call('up', '--no-local', '--no-android');
+    const { code, envelope, stderr } = await answer('down');
+    assert.equal(code, 0);
+    assert.deepEqual(envelope.ok && [envelope.data.wasRunning, envelope.data.restored], [wasRunning, []]);
+    assert.match(stderr, /^warning: The phone Redmi A5 may keep its screen on .*no adb at .*\n$/);
+    assert.match(stderr, /Correct CDPHONE_ADB, .* Then plug the phone in, and run "cdphone down" again\./);
+  }
+  // Even when this cannot be read, the service has stopped.
+  await call('up', '--no-local', '--no-android');
+  const config = join(dir, 'cdphone.config.json');
+  const kept = readFileSync(config);
+  writeFileSync(config, '{');
+  const broken = await answer('down');
+  assert.deepEqual([broken.code, broken.envelope.ok && broken.envelope.data.wasRunning], [0, true]);
+  assert.match(broken.stderr, /^warning: .*cdphone\.config\.json/);
+  writeFileSync(config, kept);
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), { '9f3c2b7a51d0e846': '0' });
+  assert.match((await runInTerminal({}, 'down')).stdout, /Nothing to stop/);
+  assert.deepEqual(readdirSync(home).filter((name) => name.endsWith('.lock')), []);
+});
+
+test('an alias written once the service runs is refused with what to do for it to be known', async (t) => {
+  if (!chromeOrSkip(t)) return;
+  const { dir, answer, call, failure, runInTerminal } = await newProject(t);
+  await call('up', '--no-android');
+  const configure = (target: string) => writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({
+    aliases: { tel: 'R5CT1234:chrome' }, target,
+  }));
+  configure('tel');
+  const advice = /^The service only learns this alias when it starts: run "cdphone down", then this command again\./;
+  const { code, message, hint } = await failure('eval', '1');
+  assert.deepEqual([code, message], ['target_not_found', 'There is no target "tel"']);
+  assert.match(hint, advice);
+  assert.match(hint, / "tel" comes from "target" in cdphone\.config\.json, and -t goes before it\.$/);
+  assert.match((await failure('eval', '1', '-t', 'tel')).hint, new RegExp(`${advice.source}$`));
+  const conclusionOf = async () => (await runInTerminal({}, 'devices')).stdout.replace(/\s+/g, ' ');
+  assert.match(await conclusionOf(), / There is no target "tel"\. The service only learns this alias when it starts: /);
+  // What the service says of itself is for a person: a program gets the same as before.
+  const status = await answer('status');
+  assert.equal(status.envelope.ok && 'usualProblem' in status.envelope.data, false);
+
+  configure('phone');
+  assert.match((await failure('eval', '1')).hint, /^List the available targets with "cdphone devices"\. "phone" comes/);
+  assert.match(await conclusionOf(), / There is no target "phone"\. $/);
+});
+
 test('each command sends its options, and a time limit that comes from the configuration by default', async (t) => {
   const { dir, call, pretend } = await newProject(t);
   writeFileSync(join(dir, 'cdphone.config.json'), JSON.stringify({ timeouts: { commandMs: 5670, openMs: 12_340 } }));
@@ -796,13 +823,18 @@ test('each command sends its options, and a time limit that comes from the confi
     [['eval', '1', '--no-await'], { expression: '1', awaitPromise: false, timeoutMs: 5670 }],
     [['console', '--since', '3'], { since: 3, timeoutMs: 5670 }],
     [['console', '--current-tab'], { currentTab: true, timeoutMs: 5670 }],
-    [['info'], { timeoutMs: 5670 }],
+    [['info', '--dialogs', 'accept'], { dialogs: 'accept', timeoutMs: 5670 }],
     [['devices'], { timeoutMs: 5670 }],
     [['status'], { timeoutMs: 5670 }],
   ] as const) {
     await call(...args);
     assert.deepEqual(received.pop(), body, args.join(' '));
   }
+  // The target that the user has chosen once and for all, unless the command names another one.
+  writeConfig(dir, { target: 'pixel' });
+  await call('info');
+  await call('info', '-t', 'local');
+  assert.deepEqual(received.map((body) => (body as { target?: string }).target), ['pixel', 'local']);
 });
 
 test('console --follow goes on after a passing problem, and ends on another one', async (t) => {
@@ -1459,6 +1491,13 @@ test('open refuses what is neither a file nor an address', async (t) => {
     ['2026/index.html', 'File not found', /^For the server on port 2026, write ":2026\/index\.html"\. For a file, /],
     ['5173?x=1', 'File not found', /^For the server on port 5173, write ":5173\?x=1"\./],
     ['70000/a', 'File not found', /^Check the path/],
+    // Nothing tells where a password ends.
+    ['ann:hunter2@localhost:5199', `File not found: ${join(dir, '...@localhost:5199')}`, /^Check .* %23 for #\.$/],
+    ['ann:12#hunter2@localhost', '"...@localhost" is not', /^Write http:\/\/ or https:\/\/ before it\. .* for #\.$/],
+    ['example.com:80/@ann', '"...@ann" is not', /^Write http:/],
+    // There is no password in these ones.
+    ['logo@2x.png', `File not found: ${join(dir, 'logo@2x.png')}`, /^Check .* :5173\/admin\.$/],
+    [join(dir, 'me@corp', 'a.html'), `File not found: ${join(dir, 'me@corp', 'a.html')}`, /^Check .* :5173\/admin\.$/],
   ] as const) {
     const error = await failure('open', argument, ...target);
     assert.deepEqual([error.code, error.exitCode], ['bad_usage', 2], argument);

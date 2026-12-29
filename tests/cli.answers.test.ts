@@ -38,9 +38,11 @@ Usage:
   From "devices" to "touch", they start the service when it is not running.
   From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this computer.
   From "eval" to "touch", --current-tab uses the tab that the browser shows, not that of "open".
+  Those that act on a page take --dialogs accept, which answers yes to its questions, and no otherwise.
 `;
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.\n';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".\n';
+const DIALOGS_HELP = 'Add --dialogs accept to answer yes to the questions of the page, and no otherwise.\n';
 
 const NOT_NEEDED = '"ok":false,"skipped":true,"detail":"Not needed for the browser of this computer';
 const NOT_STARTED = '"ok":false,"skipped":true,"detail":"Not checked, because the service is not running"}';
@@ -93,7 +95,7 @@ test('without a service, a program gets these answers to the letter', async (t) 
   await checkAnswers(project, [
     [['--help'], HELP, 0],
     [['doctor', '--help'], `Usage: cdphone doctor [--target <id|alias|serial>]\n${TARGET_HELP}`, 0],
-    [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}${CURRENT_TAB_HELP}`, 0],
+    [['info', '--help'], `Usage: cdphone info\n${TARGET_HELP}${CURRENT_TAB_HELP}${DIALOGS_HELP}`, 0],
     [['touch', 'tap', '1'], misused('\\"touch tap\\" takes <x> <y>', `Usage: ${tap}`), 2],
     [['doctor', 'x'], misused('Unexpected argument \\"x\\"', 'Usage: cdphone doctor [--target <id|alias|serial>]'), 2],
     [['info', '-t'], misused('-t needs a value',
@@ -135,8 +137,9 @@ test('about the phones and this computer, a program gets these answers to the le
     A: { sockets: { chrome_devtools_remote: first } }, B: { sockets: { chrome_devtools_remote: second } },
   });
   await checkAnswers(several, [
-    [['eval', '1'], failed('target_ambiguous', 'Several targets are ready: A:chrome, B:chrome',
-      'Choose one target with -t. \\"cdphone devices\\" lists them.',
+    [['eval', '1'], failed('target_ambiguous', 'Several phones are connected: SM-S901U (A), SM-S901U (B)',
+      'Choose one with -t, such as \\"-t A\\". To always use the same one, set CDPHONE_TARGET, or \\"target\\" in '
+        + 'cdphone.config.json.',
       ',"details":{"candidates":["A:chrome","B:chrome"]}'), 4],
     [['eval', '1', '-t', 'A'], failed('bad_usage', 'No page was opened in Chrome on SM-S901U (A) yet', 'Open one with '
       + '\\"cdphone open <url>\\". Or add --current-tab to use the tab that the browser shows now, which can be one of '

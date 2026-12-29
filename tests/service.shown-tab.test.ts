@@ -234,16 +234,18 @@ test('those who follow two tabs at once each get all that their tab says, and no
   await b.leave();
 });
 
-test('a dialog box of the tab in front is left to whoever holds the phone, but accepted on a computer', async (t) => {
+test('a dialog box of the tab in front is left to whoever sees it, unless told otherwise', async (t) => {
   const browser = await phoneBrowser(t);
   if (!browser) return;
   const { budget, handle, openTab, read, shown } = browser;
   const site = await serve(t, { '/': '<title>shop</title>' });
   const { id, leave } = await openTab(`${site}/`);
   await leave();
-  const pc = { ...handle, descriptor: { id: 'local:default', driver: 'local' } } as TargetHandle;
+  const pc = { ...handle, descriptor: { id: 'local:default', driver: 'local', headless: true } } as TargetHandle;
   const confirm = (page: PageSession) => page.evaluate('confirm("Buy?")', { timeoutMs });
-  assert.equal((await new ShownTab().use(pc, budget(), confirm)).value, true);
+  assert.equal((await new ShownTab().use(pc, budget(), confirm)).value, false);
+  const yes = { dialogs: { answer: 'accept' } } as const;
+  for (const where of [pc, handle]) assert.equal((await new ShownTab().use(where, budget(), confirm, yes)).value, true);
 
   assert.deepEqual((await read()).said, []);
   const devtools = await CdpClient.connect(

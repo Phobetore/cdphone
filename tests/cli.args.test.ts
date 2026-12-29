@@ -39,8 +39,29 @@ test('eval with expression, --target or -t, and --timeout 2m', () => {
 test('an expression that starts with a dash comes after --', () => {
   assert.deepEqual(parseCli(['eval', '--json', '--', '-1']).positionals, ['-1']);
   assert.deepEqual(parseCli(['key', '-']).positionals, ['-']);
-  refuses(['type', '-5'], /-- "-5"/, /cdphone type/);
   refuses(['eval', '-1'], /-- "-1"/, /cdphone eval/);
+});
+
+test('a text to type that starts with a dash is not repeated, and says where it goes', () => {
+  for (const text of ['-5', '-hunter2', '-secret', '-fun', '--hunter2', '--hunter2=secret', '--into-secret', '--']) {
+    const argv = ['type', text, ...(text === '--' ? ['a', 'secret'] : [])];
+    assert.throws(() => parseCli(argv), ({ message, hint }: ToolError) => {
+      assert.doesNotMatch(message + hint, /hunter|secret|-fun/, text);
+      assert.match(hint, text === '--' ? /cdphone type/ : /last, after --, .*--file\.\nUsage: cdphone type/, text);
+      return true;
+    });
+  }
+  refuses(['type', '--cler', 'a'], /no such option, or/, /^Did you mean "--clear"\?\nA text /);
+  refuses(['type', '-f', 'a.txt'], /no such option, or/, /^Did you mean "--file"\?/);
+  assert.deepEqual(parseCli(['type', '--clear', '--', '--hunter2']).positionals, ['--hunter2']);
+});
+
+test('an address with a password is not repeated by a command line that makes no sense', () => {
+  for (const argv of [
+    ['http://ann:hun#ter2@h/'], ['ann:hunter2@h'], ['open', 'a', 'http://ann:hun#ter2@h/'],
+    ['open', 'ann:hun', 'ter2@h'],
+  ]) refuses(argv, /"\.\.\.@h\/?"/, /cdphone open/);
+  refuses(['launch'], /"launch"/, /cdphone open/);
 });
 
 test('touch swipe parses four numbers and --ms', () => {
@@ -78,6 +99,8 @@ test('the options of each command', () => {
     [['type', '--clear'], { clear: true }],
     [['type', '', '--clear'], { clear: true }],
     [['key', 'ctrl+a', '--times', '2', '--current-tab'], { times: 2, currentTab: true }],
+    [['open', 'a.html', '--dialogs', 'accept'], { dialogs: 'accept' }],
+    [['shot', '--dialogs', 'dismiss'], { dialogs: 'dismiss' }],
     [['status'], {}],
     [['doctor'], {}],
   ] as const) {
@@ -199,11 +222,13 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['open', 'a.html', '--wait', '--wait-for', 'x'], /--wait-for/, /cdphone open/],
     [['eval', '1', '--background', '--current-tab'], /--background or --current-tab/, /cdphone eval/],
     [['shot', '--source', 'screen', '--current-tab'], /--source screen or --current-tab/, /cdphone shot/],
+    [['eval', '1', '--dialogs', 'yes'], /--dialogs must be accept or dismiss, not "yes"/, /cdphone eval/],
+    [['console', '--dialogs', 'accept'], /no option --dialogs/, /cdphone console/],
     [['status', 'now'], /"now"/, /cdphone status/],
     [['type'], /a text, or a file with --file/, /cdphone type <text>/],
     [['type', ''], /The text is empty/, /cdphone type <text>/],
     [['type', 'a', '--file', 'b'], /either a text or --file/, /cdphone type/],
-    [['type', 'two', 'words'], /between quotes.*"words"/, /cdphone type/],
+    [['type', 'two', 'words'], /^Put the text between quotes: it is in 2 parts$/, /cdphone type/],
     [['key'], /name of a key/, /cdphone key <name>/],
     [['key', 'ctrl+enterr'], /There is no key "ctrl\+enterr"/, /cdphone key/],
     [['key', 'f5'], /There is no key "f5"/, /^The keys are enter, .* ctrl\+a\. .* back, .*"cdphone type"\.\nUsage: /],

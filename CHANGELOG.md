@@ -13,18 +13,42 @@ behaves: it is then written here.
 - `touch` tells what was under the finger, in `data.hit`, which was `{}` until now.
 - `eval --background` runs a script in a page that was left behind another application, and leaves it there.
 - `eval --file` also reads a script in UTF-16, as Windows PowerShell writes it.
-- After an update, what the service that still runs does not know is refused, with the command that stops it.
+- After an update, the service of the other version is replaced, with its options. If a program is connected to one of
+  its ports, it is left as it is, and a warning says so.
+- `--dialogs accept` answers yes to the questions of the page, even those that come a moment after a touch or a key.
+- A `target` in the configuration, or the environment variable `CDPHONE_TARGET`, says what the commands use without
+  `-t`.
+- `open -t local` says in a terminal that this browser has no window, and how to see the page.
+- `cdphone down` gives the phones their screen setting back even when the service was killed, and names those that it
+  could not reach.
+- The name and the password of an address are left out of the answer of `open`, the errors and the console.
 - Commands that follow one another on a phone are faster: it is only woken when nothing has used it for 10 seconds.
 - Brave, Edge and Chromium on the computer are no longer called Chrome, and `doctor` gives the names of the browsers of
   a phone instead of those of their sockets.
 - A command that hides the tab of a script connected to the port says so on the error output.
 - The `devtoolsFrontendUrl` that a port gives for a page opens its DevTools, from the address bar of Chrome.
-- `devices` and `doctor` say when Firefox is on a phone, as cdphone does not drive it yet.
+- `devices` and `doctor` say when Firefox is on a phone, as cdphone does not drive it yet, and when a phone has no
+  browser that `open` can open.
 - A `cdphone.config.json` in `~/.cdphone` holds your own settings, for every project, and the environment variable
   `CDPHONE_ADB` gives the path of `adb`.
 
+Repairs for the scripts that connect to a port:
+
+- Playwright connects again to a browser that keeps silent pages of its own, such as Brave 159. These pages are no
+  longer shown.
+- A tab of yours that opens a window no longer freezes while a script is paused, or once it was killed.
+- The files that you download while Playwright is connected arrive in the usual directory of the phone. So do those of
+  the script.
+- A port accepts `Host: localhost` without a port, as VS Code sends it.
+
 What changes for those who come from 0.1.1:
 
+- When several phones are connected, a command without `-t` is refused, even if only one of them is ready. See `target`
+  above.
+- The dialog boxes of a page are only answered while a command works on it, and `confirm` and `prompt` by no. They were
+  always accepted. In the browser of the computer, which nobody sees, they are also answered between two commands.
+- `open` loads the page again when it is given the address that is shown already. With a `#` in this address, the old
+  page stayed there.
 - The `cdphone.config.json` of a project no longer chooses a program to run, so that a project that you have cloned
   cannot start one of its own: `android.adbPath` and `local.chromePath` are ignored there, with a warning. So are
   `gateway.raw` and a `serve.dir` outside of the project. Write them in

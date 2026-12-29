@@ -2,10 +2,11 @@ import type { CdpTargetInfo } from '../cdp/http.js';
 import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { placeOf } from '../drivers/names.js';
-import type { TargetHandle } from '../drivers/types.js';
-import { PageSession, type ConsoleEntry } from '../pages/page-session.js';
+import type { Driver, TargetHandle } from '../drivers/types.js';
+import { PageSession, type ConsoleEntry, type DialogRule } from '../pages/page-session.js';
+import { QUESTION_LIMIT_MS } from './dialogs.js';
 import { showAppOf, tryToShowApp, workOnShown, type UseOptions } from './front.js';
-import { findShownTab, waitForTabs, type OnSilence } from './tabs.js';
+import { findShownTab, listTabs, waitForTabs, type OnSilence } from './tabs.js';
 
 /** How long the console of a tab is followed after the last look at it. */
 const STAY_MS = 10_000;
@@ -27,36 +28,74 @@ interface Reading {
 
 interface ConsoleAnswer { entries: ConsoleEntry[]; cursor: number }
 
+/** The connection to the page of "open". "begin" notes that a command uses it, until what it gives is called. */
+interface Kept { page: PageSession; begin(): () => void }
+
 /**
  * The tab that a browser shows, which can be one of the user. Only the commands that ask for it by name use it. They
- * leave it as soon as they are done, or a little later for its console, and nothing that it said is kept.
+ * leave it as soon as they are done, or a little later for its console or its questions, and nothing that it said is
+ * kept. When it is the tab of "open", they use the connection that is there already: two of them would both answer its
+ * dialog boxes.
  */
 export class ShownTab {
   /** Each tab has numbers of its own, by its place here: a number then leads to the tab that has given it. */
   readonly #readings: Reading[] = [];
-  /** The connections to the tabs that were hidden during a touch, and that have not seen its end yet. */
-  readonly #touched = new Set<PageSession>();
+  /** The connections of the commands, even of those that have ended when their page still has something to say. */
+  readonly #sessions = new Set<PageSession>();
 
-  constructor(private readonly log: (line: string) => void = () => {}, private readonly stayMs = STAY_MS) {}
+  constructor(
+    private readonly log: (line: string) => void = () => {},
+    private readonly stayMs = STAY_MS,
+    private readonly kept: () => Kept | undefined = () => undefined,
+  ) {}
 
   /** The browser is brought in front of the other applications if needed, so that it shows its tab again. */
   async use<T>(
     handle: TargetHandle,
     budget: Budget,
     work: (page: PageSession) => Promise<T>,
-    { mustBeShown = false }: UseOptions = {},
+    { mustBeShown = false, canAskLater = false, canBeHeld = false, dialogs = {} }: UseOptions = {},
   ): Promise<T> {
-    let session: PageSession | undefined;
-    const goToTab = async (limits: Budget, onHidden?: OnSilence) => (
-      session = await attach(handle, await findShownTab(handle, limits, onHidden), limits)
-    );
+    const { headless = false, driver } = handle.descriptor;
+    const ends: (() => void)[] = [];
+    const stop = () => { for (const end of ends.splice(0)) end(); };
+    const follow = (page: PageSession) => {
+      stop();
+      const kept = this.kept();
+      if (kept?.page === page) ends.push(kept.begin());
+      ends.push(page.answerDialogs(dialogs));
+    };
+    let held: PageSession | undefined;
+    let own: PageSession | undefined;
+    let page: PageSession | undefined;
+    const goToTab = async (limits: Budget, onHidden?: OnSilence) => {
+      const tab = await findShownTab(handle, limits, onHidden);
+      let session = this.#connectionTo(tab.id);
+      if (!session) {
+        // The one of "open" can come later, and has its own answer.
+        session = await attach(tab, limits, () => headless && this.#connectionTo(tab.id) === own);
+        own = session;
+        this.#sessions.add(own);
+      }
+      if (session !== held) follow(session);
+      page = session;
+      return session;
+    };
     try {
-      const app = mustBeShown ? await showAppOf(goToTab, handle, budget, this.log) : undefined;
-      const page = session ?? await goToTab(budget, () => tryToShowApp(handle, budget, this.log));
+      held = await this.#heldTab(handle, budget, () => tryToShowApp(handle, budget, this.log));
+      if (held) follow(held);
+      // Unless this command has just answered the dialog box.
+      if (canBeHeld && held?.dialog) page = held;
+      const app = mustBeShown ? await showAppOf(async (limits) => page ?? goToTab(limits), handle, budget, this.log)
+        : undefined;
+      const shown = page ?? await goToTab(budget, () => tryToShowApp(handle, budget, this.log));
       // A tab that says that it is visible may not be on the screen.
-      return await workOnShown(page, handle, budget, this.log, work, { mustBeShown, app, isCurrentTab: true });
+      return await workOnShown(shown, handle, budget, this.log, work, { mustBeShown, app, isCurrentTab: true });
+    } catch (e) {
+      throw page ? e : withoutAnswer(e, driver);
     } finally {
-      if (session) await this.#quit(session);
+      stop();
+      if (page && this.#sessions.has(page)) await this.#quit(page, canAskLater);
     }
   }
 
@@ -68,14 +107,38 @@ export class ShownTab {
 
   /**
    * The console of the tab that is shown now. With "since", which is a number of a previous answer, that of the tab
-   * which has given it: to follow a tab must not lead to another one.
+   * which has given it: to follow a tab must not lead to another one. When a dialog box keeps the page from answering,
+   * "dialogs" is told of it, but nothing answers it: to read the console is not to work on the page.
    */
-  async readConsole(handle: TargetHandle, budget: Budget, since = 0): Promise<ConsoleAnswer> {
+  async readConsole(
+    handle: TargetHandle,
+    budget: Budget,
+    since = 0,
+    dialogs: DialogRule = {},
+  ): Promise<ConsoleAnswer> {
+    const { driver } = handle.descriptor;
+    let held: PageSession | undefined;
+    try {
+      if (driver !== 'local') {
+        held = since > 0 ? this.#connectionTo(this.#readingOf(since)?.tabId) : await this.#heldTab(handle, budget);
+      }
+      // What is followed already can be told without asking the page.
+      const followed = held && this.#readings.find(({ tabId }) => tabId === held?.tabId);
+      return (followed && this.#read(followed, since)) ?? await this.#follow(handle, budget, since);
+    } catch (e) {
+      dialogs.onEnd?.(held?.dialog, false);
+      throw withoutAnswer(e, driver);
+    }
+  }
+
+  async #follow(handle: TargetHandle, budget: Budget, since: number): Promise<ConsoleAnswer> {
     const tab = since > 0 ? await this.#returnTo(since, handle, budget) : await findShownTab(handle, budget);
     const isSame = ({ tabId }: Reading) => tabId === tab.id;
     let reading = this.#readings.find(isSame);
     if (!reading?.session || reading.session.ended) {
-      const session = await attach(handle, tab, budget).catch((e: unknown) => {
+      // A command that works on this tab has its own answer.
+      const isAlone = () => handle.descriptor.headless === true && !this.#connectionTo(tab.id);
+      const session = await attach(tab, budget, isAlone).catch((e: unknown) => {
         throw since > 0 && toToolError(e).code === 'page_crashed' ? crashedOn(placeOf(handle)) : e;
       });
       const { entries } = session.console();
@@ -95,17 +158,41 @@ export class ShownTab {
   /** Leaves every tab, and forgets what it said. */
   async release(): Promise<void> {
     await Promise.all([
-      ...this.#readings.map((reading) => this.#leave(reading)), ...[...this.#touched].map((session) => session.close()),
+      ...this.#readings.map((reading) => this.#leave(reading)),
+      ...[...this.#sessions].map((session) => session.close()),
     ]);
   }
 
-  /** The page may only see the end of a touch once the user comes back to it. The command does not wait for that. */
-  async #quit(session: PageSession): Promise<void> {
-    const { isTouched } = session;
-    const left = session.leave();
-    if (!isTouched) return left;
-    this.#touched.add(session);
-    void left.then(() => { this.#touched.delete(session); });
+  /** The connections that commands can use, the one of "open" last. Those that read a console have other numbers. */
+  get #connections(): PageSession[] {
+    const { page } = this.kept() ?? {};
+    return [...this.#sessions, ...page ? [page] : []].filter(({ ended }) => !ended);
+  }
+
+  #connectionTo(id: string | undefined): PageSession | undefined {
+    return this.#connections.findLast(({ tabId }) => tabId === id);
+  }
+
+  /**
+   * The connection to the tab in front, when a dialog box is open there. Its page cannot say that it is shown, and a
+   * new connection would not know of the box.
+   */
+  async #heldTab(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<PageSession | undefined> {
+    const held = () => this.#connections.filter(({ dialog }) => dialog);
+    if (held().length === 0) return undefined;
+    const [first] = await listTabs(handle, budget, onSilence);
+    return held().findLast(({ tabId }) => tabId === first?.id);
+  }
+
+  /**
+   * Whichever command has made the connection, the last one that uses it closes it. The page may only see the end of a
+   * touch once the user comes back to it, or ask something a moment later. The command does not wait for that.
+   */
+  async #quit(session: PageSession, canAskLater: boolean): Promise<void> {
+    if (canAskLater) session.stay(QUESTION_LIMIT_MS);
+    const { isWaiting } = session;
+    const left = session.leave(QUESTION_LIMIT_MS).then(() => { this.#sessions.delete(session); });
+    if (!isWaiting) await left;
   }
 
   #add(tabId: string, hasSpoken: boolean): Reading {
@@ -165,10 +252,20 @@ export class ShownTab {
   }
 }
 
-function attach(handle: TargetHandle, tab: CdpTargetInfo, { left, signal }: Budget): Promise<PageSession> {
-  // Nobody is in front of the browser of this computer, which has a profile of its own.
-  const isGuest = handle.descriptor.driver !== 'local';
-  return PageSession.attach(tab.webSocketDebuggerUrl, { isGuest, timeoutMs: left, signal });
+function attach(tab: CdpTargetInfo, { left, signal }: Budget, isAlone: () => boolean): Promise<PageSession> {
+  return PageSession.attach(tab.webSocketDebuggerUrl, { isAlone, timeoutMs: left, signal });
+}
+
+/** What to say when the time is up before the page has answered anything. */
+function withoutAnswer(failure: unknown, driver: Driver['name']): unknown {
+  const { code, message, retryable, details } = toToolError(failure);
+  if (code !== 'timeout') return failure;
+  const hint = driver === 'local'
+    ? 'A script or a dialog box can be blocking the page: open it again with "cdphone open <url>". If it is only slow, '
+      + 'allow more time with --timeout.'
+    : 'Look at the phone: its screen must be on, and a dialog box can be open on the page. Answer it there, as cdphone '
+      + 'cannot answer one that it has not seen open. If the page is only slow, allow more time with --timeout.';
+  return new ToolError(code, message, { hint, retryable, details });
 }
 
 function crashedOn(place: string): ToolError {

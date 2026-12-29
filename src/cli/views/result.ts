@@ -27,6 +27,12 @@ export interface Details {
   times?: number;
   devices?: DeviceStatus[];
   drivers?: ServiceStatus['drivers'];
+  /** What the commands use without -t, when the user has chosen it. */
+  usual?: string;
+  /** Why no command can use it, if so. */
+  usualProblem?: string;
+  /** What to give to -t to see a page that was opened in a browser without a window. */
+  unseen?: string;
 }
 
 interface View { details: Details; style: Style; durationMs: number }
@@ -34,7 +40,7 @@ interface View { details: Details; style: Style; durationMs: number }
 /** The "data" of the commands that have a view. */
 interface Results {
   up: ServiceStatus & { alreadyRunning: boolean };
-  down: { wasRunning: boolean };
+  down: { wasRunning: boolean; restored?: string[] };
   status: ServiceStatus;
   devices: { devices: DeviceStatus[]; targets: ListedTarget[] };
   open: { url: string; status: number | null };
@@ -51,12 +57,13 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
   up: ({ alreadyRunning, ...status }, view) => (
     serviceLines(`The service ${alreadyRunning ? 'was already running' : 'has started'}`, status, view)
   ),
-  down: ({ wasRunning }, { style }) => (
-    done(style, wasRunning ? 'The service has stopped' : 'Nothing to stop: the service was not running')
-  ),
+  down: ({ wasRunning, restored = [] }, { style }) => [
+    ...done(style, wasRunning ? 'The service has stopped' : 'Nothing to stop: the service was not running'),
+    ...restored.flatMap((name) => done(style, `The screen of ${onOneLine(name)} can turn off again`)),
+  ],
   status: (status, view) => serviceLines('The service is running', status, view),
-  devices: ({ devices, targets }, { details: { drivers }, style }) => (
-    ['', ...deviceLines({ devices, targets, drivers }, style), '']
+  devices: ({ devices, targets }, { details: { drivers, usual, usualProblem }, style }) => (
+    ['', ...deviceLines({ devices, targets, drivers, usual, usualProblem }, style), '']
   ),
   open: openLines,
   eval: ({ type, value }, { style }) => [valueText(type, value, style)],
@@ -122,19 +129,24 @@ function done(style: Style, text: string, about?: string[], isToCopy?: boolean):
   return headline(style, style.green(style.signs.ok), text, about, isToCopy);
 }
 
-function openLines({ url, status }: Results['open'], { details: { place = '' }, style, durationMs }: View): string[] {
+function openLines({ url, status }: Results['open'], { details, style, durationMs }: View): string[] {
+  const { place = '', unseen } = details;
   const { columns, yellow, red, signs } = style;
   const address = cutMiddle(onOneLine(url), columns - 2, signs.cut);
   const about = [place, `${Math.max(0.1, durationMs / 1000).toFixed(1)} s`];
-  if (status === null) return done(style, address, about);
-  if (status < 400) return done(style, address, [String(status), ...about]);
+  const look = unseen === undefined ? [] : paragraph(
+    `This browser has no window: "cdphone shot -t ${unseen}" shows the page.`, columns, 2, style.cyan,
+  );
+  if (status === null) return [...done(style, address, about), ...look];
+  if (status < 400) return [...done(style, address, [String(status), ...about]), ...look];
   // The page has loaded all the same, but it is hardly the one expected.
   const paint = status < 500 ? yellow : red;
   const answer = `${status} ${STATUS_CODES[status] ?? ''}`.trimEnd();
   return headline(style, paint(signs.warn), address, [paint(answer), ...about]);
 }
 
-function serviceLines(title: string, status: ServiceStatus, { details: { devices }, style }: View): string[] {
+function serviceLines(title: string, status: ServiceStatus, { details, style }: View): string[] {
+  const { devices, usual, usualProblem } = details;
   const { columns, dim, signs } = style;
   const { version, pid, startedAt, serve, targets, drivers } = status;
   const since = new Date(startedAt);
@@ -148,5 +160,6 @@ function serviceLines(title: string, status: ServiceStatus, { details: { devices
     lines.push(`  ${dim('Serves')} ${dir} ${dim('at')} ${site}`);
   }
   // A service that has run since an earlier version does not give them.
-  return devices ? [...lines, '', ...deviceLines({ devices, targets, drivers }, style), ''] : lines;
+  if (!devices) return lines;
+  return [...lines, '', ...deviceLines({ devices, targets, drivers, usual, usualProblem }, style), ''];
 }

@@ -5,12 +5,13 @@ import { parseKeyguard, type AdbDevice } from '../adb/parse.js';
 import { Budget } from '../core/budget.js';
 import type { Config } from '../core/config.js';
 import { exitCodeFor, hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
-import { answeringHosts } from '../core/ports.js';
+import { answeringHosts, connectedPorts } from '../core/ports.js';
 import { openStateDir, readPorts, stateDir } from '../core/state.js';
+import { version } from '../core/version.js';
 import {
   labelOf, notReady, NOTICE_LIMIT_MS, readName, readSockets, readWindow, silentBrowserHint,
 } from '../drivers/android.js';
-import { browserFor, findInstalled, hasFirefox, noneInstalled } from '../drivers/browsers.js';
+import { browserFor, findInstalled, hasFirefox, noneInstalled, slugForName } from '../drivers/browsers.js';
 import { findChrome } from '../drivers/local-chrome.js';
 import { isWebView } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
@@ -18,7 +19,7 @@ import { isWebViewSocket, nameBehind } from '../drivers/sockets.js';
 import type { DeviceStatus } from '../drivers/types.js';
 import { NoService, STOPPING, type callService } from '../service/client.js';
 import { startedWithout, type ListedTarget } from '../service/registry.js';
-import { withSerial } from '../service/selector.js';
+import { CHOOSE_PHONE, isNewAlias, KNOW_ALIAS, withSerial } from '../service/selector.js';
 import type { ServiceStatus } from '../service/server.js';
 import { openOwnTab, type OwnTab } from './own-tab.js';
 
@@ -37,9 +38,10 @@ export interface DoctorContext {
   config: Config;
   adb: Adb | null;
   call: typeof callService;
-  /** Opens an empty tab in a browser, and tells the name of one. Only the tests change them. */
+  /** Opens an empty tab in a browser, tells the name of one, and which ports are in use. Only the tests change them. */
   openTab?: typeof openOwnTab;
   nameOf?: typeof nameBehind;
+  portsInUse?: typeof connectedPorts;
   /**
    * The id or the alias of the only target to check, or what designates the only device. By default, every browser of
    * the phones, or else of this computer. A WebView only counts when it is named, as for the other commands.
@@ -48,6 +50,8 @@ export interface DoctorContext {
   /** To follow the checks: called when each one starts, then with its result. */
   onStart?(id: string): void;
   onResult?(result: CheckResult): void;
+  /** Called with what to give to -t, when no target was chosen and a command would not know which one to use. */
+  onChoice?(selector: string): void;
 }
 
 /** What to say when all is well, or why there is nothing to check. A problem is thrown. */
@@ -117,6 +121,8 @@ class Examination {
   #wanted: string | undefined;
   readonly #isOnPc: boolean;
   #phones: AdbDevice[] = [];
+  /** Whether several phones are connected, so that no command uses one without -t. */
+  #mustChoose = false;
   /** What the phones are called, by serial number. */
   #names = new Map<string, string>();
   /** What the phones where Firefox is installed are called. */
@@ -277,7 +283,9 @@ class Examination {
     const others = chosen.filter((device) => !isThere(device));
     const problems = others.map(({ serial, state }) => `${this.#fullNameOf(serial)}: ${state}`);
     const names = this.#serials.map((serial) => this.#fullNameOf(serial));
-    if (names.length > 0) return [...names, ...problems].join(', ');
+    this.#mustChoose = wanted === undefined && listed.length > 1;
+    const note = this.#mustChoose ? `. Several phones are connected: ${CHOOSE_PHONE}` : '';
+    if (names.length > 0) return [...names, ...problems].join(', ') + note;
     throw new ToolError('device_offline', problems.join(', '), {
       hint: distinct(others.map(({ state }) => notReady(state).hint)),
     });
@@ -319,6 +327,11 @@ class Examination {
     ));
     this.#cleanUps.push(...asking);
     const names = await Promise.all(asking);
+    const [first] = this.#expected;
+    if (first !== undefined) {
+      const i = this.#serials.indexOf(first);
+      this.#noteChoice(first, names[i]!.filter((_, j) => !isWebViewSocket(sockets[i]![j]!)));
+    }
     const found = this.#serials.map((serial, i) => (
       `${this.#nameOf(serial)}: ${names[i]!.join(', ') || 'no browser is open'}`
     ));
@@ -328,7 +341,18 @@ class Examination {
       const hint = 'Show a web page in the application, then run this command again.';
       throw new ToolError('browser_not_running', found.join('; '), { hint });
     }
-    return { skipped: `No browser is open yet. "cdphone open" opens ${await this.#findClosedBrowsers()}` };
+    const command = this.#mustChoose ? '"cdphone open <url> -t <phone>"' : '"cdphone open"';
+    const closed = await this.#findClosedBrowsers();
+    this.#noteChoice(closed[0]!.serial);
+    const places = closed.map(({ serial, name }) => `${name} on ${this.#nameOf(serial)}`).join(', ');
+    return { skipped: `No browser is open yet. ${command} opens ${places}` };
+  }
+
+  /** Tells which phone to use, or which browser when several of them are open there. */
+  #noteChoice(serial: string, names: string[] = []): void {
+    if (this.#wanted !== undefined || (!this.#mustChoose && names.length < 2)) return;
+    const slug = names.length > 1 ? slugForName(names[0]!) : undefined;
+    this.ctx.onChoice?.(slug === undefined ? serial : `${serial}:${slug}`);
   }
 
   /** The browser that the target names, when it is one of a phone. */
@@ -345,15 +369,15 @@ class Examination {
     return await findInstalled(this.#adb, this.#serials[0]!, wanted) !== undefined;
   }
 
-  /** What "open" can open, such as "Brave on Pixel 8". Throws when there is nothing on any phone. */
-  async #findClosedBrowsers(): Promise<string> {
+  /** The browser that "open" would open on each phone that has one. Throws when there is none at all. */
+  async #findClosedBrowsers(): Promise<{ serial: string; name: string }[]> {
     const wanted = this.#wantedBrowser;
     const found = await this.#onEach(this.#serials, async (serial) => (
       (await findInstalled(this.#adb, serial, wanted))?.browser
     ));
-    const names = this.#serials.flatMap((serial, i) => (found[i] ? `${found[i].name} on ${this.#nameOf(serial)}` : []));
-    if (names.length === 0) throw noneInstalled(this.#serials.map((serial) => this.#nameOf(serial)).join(', '), wanted);
-    return names.join(', ');
+    const closed = this.#serials.flatMap((serial, i) => (found[i] ? { serial, name: found[i].name } : []));
+    if (closed.length > 0) return closed;
+    throw noneInstalled(this.#serials.map((serial) => this.#nameOf(serial)).join(', '), wanted);
   }
 
   /**
@@ -371,9 +395,10 @@ class Examination {
   }
 
   async #askService(): Promise<Outcome> {
+    const { config, target: usual } = this.ctx;
     let status: ServiceStatus;
     try {
-      status = await this.#ask('status', {}, Math.min(STATUS_LIMIT_MS, this.#budget.left));
+      status = await this.#ask('status', { usual }, Math.min(STATUS_LIMIT_MS, this.#budget.left));
     } catch (e) {
       const { code, message } = toToolError(e);
       if (e instanceof NoService || message === STOPPING) {
@@ -385,6 +410,10 @@ class Examination {
       const hint = 'Run "cdphone down", then "cdphone up".';
       throw new ToolError('service_not_running', 'The service does not answer', { hint });
     }
+    const { usualProblem = '' } = status;
+    if (isNewAlias(usual, usualProblem, config)) {
+      throw new ToolError('target_not_found', usualProblem, { hint: KNOW_ALIAS });
+    }
     this.#status = status;
     await this.#waitForDevices();
     const driver = this.#isOnPc ? 'local' : 'android';
@@ -394,7 +423,16 @@ class Examination {
         hint: this.#isOnPc ? hint : hint + this.#adviceForPc,
       });
     }
-    return `cdphone ${status.version}, process ${status.pid}`;
+    const about = `cdphone ${status.version}, process ${status.pid}`;
+    return status.version === version ? about : `${about}. ${await this.#fateOf(status)}`;
+  }
+
+  /** What becomes of the service of another version. */
+  async #fateOf({ targets }: ServiceStatus): Promise<string> {
+    const { portsInUse = connectedPorts } = this.ctx;
+    const [port] = await portsInUse(targets.flatMap(({ gatewayPort }) => gatewayPort ?? []));
+    return port === undefined ? `The next command starts the service of cdphone ${version} in its place`
+      : `A program is connected to port ${port}. Once it has ended, "cdphone down" makes room for cdphone ${version}`;
   }
 
   /** The previous checks have just found the phones in order. When the service says otherwise, it may only be late. */

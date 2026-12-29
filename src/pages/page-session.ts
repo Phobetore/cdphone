@@ -6,6 +6,7 @@ import { askPage, displayOf, type Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
 import { cropPng, pngSize } from '../core/png.js';
+import { addressForMessage, ENCODE_LOGIN, excerptOf, withoutLogins } from '../core/text.js';
 import { keyEvents, type KeyStroke } from './keys.js';
 
 export interface ConsoleEntry {
@@ -21,9 +22,27 @@ export interface ConsoleEntry {
 /** How long an operation can take, and what ends it before that. It then fails with the reason of the signal. */
 export interface Limits { timeoutMs: number; signal?: AbortSignal }
 
+/** What to answer to the dialog boxes of a page that ask something. */
+export type DialogAnswer = 'accept' | 'dismiss';
+
+/** A dialog box of the page. "defaultPrompt" is the text that it proposes, for a prompt. */
+export interface Dialog { type: string; message: string; defaultPrompt?: string; url: string }
+
+export interface DialogRule {
+  /** Without it, the dialog boxes are for whoever sees the page. */
+  answer?: DialogAnswer;
+  /** Called with each one that is answered. */
+  onAnswer?: (dialog: Dialog) => void;
+  /** Called with a question that was answered by no before this rule, when nobody was there to know it. */
+  onMissed?: (dialog: Dialog) => void;
+  /** Called at the end of the rule with the one that stays open, if any, and whether it has opened meanwhile. */
+  onEnd?: (dialog: Dialog | undefined, isNew: boolean) => void;
+}
+
 interface SessionOptions {
   firstSeq?: number;
-  isGuest?: boolean;
+  /** Whether nobody sees the page, and no other connection answers it. A dialog box would then block it for good. */
+  isAlone?: () => boolean;
   onCrash?: () => void;
   /** Called with each address that the page goes to, even one that it cannot load. */
   onMove?: (url: string) => void;
@@ -58,7 +77,19 @@ interface RemoteObject {
 }
 
 /** "unreachableUrl" is there when the browser shows an error in place of this address. */
-interface Frame { id: string; url: string; urlFragment?: string; unreachableUrl?: string }
+interface Frame { id: string; loaderId: string; url: string; urlFragment?: string; unreachableUrl?: string }
+
+/** What happens to the frames of a page from some moment on. */
+interface Frames {
+  address(frameId: string): string | undefined;
+  /** Resolves once the document of this loader has loaded. */
+  load(loaderId: string): Promise<boolean>;
+  /** Resolves once a frame is at this address, in the same document. It may set other ones before. */
+  anchor(url: string, frameId: string): Promise<boolean>;
+  /** Gives the loader of the next document of a frame. */
+  nextDocument(frameId: string): Promise<string>;
+  stop(): void;
+}
 
 interface StackTrace { callFrames: { url: string; lineNumber: number }[] }
 
@@ -85,6 +116,8 @@ const RELEASE_MS = 100;
 const SCRIPT_STOP_MARGIN_MS = 100;
 /** For the commands whose reply still matters after the budget is spent. */
 const UNTIL_ANSWERED = { timeoutMs: Infinity };
+/** Whether yes and no differ for this dialog box. */
+export const asksSomething = ({ type }: Dialog) => type === 'confirm' || type === 'prompt';
 const READY_HOOK = 'Promise.resolve(window.__cdphone?.ready).then(() => true)';
 // A new tab is on about:blank until it gets the answer of the server.
 const HAS_LOADED = 'document.readyState === "complete" && location.href !== "about:blank"';
@@ -122,6 +155,8 @@ export class PageSession {
   #start = 0;
   /** The page that "navigate" has asked for last. */
   #asked: string | undefined;
+  /** The last document that "navigate" has got, by its loader. It never comes from a form, unlike the others. */
+  #loaded: string | undefined;
   /** Until this page comes, the number of the last entry before each one that does. */
   #arrivals: Map<string, number> | undefined;
   /** The touches that the page has not taken yet. */
@@ -131,14 +166,28 @@ export class PageSession {
   #crashed = false;
   /** Whether cdphone is ending the page itself. */
   #isEnding = false;
+  /** The dialog box that is open, unless its answer is on its way. */
+  #dialog: Dialog | undefined;
+  /** How to answer the dialog boxes, by the last one that has an answer. */
+  readonly #dialogRules: DialogRule[] = [];
+  readonly #isAlone: () => boolean;
+  /** What to answer then without any rule: the same as by the last one. */
+  #usualAnswer: DialogAnswer = 'dismiss';
+  /** The first question that was then answered by no, and that no rule was told of. */
+  #missed: Dialog | undefined;
+  /** Called each time that something this session was waiting for has come. */
+  #onSettled = () => {};
+  /** Until when the page can still ask something because of what was done there. */
+  #stayUntil = -Infinity;
+  #leaving: Promise<void> | undefined;
 
   /**
    * The tab stays where it is. The entries of the console are numbered from "firstSeq". "onCrash" is not called when
-   * cdphone ends the page. A guest is in a tab of the user: it leaves its dialog boxes to whoever sees them.
+   * cdphone ends the page.
    */
   static async attach(
     wsUrl: string,
-    { timeoutMs, signal, isGuest = false, ...options }: Limits & SessionOptions,
+    { timeoutMs, signal, ...options }: Limits & SessionOptions,
   ): Promise<PageSession> {
     const budget = new Budget('Attaching to the page', timeoutMs, {
       hint: 'Check that no dialog box is open on the page and, if it is on a phone, that the screen is on. '
@@ -147,7 +196,7 @@ export class PageSession {
     });
     const tabId = wsUrl.slice(wsUrl.lastIndexOf('/') + 1);
     const client = await CdpClient.connect(wsUrl, { timeoutMs, signal });
-    const session = new PageSession(tabId, client, { isGuest, ...options });
+    const session = new PageSession(tabId, client, options);
     try {
       await session.#run(budget, async () => {
         // Chrome then tells at once that the page has crashed. It would never answer the next ones.
@@ -165,12 +214,16 @@ export class PageSession {
   private constructor(
     tabId: string,
     client: CdpClient,
-    { firstSeq = 1, isGuest, onCrash = () => {}, onMove = () => {} }: SessionOptions,
+    { firstSeq = 1, isAlone = () => false, onCrash = () => {}, onMove = () => {} }: SessionOptions,
   ) {
     this.tabId = tabId;
     this.#client = client;
     this.#lastSeq = firstSeq - 1;
-    void client.closed.then(() => this.#disconnected.abort());
+    this.#isAlone = isAlone;
+    void client.closed.then(() => {
+      this.#disconnected.abort();
+      this.#onSettled();
+    });
 
     client.on('Runtime.consoleAPICalled', ({ type, args, timestamp, stackTrace }) => {
       this.#note(consoleKind(type), timestamp, args.map(describe).join(' '), topFrame(stackTrace));
@@ -195,11 +248,15 @@ export class PageSession {
     });
     client.on('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === mainFrameId) onMove(url); });
 
-    // Nobody is there to answer a dialog box, and it blocks the page.
-    client.on('Page.javascriptDialogOpening', ({ type, message, defaultPrompt, url }) => {
-      if (isGuest) return;
-      this.#note('browser', Date.now(), `${type} dialog accepted${message && `: ${message}`}`, { url });
-      client.send('Page.handleJavaScriptDialog', { accept: true, promptText: defaultPrompt }).catch(() => {});
+    // It blocks the page until somebody answers it.
+    client.on('Page.javascriptDialogOpening', (dialog: Dialog) => {
+      this.#dialog = dialog;
+      this.#answerDialog();
+      if (this.#dialog) this.#noteDialog(dialog, 'open');
+    });
+    client.on('Page.javascriptDialogClosed', () => {
+      this.#dialog = undefined;
+      this.#onSettled();
     });
 
     whenCrashed(client, () => {
@@ -227,24 +284,32 @@ export class PageSession {
     url: string,
     { waitFor, timeoutMs, signal }: Limits & { waitFor?: string | true },
   ): Promise<{ url: string }> {
-    const budget = new Budget(`Loading ${shorten(url)}`, timeoutMs, { signal });
+    const budget = new Budget(`Loading ${addressForMessage(url)}`, timeoutMs, { signal });
     return this.#run(budget, async () => {
       const frames = this.#watchFrames();
       this.#asked = undefined;
       this.#arrivals = new Map();
-      try {
-        const { frameId, loaderId, errorText } = await this.#go(url, budget);
+      const startAt = (loaderId: string | undefined) => {
         this.#asked = loaderId;
+        this.#loaded = loaderId ?? this.#loaded;
         this.#startAgain();
-        if (errorText) throw new ToolError('navigation_failed', `Cannot load ${shorten(url)}: ${errorText}`);
-        const limit = loaderId ? budget.left : Math.min(ANCHOR_LIMIT_MS, budget.left / 2);
-        try {
-          await withTimeout(frames.arrival(url, frameId, loaderId), limit, budget.step, signal);
-        } catch (e) {
-          if (loaderId || !isTimeout(e)) throw e;
-          // A page may refuse to move to one of its anchors, and no event tells it: only its address does.
-          frames.noteAddress(await this.#mainFrame(budget));
+      };
+      const go = async () => {
+        const { frameId, loaderId, errorText } = await this.#go(url, budget);
+        startAt(loaderId);
+        if (errorText) throw cannotLoad(url, errorText);
+        return { frameId, loaderId };
+      };
+      try {
+        let { frameId, loaderId } = await go();
+        if (!loaderId) {
+          // The page was already there, and has only moved to one of its anchors.
+          loaderId = await this.#reload(url, frameId, frames, budget);
+          if (loaderId) startAt(loaderId);
+          // The browser can show an error in its place, which only a navigation explains.
+          if (!loaderId || (await this.#mainFrame(budget)).unreachableUrl) ({ loaderId } = await go());
         }
+        if (loaderId) await withTimeout(frames.load(loaderId), budget.left, budget.step, signal);
         if (waitFor) await this.#waitFor(waitFor, budget);
         return { url: frames.address(frameId) ?? url };
       } finally {
@@ -261,7 +326,7 @@ export class PageSession {
     url: string,
     { waitFor, timeoutMs, signal }: Limits & { waitFor?: string | true },
   ): Promise<{ url: string } | undefined> {
-    const budget = new Budget(`Loading ${shorten(url)}`, timeoutMs, { signal });
+    const budget = new Budget(`Loading ${addressForMessage(url)}`, timeoutMs, { signal });
     return this.#run(budget, async () => {
       await this.#waitFor(HAS_LOADED, budget, budget.step);
       if ((await this.#mainFrame(budget)).unreachableUrl) return undefined;
@@ -277,6 +342,29 @@ export class PageSession {
   bringToFront({ timeoutMs, signal }: Limits): Promise<void> {
     const budget = new Budget('Bringing the page to the front', timeoutMs, { signal });
     return this.#run(budget, async () => { await this.#sendOnceActive(budget, 'Page.bringToFront'); });
+  }
+
+  /** The dialog box that waits for whoever sees the page, which does nothing else until it is answered. */
+  get dialog(): Dialog | undefined {
+    return this.#dialog;
+  }
+
+  /**
+   * Answers the dialog boxes of the page, and the one that is open already, until the function that it gives is called.
+   * An alert is always closed, and a page can always be left.
+   */
+  answerDialogs(rule: DialogRule): () => void {
+    const before = this.#dialog;
+    this.#dialogRules.push(rule);
+    this.#usualAnswer = rule.answer ?? this.#usualAnswer;
+    if (this.#missed) rule.onMissed?.(this.#missed);
+    this.#missed = undefined;
+    this.#answerDialog();
+    return () => {
+      this.#dialogRules.splice(this.#dialogRules.indexOf(rule), 1);
+      rule.onEnd?.(this.#dialog, this.#dialog !== before);
+      this.#onSettled();
+    };
   }
 
   /** Whether the page is on the screen. In front of the other tabs, it can still be behind another application. */
@@ -351,6 +439,7 @@ export class PageSession {
     return { entries: this.#entries.filter(({ seq }) => seq > since), cursor: this.#lastSeq };
   }
 
+  /** Ends as soon as the page has taken it, or shows a dialog box that is not answered here. */
   touch(gesture: Gesture, { timeoutMs, signal }: Limits): Promise<void> {
     const budget = new Budget(`The ${gesture.kind} gesture`, timeoutMs, { signal });
     const ms = 'ms' in gesture ? gesture.ms : 0;
@@ -371,7 +460,7 @@ export class PageSession {
           const wait = due - performance.now();
           if (wait > 0) await this.#pause(wait, budget, ended);
           const { left } = budget;
-          await withTimeout(this.#sendTouch(type, touchPoints), left, budget.step, signal);
+          await withTimeout(this.#untilTaken(this.#sendTouch(type, touchPoints)), left, budget.step, signal);
           if (type === 'touchStart') due = performance.now();
         }
       } catch (e) {
@@ -393,7 +482,7 @@ export class PageSession {
           for (const event of events) {
             const answer = this.#send(budget, 'Input.dispatchKeyEvent', event);
             sent++;
-            await answer;
+            await this.#untilTaken(answer);
           }
         } catch (e) {
           // A key left down would go on in the page, and change what the next ones do.
@@ -402,6 +491,10 @@ export class PageSession {
           }
           throw e;
         }
+        if (this.#dialog && i + 1 < times) {
+          const count = `${i + 1} of the ${times} keys`;
+          throw new ToolError('page_exception', `The page has opened a dialog box, after ${count}`);
+        }
       }
     });
   }
@@ -409,7 +502,7 @@ export class PageSession {
   /** Writes a text where the cursor is, in one piece, as a keyboard does with a word that it suggests. */
   insertText(text: string, { timeoutMs, signal }: Limits): Promise<void> {
     const budget = new Budget('Typing the text', timeoutMs, { signal });
-    return this.#run(budget, async () => { await this.#send(budget, 'Input.insertText', { text }); });
+    return this.#run(budget, () => this.#untilTaken(this.#send(budget, 'Input.insertText', { text })));
   }
 
   /**
@@ -424,23 +517,50 @@ export class PageSession {
   }
 
   close(): Promise<void> {
+    // Nothing can be asked from now on, although the connection takes a moment to end.
+    this.#disconnected.abort();
     return this.#client.close();
   }
 
-  /** Whether the page still has to take a touch, which it only does on the screen. */
-  get isTouched(): boolean {
-    return this.#touches.size > 0;
+  /** Notes that the page can ask something during this time, because of what a command has just done. */
+  stay(ms: number): void {
+    this.#stayUntil = Math.max(this.#stayUntil, performance.now() + ms);
+  }
+
+  /** Whether the connection still has to stay: a command uses it, or something is expected from the page. */
+  get isWaiting(): boolean {
+    return this.#isHeld || this.#dialogRules.length > 0 || performance.now() < this.#stayUntil;
+  }
+
+  /** Whether the page still has to take a touch, which it only does on the screen, or an answer to its dialog box. */
+  get #isHeld(): boolean {
+    return this.#touches.size > 0 || this.#dialog !== undefined;
   }
 
   /**
-   * Closes the connection once the page has taken all the touches. Chrome would forget them with it, and the finger
-   * would stay down for the page. Meanwhile, nothing else of this page is followed or kept.
+   * Closes the connection once it waits for nothing any more. Without it, Chrome would forget the touches that the page
+   * has not taken, whose finger would stay down, and nobody would know of a dialog box that is open. A page that was
+   * held back then has "quietMs" to ask something else. Meanwhile, nothing else of it is followed or kept. Another
+   * command can still use the connection, and calls this too once it is done.
    */
-  async leave(): Promise<void> {
-    if (this.isTouched) {
-      for (const domain of ['Page', 'Runtime', 'Log']) this.#client.send(`${domain}.disable`).catch(() => {});
-      this.#entries = [];
-      await Promise.all(this.#touches);
+  leave(quietMs: number): Promise<void> {
+    this.#leaving ??= this.#leaveOnceQuiet(quietMs);
+    return this.#leaving;
+  }
+
+  async #leaveOnceQuiet(quietMs: number): Promise<void> {
+    const { signal } = this.#disconnected;
+    for (const domain of ['Runtime', 'Log']) this.#client.send(`${domain}.disable`).catch(() => {});
+    this.#entries = [];
+    this.#length = 0;
+    while (this.isWaiting && !signal.aborted) {
+      const wasHeld = this.#isHeld;
+      if (wasHeld || this.#dialogRules.length > 0) {
+        await new Promise<void>((resolve) => { this.#onSettled = resolve; });
+      } else {
+        await sleep(this.#stayUntil - performance.now(), undefined, { signal, ref: false }).catch(() => {});
+      }
+      if (wasHeld && !this.#isHeld) this.stay(quietMs);
     }
     await this.close();
   }
@@ -475,10 +595,45 @@ export class PageSession {
 
   #sendTouch(type: string, touchPoints: TouchStep['touchPoints']): Promise<unknown> {
     const answer = this.#client.send('Input.dispatchTouchEvent', { type, touchPoints }, UNTIL_ANSWERED);
-    const forget = () => { this.#touches.delete(taken); };
+    const forget = () => {
+      this.#touches.delete(taken);
+      this.#onSettled();
+    };
     const taken = answer.then(forget, forget);
     this.#touches.add(taken);
     return answer;
+  }
+
+  /**
+   * Waits for the answer to what a finger or the keyboard does. A dialog box that is not answered here would hold it
+   * back, although the page has taken what has opened it.
+   */
+  async #untilTaken(answer: Promise<unknown>): Promise<void> {
+    let stop = () => {};
+    const asked = new Promise<void>((resolve) => {
+      const look = () => { if (this.#dialog) resolve(); };
+      stop = this.#client.on('Page.javascriptDialogOpening', look);
+      look();
+    });
+    await Promise.race([answer, asked]).finally(stop);
+  }
+
+  #answerDialog(): void {
+    const dialog = this.#dialog;
+    const rule = this.#dialogRules.findLast((known) => known.answer);
+    const answer = rule?.answer ?? (this.#isAlone() ? this.#usualAnswer : undefined);
+    if (!dialog || !answer) return;
+    this.#dialog = undefined;
+    const accept = answer === 'accept' || !asksSomething(dialog);
+    this.#noteDialog(dialog, accept ? 'accepted' : 'dismissed');
+    const promptText = accept ? dialog.defaultPrompt : undefined;
+    this.#client.send('Page.handleJavaScriptDialog', { accept, promptText }).catch(() => {});
+    if (rule) rule.onAnswer?.(dialog);
+    else if (!accept) this.#missed ??= dialog;
+  }
+
+  #noteDialog({ type, message, url }: Dialog, state: string): void {
+    this.#note('browser', Date.now(), `${type} dialog ${state}${message && `: ${message}`}`, { url });
   }
 
   async #pause(ms: number, budget: Budget, ended = this.#disconnected.signal): Promise<void> {
@@ -534,23 +689,61 @@ export class PageSession {
       return await this.#send(budget, 'Page.navigate', { url });
     } catch (e) {
       if (!isRefusal(e)) throw e;
-      throw new ToolError('navigation_failed', `Cannot load ${shorten(url)}: ${e.message}`);
+      throw cannotLoad(url, e.message);
     }
   }
 
+  /**
+   * Loads the page again once it is at the given anchor. Gives the loader of its new document, or nothing when the page
+   * was only left, for its address to be loaded like any other.
+   */
+  async #reload(
+    url: string,
+    frameId: string,
+    frames: Frames,
+    budget: Budget,
+  ): Promise<string | undefined> {
+    const { signal } = budget;
+    if ((await this.#mainFrame(budget)).loaderId !== this.#loaded) {
+      // It can be the answer to a form, which a reload would send a second time without a word.
+      const { loaderId: blank = '' } = await this.#go('about:blank', budget);
+      await withTimeout(frames.load(blank), budget.left, budget.step, signal);
+      return undefined;
+    }
+    const limit = Math.min(ANCHOR_LIMIT_MS, budget.left / 2);
+    await withTimeout(frames.anchor(url, frameId), limit, budget.step, signal).catch((e: unknown) => {
+      // The page may refuse to move there, and no event tells it.
+      if (!isTimeout(e)) throw e;
+    });
+    const reloading = Promise.all([frames.nextDocument(frameId), this.#sendOnceActive(budget, 'Page.reload')]);
+    const [loaderId] = await withTimeout(reloading, budget.left, budget.step, signal);
+    return loaderId;
+  }
+
   /** To be started before the navigation: its events may come before the reply to Page.navigate, or after. */
-  #watchFrames() {
+  #watchFrames(): Frames {
     const addresses = new Map<string, string>();
+    /** The document that each frame has got last. */
+    const loaders = new Map<string, string>();
     const events: string[] = [];
     let onEvent = () => {};
     const record = (event: string) => {
       events.push(event);
       onEvent();
     };
-    const noteAddress = (frame: Frame) => { addresses.set(frame.id, addressOf(frame)); };
+    const until = <T>(found: () => T | undefined) => new Promise<T>((resolve, reject) => {
+      onEvent = () => {
+        const value = found();
+        if (value !== undefined) resolve(value);
+      };
+      onEvent();
+      // Sending over a closed connection fails with the reason why it ended.
+      this.#client.closed.then(() => this.#client.send('Page.navigate')).catch(reject);
+    });
     const unsubscribe = [
       this.#client.on('Page.frameNavigated', ({ frame }) => {
-        noteAddress(frame);
+        addresses.set(frame.id, addressOf(frame));
+        loaders.set(frame.id, frame.loaderId);
         record(frame.loaderId);
       }),
       this.#client.on('Page.navigatedWithinDocument', ({ frameId, url }) => {
@@ -561,23 +754,20 @@ export class PageSession {
     ];
 
     return {
-      address: (frameId: string) => addresses.get(frameId),
-      noteAddress,
-      /** Without a loader, the page only goes to one of its anchors, and no load event will come. */
-      arrival: (url: string, frameId: string, loaderId?: string) => new Promise<void>((resolve, reject) => {
-        const anchor = `${frameId} ${URL.canParse(url) ? new URL(url).href : url}`;
-        const hasArrived = () => {
-          // The page may set other addresses before it moves.
-          if (!loaderId) return events.includes(anchor);
-          // The page being left may still fire its own load event, before the new one takes its place.
-          const start = events.indexOf(loaderId);
-          return start >= 0 && events.includes('load', start);
-        };
-        onEvent = () => { if (hasArrived()) resolve(); };
-        onEvent();
-        // Sending over a closed connection fails with the reason why it ended.
-        this.#client.closed.then(() => this.#client.send('Page.navigate')).catch(reject);
+      address: (frameId) => addresses.get(frameId),
+      load: (loaderId) => until(() => {
+        // The page being left may still fire its own load event, before the new one takes its place.
+        const start = events.indexOf(loaderId);
+        return (start >= 0 && events.includes('load', start)) || undefined;
       }),
+      anchor: (url, frameId) => {
+        const event = `${frameId} ${URL.canParse(url) ? new URL(url).href : url}`;
+        return until(() => events.includes(event) || undefined);
+      },
+      nextDocument: (frameId) => {
+        const last = loaders.get(frameId);
+        return until(() => (loaders.get(frameId) === last ? undefined : loaders.get(frameId)));
+      },
       stop: () => { for (const off of unsubscribe) off(); },
     };
   }
@@ -585,7 +775,7 @@ export class PageSession {
   async #waitFor(
     condition: string | true,
     budget: Budget,
-    what = `Waiting for ${condition === true ? 'window.__cdphone.ready' : shorten(condition)}`,
+    what = `Waiting for ${condition === true ? 'window.__cdphone.ready' : excerptOf(condition)}`,
   ): Promise<void> {
     const hook = condition === true;
     budget.step = what;
@@ -597,7 +787,7 @@ export class PageSession {
         // What the expression reads may not exist yet, and the page may still be moving to another address.
         const mayPass = e instanceof ToolError && e.code === 'page_exception' && (!hook || e.retryable);
         if (!mayPass) throw e;
-        budget.step = `${what} (${shorten(e.message)})`;
+        budget.step = `${what} (${excerptOf(e.message)})`;
       }
       await this.#pause(POLL_MS, budget);
     }
@@ -727,8 +917,9 @@ export class PageSession {
     text: string,
     { url, lineNumber }: { url?: string; lineNumber?: number } = {},
   ): void {
-    const entry: ConsoleEntry = { seq: ++this.#lastSeq, ts, kind, text: cut(text) };
-    if (url) entry.url = cut(url);
+    // Chrome gives the address of the page with each message, and in each stack.
+    const entry: ConsoleEntry = { seq: ++this.#lastSeq, ts, kind, text: kept(text) };
+    if (url) entry.url = kept(url);
     if (lineNumber !== undefined) entry.line = lineNumber + 1;
     this.#entries.push(entry);
     this.#length += lengthOf(entry);
@@ -767,10 +958,12 @@ function lengthOf({ text, url = '' }: ConsoleEntry): number {
   return text.length + url.length;
 }
 
-function cut(text: string): string {
-  if (text.length <= TEXT_LENGTH) return text;
+/** What is kept of a text of the page: not more than a console can hold, and no login. */
+function kept(text: string): string {
+  if (text.length <= TEXT_LENGTH) return withoutLogins(text);
+  const beginning = withoutLogins(text.slice(0, TEXT_LENGTH), { isCut: true });
   // A copy, as the beginning of a text otherwise keeps all of it in memory.
-  const start = Buffer.from(text.slice(0, TEXT_LENGTH), 'utf16le').toString('utf16le');
+  const start = Buffer.from(beginning, 'utf16le').toString('utf16le');
   return `${start}... (cut by cdphone, ${text.length} characters in all)`;
 }
 
@@ -815,6 +1008,13 @@ function between(start: number, end: number, progress: number): number {
   return start + (end - start) * progress;
 }
 
+function cannotLoad(url: string, reason: string): ToolError {
+  // With "http://name:12#34@example.com", the browser looks for the site "name".
+  const place = addressForMessage(url, { isWrong: /ERR_(?:NAME|DNS|INTERNET)_/.test(reason) });
+  const hint = place.startsWith('...') ? `${hintFor('navigation_failed')} ${ENCODE_LOGIN}` : undefined;
+  return new ToolError('navigation_failed', `Cannot load ${place}: ${reason}`, { hint });
+}
+
 /** True when Chrome answered with an error, as opposed to a lost connection or a lack of time. */
 function isRefusal(e: unknown): e is ToolError {
   return e instanceof ToolError && e.code === 'internal';
@@ -839,7 +1039,7 @@ function notSerializable(result: RemoteObject, cause?: string): ToolError {
   const isBytes = result.subtype === 'arraybuffer' || result.subtype === 'dataview';
   return new ToolError(
     'page_exception',
-    `The expression gave ${shorten(describe(result))}, which cannot be sent as JSON${cause ? `: ${cause}` : ''}`,
+    `The expression gave ${excerptOf(describe(result))}, which cannot be sent as JSON${cause ? `: ${cause}` : ''}`,
     {
       hint: isBytes
         ? 'Return the bytes as an array: Array.from(new Uint8Array(buffer)). For a DataView, the buffer is view.buffer.'
@@ -849,19 +1049,19 @@ function notSerializable(result: RemoteObject, cause?: string): ToolError {
 }
 
 function tooLong(result: RemoteObject): ToolError {
-  const message = `The expression gave ${shorten(describe(result))}, which is too long to copy`;
+  const message = `The expression gave ${excerptOf(describe(result))}, which is too long to copy`;
   return new ToolError('page_exception', message, { hint: LESS_DATA });
 }
 
 function pageException(details: ExceptionDetails): ToolError {
-  const text = cut(exceptionText(details));
+  const text = kept(exceptionText(details));
   const { url, lineNumber } = exceptionPlace(details);
   // Not \s, which also stands for a line break: a text full of them would then take minutes.
   const [message = text] = text.split(/\n[ \t]+at /);
   // In REPL mode, nothing tells where a value that is not an Error was thrown.
   const hasPlace = details.stackTrace || details.exception?.subtype === 'error';
   return new ToolError('page_exception', message, {
-    details: { text, ...(hasPlace && { line: lineNumber + 1 }), ...(url && { url }) },
+    details: { text, ...(hasPlace && { line: lineNumber + 1 }), ...(url && { url: withoutLogins(url) }) },
   });
 }
 
@@ -925,8 +1125,4 @@ function describe(object: RemoteObject): string {
     return `${className === 'Object' ? '' : `${description} `}{${items.join(', ')}}`;
   }
   return unserializableValue ?? description ?? (type === 'undefined' ? type : String(value));
-}
-
-function shorten(text: string): string {
-  return text.length > 200 ? `${text.slice(0, 200)}...` : text;
 }

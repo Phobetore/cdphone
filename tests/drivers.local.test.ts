@@ -67,6 +67,7 @@ test('scan lists local:default with a Chrome version, ready', async (t) => {
     driver: 'local',
     serial: 'local',
     browser: { slug: 'default', name: target?.browser.name, version: target?.browser.version },
+    headless: true,
     capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'synthetic' },
   });
 });

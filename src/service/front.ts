@@ -4,7 +4,7 @@ import { Budget } from '../core/budget.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { absenceOf, isOnScreen, notShown, showApp, type AppState } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
-import type { Limits, PageSession } from '../pages/page-session.js';
+import type { DialogRule, Limits, PageSession } from '../pages/page-session.js';
 import { watchFront } from './tabs.js';
 
 /** How long a page can take to say whether it is shown. */
@@ -39,6 +39,12 @@ export interface UseOptions {
   mustBeShown?: boolean;
   /** Called when the page has taken the place of a tab of somebody else. */
   onHide?: () => void;
+  /** How to answer the dialog boxes of the page during the work. Without it, they are for whoever sees them. */
+  dialogs?: DialogRule;
+  /** Whether the page can ask something because of the work, even a moment after it. */
+  canAskLater?: boolean;
+  /** Whether the work asks nothing of the page, and can be done while a dialog box holds it back. */
+  canBeHeld?: boolean;
 }
 
 interface ShowOptions extends UseOptions {

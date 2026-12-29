@@ -48,10 +48,7 @@ export async function openOwnTab(
     };
     try {
       const { targetId } = await withTimeout(opening, budget.left, budget.step);
-      // As a guest: it has nothing to show.
-      const page = await PageSession.attach(socketAt(base, `page/${targetId}`), {
-        isGuest: true, timeoutMs: budget.left,
-      });
+      const page = await PageSession.attach(socketAt(base, `page/${targetId}`), { timeoutMs: budget.left });
       return {
         evaluate: async (expression, limitMs) => (await page.evaluate(expression, { timeoutMs: limitMs })).value,
         navigate: async (url, limitMs) => { await page.navigate(url, { timeoutMs: limitMs }); },

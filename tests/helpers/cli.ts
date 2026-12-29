@@ -50,7 +50,9 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
     local,
   }));
 
-  const options = () => ({ cwd: dir, env: { ...process.env, CDPHONE_HOME: home, CDPHONE_ADB: 'no-adb-here' } });
+  // Neither the phones nor the choices of whoever runs the tests.
+  const chosen = { CDPHONE_HOME: home, CDPHONE_ADB: 'no-adb-here', CDPHONE_TARGET: undefined };
+  const options = () => ({ cwd: dir, env: { ...process.env, ...chosen } });
   const start = (...args: string[]) => (
     spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', 'pipe', 'pipe'] })
   );

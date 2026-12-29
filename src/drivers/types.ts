@@ -17,7 +17,8 @@ export interface DeviceStatus {
   /** The browsers installed on a phone that cdphone does not drive yet, if there are any. */
   otherBrowsers?: string[];
   /**
-   * Set when the state is "unavailable", and on a computer that is ready when only some of its browsers could start.
+   * Set when the state is "unavailable", on a phone where there is no browser to open, and on a computer that is ready
+   * when only some of its browsers could start.
    */
   error?: ErrorBody;
 }
@@ -27,6 +28,8 @@ export interface TargetDescriptor {
   driver: 'local' | 'android';
   serial: string;
   browser: { slug: string; name: string; version: string; package?: string };
+  /** Set when it has no window: nobody can see its pages, nor answer them. */
+  headless?: true;
   capabilities: Capabilities;
 }
 
@@ -44,8 +47,11 @@ export interface TargetHandle {
    * the user does not turn it off. To be called before each use. With "isForced", does it in any case.
    */
   wake(isForced?: boolean): Promise<void>;
-  /** Presses a key of the device itself, this many times. Absent when the browser runs on this computer. */
-  pressKey?(key: AndroidKey, times: number): Promise<void>;
+  /**
+   * Presses a key of the device itself. "back" can close the browser: what comes behind it does not get the next one.
+   * Absent when the browser runs on this computer.
+   */
+  pressKey?(key: AndroidKey): Promise<void>;
   /** Whether the screen is locked or off at this moment. It then cannot be captured, and neither can the page. */
   isLocked(): Promise<boolean>;
   /**

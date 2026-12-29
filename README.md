@@ -21,16 +21,27 @@ phone.
 
 ## Install
 
-You need [Node.js](https://nodejs.org) 22 or later, and
-[adb](https://developer.android.com/tools/releases/platform-tools), on Windows, macOS or Linux:
+You need [Node.js](https://nodejs.org) 22 or later, on Windows, macOS or Linux:
 
 ```sh
 npm install -g cdphone
 ```
 
-Then connect a phone with [USB debugging](https://developer.android.com/studio/debug/dev-options) turned on, and run
-`cdphone doctor`, which says what is missing. cdphone drives Chrome, Brave, Samsung Internet, Edge and other browsers
-made from Chromium, and the WebViews that their application allows to debug.
+Or write `npx cdphone` in place of `cdphone`, to try it without installing it. To reach a phone, it also needs
+[adb](https://developer.android.com/tools/releases/platform-tools), which one of these commands installs:
+
+```sh
+winget install Google.PlatformTools     # Windows
+brew install android-platform-tools     # macOS
+sudo apt install adb                    # Debian and Ubuntu
+```
+
+Then open a new terminal, connect a phone with [USB debugging](docs/phone.md) turned on, and run `cdphone doctor`, which
+says what is missing.
+
+cdphone drives Chrome, Brave, Samsung Internet, Edge and other browsers made from Chromium, and the WebViews that their
+application allows to debug. It sends nothing to anyone: it only talks to your phone and to the browser of your
+computer. On the phone, it changes one setting, so that the screen stays on, and `cdphone down` gives it back.
 
 No phone at hand? `cdphone open https://example.com -t local` uses a browser of your computer, without adb. The other
 commands about a page take `-t local` too.
@@ -48,23 +59,15 @@ cdphone info                              # phone, browser, graphics chip, WebGL
 cdphone down                              # stop, and let the screen of the phone turn off again
 ```
 
-Each browser also gets a port of your computer, for any tool that speaks the Chrome DevTools Protocol. The ports are
-open while cdphone runs, so run `cdphone up` first. `cdphone devices` shows which one is that of your phone, usually
-9222:
-
-```js
-const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222', defaultViewport: null });
-const browser = await chromium.connectOverCDP('http://127.0.0.1:9222'); // Playwright
-```
-
-> [!WARNING]
-> On a phone, such a script reaches every tab and every site where you are signed in, not only its own page. Read
-> [how to keep them safe](docs/scripting.md#keep-your-own-tabs-and-sessions-safe) first.
+Each browser also gets a port of your computer, for Puppeteer, Playwright and any other tool that speaks the Chrome
+DevTools Protocol. Such a script reaches all the tabs of the phone and every site where you are signed in: see
+[how to connect one](docs/scripting.md#puppeteer-playwright-and-others), and how to keep them safe.
 
 ## Documentation
 
 - [Commands](docs/commands.md): every option, result and exit code
 - [Scripts](docs/scripting.md): Node.js, shell, Puppeteer, Playwright
+- [Prepare a phone](docs/phone.md): USB debugging, and what cdphone changes there
 - [Configuration](docs/configuration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) and [security](SECURITY.md)

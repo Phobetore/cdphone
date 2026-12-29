@@ -29,7 +29,7 @@ async function tabsOfUser(t: TestContext, { isLastHidden = false } = {}) {
   }
   for (const id of ids) {
     const { webSocketDebuggerUrl } = (await listTabs(base)).find((tab) => tab.id === id)!;
-    const session = await PageSession.attach(webSocketDebuggerUrl, { isGuest: true, timeoutMs });
+    const session = await PageSession.attach(webSocketDebuggerUrl, { timeoutMs });
     cleanUp(t, () => session.close());
     sessions.push(session);
   }

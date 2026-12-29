@@ -52,6 +52,7 @@ test('an element is found by its selector, scrolled into view, and its centre is
   const { find, tap, valueOf } = opened;
   assert.deepEqual(await find({ selector: '#first' }), {
     x: 50, y: 20, hit: { tag: 'button', text: 'First', selector: '#first' }, field: 'no-text', isDisabled: false,
+    isZoomable: false,
   });
   assert.equal(await valueOf('scrollY'), 0);
   for (const id of ['first', 'last', 'deep', 'fixed']) assert.deepEqual(await tap({ selector: `#${id}` }), [id]);
@@ -345,7 +346,8 @@ test('what is disabled is told, even by its label', async (t) => {
   for (const [selector, isDisabled] of [['#pay', true], ['#aria', true], ['#label', true], ['#on', false]] as const) {
     const place = await find({ selector });
     assert.equal(place.isDisabled, isDisabled, selector);
-    assert.deepEqual(await hitAt(page, place.x, place.y, { timeoutMs }), { hit: place.hit, isDisabled });
+    const { hit } = place;
+    assert.deepEqual(await hitAt(page, place.x, place.y, { timeoutMs }), { hit, isDisabled, isZoomable: false });
   }
 });
 
@@ -401,6 +403,31 @@ test('hitAt names the control under a point, not what was typed in it, and nothi
   const { text } = (await at(3, 165))!;
   assert.ok(text.length <= 80 && text.startsWith('word word') && text.endsWith('...'), text);
   for (const [x, y] of [[-1, 5], [5, 9000]] as const) assert.equal(await at(x, y), null);
+});
+
+test('what a field holds is never given, whatever the field and however it was filled in', async (t) => {
+  const types = ['text', 'password', 'search', 'email', 'url', 'tel', 'number', 'date', 'color', 'range', 'file'];
+  const opened = await pageWith(t, `<style>* { margin: 0; padding: 0; border: 0; box-sizing: border-box }
+      body > * { display: block; width: 200px; height: 20px; overflow: hidden }</style>
+    ${types.map((type) => `<input type="${type}">`).join('')}<textarea></textarea>
+    <select><option>hunter2</option></select><div contenteditable></div><div contenteditable><p>hunter2</p></div>
+    <label>Note <textarea>hunter2</textarea></label><div>Bio <span contenteditable>hunter2</span></div>
+    <x-field></x-field><script>
+      document.querySelector('x-field').attachShadow({ mode: 'open' }).innerHTML = '<textarea>hunter2</textarea>';
+      for (const el of document.querySelectorAll('input, body > textarea, [contenteditable]:empty')) {
+        const values = { email: 'hunter2@h', url: 'http://hunter2/', number: '42', range: '42', date: '2042-02-02' };
+        if (el.type !== 'file') el['value' in el ? 'value' : 'innerText'] = values[el.type] ?? 'hunter2';
+      }
+    </script>`);
+  if (!opened) return;
+  const count = await opened.valueOf('document.querySelectorAll("body > :not(style, script)").length') as number;
+  assert.equal(count, types.length + 7);
+  for (let i = 0; i < count; i++) {
+    for (const x of [5, 100]) {
+      const { hit } = await hitAt(opened.page, x, i * 20 + 10, { timeoutMs });
+      assert.doesNotMatch(JSON.stringify(hit ?? assert.fail(`nothing at ${i}`)), /hunter|42/, `at ${i}`);
+    }
+  }
 });
 
 test('hitAt gives nothing at all for a page that does not say, and nameOf is short', async (t) => {

@@ -3,19 +3,28 @@ import { shellArgument } from '../../core/shell.js';
 import { isWebView } from '../../drivers/names.js';
 import type { DeviceStatus } from '../../drivers/types.js';
 import type { ListedTarget } from '../../service/registry.js';
+import { CHOOSE_PHONE } from '../../service/selector.js';
 import type { ServiceStatus } from '../../service/server.js';
 import { advice, paragraph, suggestion } from '../ui/layout.js';
 import type { Style } from '../ui/style.js';
 import { alignColumns } from '../ui/table.js';
 import { cutMiddle, onOneLine, widthOf } from '../ui/text.js';
 
-interface Found { devices: DeviceStatus[]; targets: ListedTarget[]; drivers?: ServiceStatus['drivers'] }
+interface Found {
+  devices: DeviceStatus[];
+  targets: ListedTarget[];
+  drivers?: ServiceStatus['drivers'];
+  /** What the commands use without -t, when the user has chosen it, and why none can use it, if so. */
+  usual?: string;
+  usualProblem?: string;
+}
 
 /** Below a browser, "side" links it to the next one. */
 interface Row { name: string; selector: string; port: number | string; side?: string }
 
 /** The devices, each with its browsers and what to give to -t. */
-export function deviceLines({ devices: found, targets, drivers }: Found, style: Style): string[] {
+export function deviceLines(all: Found, style: Style): string[] {
+  const { devices: found, targets, drivers } = all;
   const { columns, dim, signs } = style;
   // The phones first: this computer is always there.
   const devices = [...found].sort((a, b) => Number(a.driver === 'local') - Number(b.driver === 'local'));
@@ -34,7 +43,7 @@ export function deviceLines({ devices: found, targets, drivers }: Found, style: 
   if (text.length === 0) {
     return paragraph('The service was started without the phones and without this computer.', columns, 2).map(dim);
   }
-  const next = nextStep(targets, devices, style);
+  const next = nextStep({ ...all, devices }, style);
   return next.length > 0 ? [...text, '', ...next] : text;
 }
 
@@ -100,17 +109,28 @@ function layOut(rows: Row[], { columns, dim }: Style): string[][] {
 
 const joined = (...cells: string[]) => cells.filter(Boolean).join('  ');
 
-const isOnPhone = ({ driver }: ListedTarget) => driver !== 'local';
+const isOnPhone = ({ driver }: { driver: string }) => driver !== 'local';
+
+/** Whether a command has to be told which phone to use, even if a single one is ready. */
+const areSeveral = (devices: DeviceStatus[]) => (
+  devices.filter((device) => isOnPhone(device) && device.serial !== device.driver).length > 1
+);
 
 /** What to type now, or what a command does without -t. */
-function nextStep(targets: ListedTarget[], devices: DeviceStatus[], style: Style): string[] {
+function nextStep({ targets, devices, usual, usualProblem }: Found, style: Style): string[] {
   const { columns, dim } = style;
+  if (usual !== undefined) {
+    const place = `${onOneLine(usual)}, which CDPHONE_TARGET or cdphone.config.json names`;
+    const text = usualProblem === undefined ? `Without -t, the commands go to ${place}.`
+      : `Without -t, the commands look for ${place}, and fail. ${onOneLine(usualProblem)}`;
+    return paragraph(text, columns, 2).map(dim);
+  }
   const onPhones = targets.filter(isOnPhone);
   const [target] = onPhones;
   if (target) {
-    const text = onPhones.length === 1
-      ? `Without -t, the commands go to ${placeOf(target, devices)}.`
-      : 'Several browsers are ready on phones: choose one with -t in each command.';
+    const text = areSeveral(devices) ? `Several phones are connected: ${CHOOSE_PHONE}.`
+      : onPhones.length > 1 ? `Several browsers are ready on the phone: ${CHOOSE_PHONE}.`
+        : `Without -t, the commands go to ${placeOf(target, devices)}.`;
     return paragraph(text, columns, 2).map(dim);
   }
   const selector = neededSelector(targets, devices);
@@ -120,15 +140,17 @@ function nextStep(targets: ListedTarget[], devices: DeviceStatus[], style: Style
 }
 
 /** Whether "open" would open a browser there. */
-const canOpenBrowser = ({ driver, state }: DeviceStatus) => driver !== 'local' && state === 'no_browser';
+const canOpenBrowser = ({ driver, state, error }: DeviceStatus) => (
+  driver !== 'local' && state === 'no_browser' && !error
+);
 
 /** What to give to -t for a command to know where to go. Undefined when it knows without it, or has nowhere to go. */
 export function neededSelector(targets: ListedTarget[], devices: DeviceStatus[]): string | undefined {
   const onPhones = targets.filter(isOnPhone);
-  const [closed, ...others] = onPhones.length > 0 ? [] : devices.filter(canOpenBrowser);
-  if (closed) return others.length > 0 ? onOneLine(closed.serial) : undefined;
+  const [closed] = onPhones.length > 0 ? [] : devices.filter(canOpenBrowser);
+  if (closed) return areSeveral(devices) ? onOneLine(closed.serial) : undefined;
   const [target] = onPhones.length > 0 ? onPhones : targets;
-  if (!target || onPhones.length === 1) return undefined;
+  if (!target || (onPhones.length === 1 && !areSeveral(devices))) return undefined;
   return selectorOf(target, targets, devices.find(({ serial }) => serial === target.serial));
 }
 

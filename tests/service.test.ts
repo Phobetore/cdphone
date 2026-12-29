@@ -233,7 +233,7 @@ test('open gives the HTTP status of the page, and does not count as a user gestu
   assert.deepEqual(await call('open', { target, url: `${site}/none` }), { url: `${site}/none`, status: 404 });
   assert.deepEqual(await call('open', { target, url: 'about:blank' }), { url: 'about:blank', status: null });
 
-  // Going to an anchor and reading the console leave the page alone, while "eval" counts as a gesture.
+  // Neither does loading it again, nor reading the console, while "eval" counts as a gesture.
   await call('open', { target, url: `${site}/` });
   await call('open', { target, url: `${site}/#top` });
   const { cursor } = await call('console', { target });
@@ -952,7 +952,7 @@ test('a command says that it hides the tab of a script, even when every page bel
 test('currentTab is for the browser of this computer too, where the commands use its tabs without it', async (t) => {
   const running = await localService(t);
   if (!running) return;
-  const { call, target, valueOf } = running;
+  const { call, failure, target, valueOf } = running;
   const { targets: [{ gatewayPort }] } = await call('status');
   const base = `http://127.0.0.1:${gatewayPort}`;
   await replaceFirstTab(base, 'first');
@@ -960,6 +960,14 @@ test('currentTab is for the browser of this computer too, where the commands use
   await openTab(base, 'made by a script');
   const { value } = await call('eval', { target, expression: 'document.title', currentTab: true });
   assert.deepEqual([value, await valueOf('document.title')], ['made by a script', 'first']);
+
+  const busy = 'setTimeout(() => { for (const end = Date.now() + 5000; Date.now() < end;); }); 0';
+  await call('eval', { target, expression: busy, currentTab: true });
+  for (const command of ['eval', 'console']) {
+    const { code, hint } = await failure(command, { target, expression: '1', currentTab: true, timeoutMs: 1000 });
+    assert.equal(code, 'timeout');
+    assert.match(hint, /^A script or a dialog box can be blocking the page: open it again with "cdphone open <url>"\./);
+  }
 });
 
 test('once the opened page is gone, no command touches a tab of the user', async (t) => {
@@ -1907,7 +1915,7 @@ test('the keys of Android need a phone, and back only acts on the page', async (
   const pressed: string[] = [];
   const running = await phoneService(t, { phone: { seen: [chrome], browsers: { [chrome]: () => {} } } });
   if (!running) return;
-  const { call, chrome: { base }, failure, fake, phone } = running;
+  const { call, chrome: { base }, failure, phone } = running;
   phone.onKey = (key) => { if (key !== 'KEYCODE_WAKEUP') pressed.push(key); };
   await openTab(base, 'owner');
   // These two do not need any page.
@@ -1920,12 +1928,21 @@ test('the keys of Android need a phone, and back only acts on the page', async (
   assert.equal(await running.valueOf('document.visibilityState'), 'visible');
   assert.equal((await listTabs(base))[0]?.title, 'opened');
 
+  // The browser closes with the second one, which leaves the others to what was behind it.
+  phone.onKey = (key) => {
+    if (key === 'KEYCODE_BACK' && pressed.push(key) === 6) phone.seen = ['com.example.app'];
+  };
+  const { code, message } = await failure('key', { key: 'back', times: 5, timeoutMs });
+  assert.equal(code, 'browser_not_running');
+  assert.match(message, /^Chrome on SM-S901U (?:did not have .* after the first 2 times|went behind another)/);
+  assert.equal(pressed.length, 6);
+
+  phone.seen = [chrome];
   phone.locked = true;
   for (const key of ['back', 'home-screen']) {
     assert.equal((await failure('key', { key, timeoutMs })).code, 'device_locked', key);
   }
-  assert.equal(pressed.length, 4);
-  assert.equal(fake.received('KEYCODE_BACK').length, 1);
+  assert.equal(pressed.length, 6);
   await closeTabs(base, [own]);
 });
 
@@ -2371,7 +2388,7 @@ test('a driver that cannot stop cleanly is told by shutdown, and the rest still 
   const warnings = [
     'The phone A may keep its screen on. Plug it in.',
     // The usual advice for a timeout is about a command, and would not help here.
-    'The phone B did not answer. Run "cdphone up", then "cdphone down": the next start cleans up what is left.',
+    'The phone B did not answer. Run "cdphone down" again, with the phone connected, to clean up what is left.',
   ];
   // The second one is asked for while the first is still at work.
   const answers = await Promise.all([call('shutdown'), call('shutdown')]);

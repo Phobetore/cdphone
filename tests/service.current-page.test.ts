@@ -7,7 +7,7 @@ import { Budget } from '../src/core/budget.js';
 import { ToolError } from '../src/core/errors.js';
 import type { KnownTab } from '../src/core/state.js';
 import type { TargetHandle } from '../src/drivers/types.js';
-import { openOnDevice } from '../src/gateway/gateway.js';
+import { openOnDevice } from '../src/gateway/opening.js';
 import { PageSession } from '../src/pages/page-session.js';
 import { CurrentPage } from '../src/service/current-page.js';
 import { listTabs, sharedChrome } from './helpers/chrome.js';
@@ -517,8 +517,8 @@ test('after an open that the device had to do, the console has nothing of what i
   };
   const cases: [what: string, from: string | undefined, to: string, expected: string[], loads: number][] = [
     ['a new tab', undefined, `${site}/`, ['at load'], 1],
-    ['the tab that has this address already', `${site}/#inbox`, `${site}/#inbox`, [], 0],
-    ['a tab that only goes to another part of its page', `${site}/#inbox`, `${site}/#sent`, [], 0],
+    ['the tab that has this address already', `${site}/#inbox`, `${site}/#inbox`, ['at load'], 1],
+    ['a tab that only goes to another part of its page', `${site}/#inbox`, `${site}/#sent`, ['at load'], 1],
     // It may still show the page that it is leaving when it is found, so the address is loaded once more.
     ['a tab that goes to another page', `${other}/`, `${site}/`, ['at load'], 2],
   ];

@@ -7,14 +7,14 @@ import { fail, type Envelope } from '../core/envelope.js';
 import { hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
 import { LAST_PORT } from '../core/ports.js';
-import { readState } from '../core/state.js';
-import { version } from '../core/version.js';
+import { addressForMessage, canHoldPassword, ENCODE_LOGIN } from '../core/text.js';
 import type { ConsoleEntry, Gesture, Press } from '../pages/page-session.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
+import { isNewAlias, KNOW_ALIAS } from '../service/selector.js';
 import type { ServiceStatus } from '../service/server.js';
 import type { Flags, Parsed } from './args.js';
 import { readScript, readTypedText } from './input.js';
-import { findOrStart, findRunning, leftOut, startBudget } from './lifecycle.js';
+import { findOrStart, findRunning, leftOut, replaceOldService, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
 import type { Style } from './ui/style.js';
 
@@ -39,7 +39,8 @@ type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
 const ANSWER_MARGIN_MS = 2000;
 const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
-/** The commands that the service of any version knows. */
+/** The commands that the service of any version knows, and the options that the first ones ignore. */
+const NEW_OPTIONS = ['background', 'selector', 'text', 'dialogs'];
 const KNOWN_FROM_START = ['status', 'devices', 'open', 'eval', 'shot', 'console', 'info', 'touch'];
 
 /** What ends the name of a file rather than that of a site, among what somebody can want to open. */
@@ -65,15 +66,17 @@ export async function runOnService(
   argv: string[],
 ): Promise<Envelope<unknown> | undefined> {
   const config = await loadConfig(process.cwd(), {}, out.warn);
-  const budget = startBudget(config, flags.timeoutMs);
   const [first = ''] = positionals;
-  const activity = ACTIVITIES[command] ?? `Opening ${first}`;
-  const ask = connect(command, flags, config, budget, out, activity);
+  const page = command === 'open' ? fileIn(first) : undefined;
+  const activity = ACTIVITIES[command] ?? `Opening ${page ? first : addressForMessage(first)}`;
   out.wait(activity);
-  await checkVersion(command, flags, budget);
+  const limit = startBudget(config, flags.timeoutMs);
+  if (command !== 'status') await checkVersion(command, config, flags, out);
+  // Without --timeout, the time that this can take is not that of the command.
+  const budget = flags.timeoutMs === undefined ? startBudget(config) : limit;
+  const ask = connect(command, flags, config, budget, out, activity);
   switch (command) {
     case 'open': {
-      const page = fileIn(first);
       const [, port] = /^(\d+)(?:[?#]|$)/.exec(first) ?? [];
       if (page && isPort(port)) {
         out.note(`${port} is a file here. For the server on port ${port}, write ":${first}".`);
@@ -112,19 +115,15 @@ export async function runOnService(
 }
 
 /**
- * A service goes on running after an update of cdphone. Refuses what it may not know, and could ignore without a word.
+ * A service goes on running after an update of cdphone. It is replaced, unless it is in use: what it may not know is
+ * then refused, as it could ignore it without a word.
  */
-async function checkVersion(command: string, flags: Flags, budget: Budget): Promise<void> {
-  const { background, selector, text } = flags;
-  if (KNOWN_FROM_START.includes(command) && !background && selector === undefined && text === undefined) return;
-  const state = await readState();
-  if (!state || state.version === version) return;
-  // The file can be that of a service that is gone.
-  const running = await findRunning(budget);
-  if (!running || running.version === version) return;
-  throw new ToolError('bad_usage', `The service that runs is that of another version, cdphone ${running.version}`, {
-    hint: 'Run "cdphone down", then this command again.',
-  });
+async function checkVersion(command: string, config: Config, flags: Flags, out: Output): Promise<void> {
+  const left = await replaceOldService(config, flags, out);
+  if (!left) return;
+  const isKnown = KNOWN_FROM_START.includes(command) && NEW_OPTIONS.every((option) => flags[option] === undefined);
+  if (!isKnown) throw left;
+  out.warn(`${left.message}. ${left.hint}`);
 }
 
 /** Gives the means to send this command to the service, which the first request starts if needed. */
@@ -133,8 +132,9 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
   const usualMs = flags.timeoutMs ?? (command === 'open' ? timeouts.openMs : timeouts.commandMs);
   const send = async <T>(body: object | undefined, timeoutMs: number) => {
     const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
-    const { target, currentTab } = flags;
-    const { note, ...answer } = await callService<T>(command, { ...body, target, currentTab, timeoutMs }, limits);
+    const { target = config.target ?? undefined, currentTab, dialogs } = flags;
+    const request = { ...body, target, currentTab, dialogs, timeoutMs };
+    const { note, ...answer } = await callService<T>(command, request, limits);
     for (const line of note?.split('\n') ?? []) out.note(line);
     if (flags.timeoutMs !== undefined && !answer.ok && answer.error.code === 'timeout') {
       // The service only knows what the previous steps have left of the time. Any other limit is one of its own, which
@@ -143,6 +143,14 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
       answer.error.message = answer.error.message.replace(/\d+ ms$/, (limit) => (
         limit === `${timeoutMs} ms` ? chosen : limit
       ));
+    }
+    if (!answer.ok && answer.error.code === 'target_not_found' && target !== undefined) {
+      const { error } = answer;
+      if (isNewAlias(target, error.message, config)) error.hint = KNOW_ALIAS;
+      if (flags.target === undefined) {
+        error.hint += ` "${target}" comes from ${process.env.CDPHONE_TARGET ? 'CDPHONE_TARGET'
+          : '"target" in cdphone.config.json'}, and -t goes before it.`;
+      }
     }
     return answer;
   };
@@ -270,8 +278,11 @@ function checkAddress(text: string, { style }: Output): string {
   }
   // The usual address of such a server, which rarely has a certificate.
   if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(text)) return `http://${text}`;
+  const hasPassword = canHoldPassword(text);
   if (/^(?:localhost|[\w.-]+:\d+|\d+(?:\.\d+){3})(?:[:/?#]|$)/i.test(text)) {
-    throw new ToolError('bad_usage', `"${text}" is not a complete address`, { hint: `Write "http://${text}".` });
+    throw new ToolError('bad_usage', `"${addressForMessage(text)}" is not a complete address`, {
+      hint: hasPassword ? `Write http:// or https:// before it. ${ENCODE_LOGIN}` : `Write "http://${text}".`,
+    });
   }
   if (isDirectory(text)) {
     throw new ToolError('bad_usage', `${resolve(text)} is a directory`, {
@@ -285,11 +296,11 @@ function checkAddress(text: string, { style }: Output): string {
       hint: `For a site, write "https://${text}". For a file, check its path: ${resolve(text)}`,
     });
   }
-  throw new ToolError('bad_usage', `File not found: ${resolve(text)}`, {
+  throw new ToolError('bad_usage', `File not found: ${resolve(hasPassword ? addressForMessage(text) : text)}`, {
     // The name of a directory can be a number, such as that of a year.
     hint: isPort(port) ? `For the server on port ${port}, write ":${text}". For a file, check its path.`
       : 'Check the path of this file. An address starts with http:// or https://, or is a port of this computer, as in '
-        + '5173 or :5173/admin.',
+        + `5173 or :5173/admin.${hasPassword ? ` ${ENCODE_LOGIN}` : ''}`,
   });
 }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { RequestListener } from 'node:http';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../src/cdp/client.js';
@@ -59,20 +60,79 @@ test('navigate returns the address the page ended on', async (t) => {
   assert.deepEqual(await opened.page.navigate(`${site}/end?a=1#top`, { timeoutMs }), { url: `${site}/end?a=1#top` });
 });
 
-test('navigate to an anchor of the current page does not wait for a load that never comes', async (t) => {
+test('navigate loads the page again when the browser only moves to one of its anchors', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;
   const { page, valueOf } = opened;
-  const site = await serve(t, { '/': '<p id="part">' });
+  let visits = 0;
+  const site = await serve(t, { '/': (_req, res) => {
+    const visit = ++visits;
+    if (visit > 4) res.destroy();
+    else res.setHeader('content-type', 'text/html').end(`<p id="part"><script>console.log(${visit})</script>`);
+  } });
   await page.navigate(`${site}/`, { timeoutMs });
-  await valueOf('window.kept = true');
   // The encoded address only comes from the page, once it has moved.
-  for (const [anchor, encoded] of [['part', 'part'], ['part', 'part'], ['été', '%C3%A9t%C3%A9']]) {
+  for (const [i, [anchor, encoded]] of [['part', 'part'], ['part', 'part'], ['été', '%C3%A9t%C3%A9']].entries()) {
     const url = `${site}/#${encoded}`;
+    await valueOf('window.isOld = true');
     assert.deepEqual(await page.navigate(`${site}/#${anchor}`, { timeoutMs }), { url });
-    assert.equal(await valueOf('location.href'), url);
+    assert.deepEqual(await valueOf('[location.href, self.isOld ?? "new"]'), [url, 'new']);
+    // Only what the new document has said is left.
+    assert.deepEqual(page.console().entries.map(({ text }) => text), [`${i + 2}`]);
   }
-  assert.equal(await valueOf('kept'), true);
+  await assert.rejects(page.navigate(`${site}/#part`, { timeoutMs }), failsWith('navigation_failed', /net::ERR/));
+});
+
+test('navigate never sends a form again, whatever the way to the page that it has given', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  const { page, valueOf } = opened;
+  const methods: string[] = [];
+  const answer: RequestListener = ({ method = '' }, res) => {
+    methods.push(method);
+    res.setHeader('content-type', 'text/html')
+      .end(`<title>${method} ${methods.length}</title><form method="post"><button>Send</button></form>`);
+  };
+  const site = await serve(t, { '/': answer });
+  const go = async (end = '') => {
+    assert.deepEqual(await page.navigate(`${site}/${end}`, { timeoutMs }), { url: `${site}/${end}` });
+    assert.equal(await valueOf('document.title'), `GET ${methods.length}`);
+  };
+  const send = async (action = '') => {
+    await valueOf(`document.forms[0].action = "${action}"; document.forms[0].submit()`);
+    for (const deadline = Date.now() + timeoutMs; ; await sleep(20)) {
+      const title = await valueOf('document.readyState === "complete" && document.title').catch(() => undefined);
+      if (title === `POST ${methods.length}`) return;
+      assert.ok(Date.now() < deadline, 'the form was never answered');
+    }
+  };
+  await go();
+  await send();
+  await go('#top');
+  await send('#form');
+  await go('#form');
+  await send();
+  // The page has moved by itself since, and is still the answer to the form.
+  await valueOf('location.hash = "part"');
+  await go('#part');
+  await go('#part');
+  await send();
+  await go();
+  assert.deepEqual(methods, ['GET', 'POST', 'GET', 'POST', 'GET', 'POST', 'GET', 'GET', 'POST', 'GET']);
+});
+
+test('navigate asks the server for a page that it loads again, even one that the browser could keep', async (t) => {
+  const opened = await openPage(t);
+  if (!opened) return;
+  let visits = 0;
+  const site = await serve(t, { '/': (_req, res) => {
+    const headers = { 'cache-control': 'max-age=600', 'content-type': 'text/html' };
+    res.writeHead(200, headers).end(`<title>${++visits}</title>`);
+  } });
+  for (const visit of ['1', '2', '3']) {
+    await opened.page.navigate(`${site}/#top`, { timeoutMs });
+    assert.equal(await opened.valueOf('document.title'), visit);
+  }
 });
 
 test('navigate to an anchor does not take another address set by the page for its arrival', async (t) => {
@@ -102,17 +162,16 @@ test('navigate to an anchor does not take another address set by the page for it
   assert.equal(await valueOf('location.href'), `${site}/#part`);
 });
 
-test('navigate to an anchor gives the address of the page when the page refuses to move', async (t) => {
+test('navigate to an anchor loads the page again even when it refuses to move, and gives its address', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;
   const { page, valueOf } = opened;
   const site = await serve(t, { '/': '<p id="part">' });
   await page.navigate(`${site}/#top`, { timeoutMs });
-  await valueOf('navigation.addEventListener("navigate", (e) => e.preventDefault()); 0');
-  for (const limit of [timeoutMs, 500]) {
-    const started = Date.now();
-    assert.deepEqual(await page.navigate(`${site}/#part`, { timeoutMs: limit }), { url: `${site}/#top` });
-    assert.ok(Date.now() - started < 5000);
+  for (const limit of [timeoutMs, 3000]) {
+    await valueOf('navigation.addEventListener("navigate", (e) => e.preventDefault()); window.isOld = true');
+    const { url } = await page.navigate(`${site}/#part`, { timeoutMs: limit });
+    assert.deepEqual(await valueOf('[location.href, self.isOld ?? "new"]'), [url, 'new']);
   }
 });
 
@@ -734,17 +793,40 @@ test('evaluate interrupted by a navigation → page_exception that can be retrie
   );
 });
 
-test('JavaScript dialogs are accepted and noted in the console', async (t) => {
+test('dialog boxes are answered by the last rule given, and noted in the console', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;
   const { page, valueOf } = opened;
+  const answered: string[] = [];
+  const onAnswer = ({ type }: { type: string }) => { answered.push(type); };
+  const end = page.answerDialogs({ answer: 'dismiss', onAnswer });
   assert.deepEqual(await page.evaluate('alert("x"); 42', { timeoutMs }), { type: 'number', value: 42 });
+  assert.equal(await valueOf('confirm("sure?")'), false);
+  assert.equal(await valueOf('prompt("name?", "bob")'), null);
+  assert.deepEqual(answered, ['alert', 'confirm', 'prompt']);
+  const endYes = page.answerDialogs({ answer: 'accept' });
   assert.equal(await valueOf('confirm("sure?")'), true);
   assert.equal(await valueOf('prompt("name?", "bob")'), 'bob');
+  endYes();
+  assert.equal(await valueOf('confirm("again?")'), false);
+  end();
+
+  // Without any rule, it waits for whoever sees it. The next rule also answers the one that is open.
+  await valueOf('setTimeout(() => { window.isSure = confirm("really?"); }); 0');
+  const last = () => page.console().entries.at(-1)?.text;
+  while (last() !== 'confirm dialog open: really?') await sleep(20);
+  await assert.rejects(page.evaluate('1', { timeoutMs: 300 }), failsWith('timeout'));
+  page.answerDialogs({ answer: 'dismiss' });
+  assert.equal(await valueOf('isSure'), false);
   assert.deepEqual(page.console().entries.map(({ kind, text }) => [kind, text]), [
     ['browser', 'alert dialog accepted: x'],
+    ['browser', 'confirm dialog dismissed: sure?'],
+    ['browser', 'prompt dialog dismissed: name?'],
     ['browser', 'confirm dialog accepted: sure?'],
     ['browser', 'prompt dialog accepted: name?'],
+    ['browser', 'confirm dialog dismissed: again?'],
+    ['browser', 'confirm dialog open: really?'],
+    ['browser', 'confirm dialog dismissed: really?'],
   ]);
 
   // Chrome only asks before leaving a page that the user has interacted with.

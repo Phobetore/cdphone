@@ -99,11 +99,15 @@ const OPTIONS: Record<KnownOption, Meaning> = {
   target: [
     '-t, --target <browser>',
     'The browser to use, as "cdphone devices" names it, or a part of the name of its phone. local is this computer. '
-      + 'Not needed when a single browser is ready on the phones.',
+      + 'Not needed when a single phone is connected, with a single browser ready.',
   ],
   'current-tab': [
     '--current-tab',
     'Use the tab that the browser shows now, even one of yours, and not that of "cdphone open".',
+  ],
+  dialogs: [
+    '--dialogs accept|dismiss',
+    'What to answer to the questions of the page: yes with accept, no by default.',
   ],
   serve: ['--serve <dir>', 'A directory whose files the browsers can load, from http://localhost:4780/ by default.'],
   foreground: ['--foreground', 'Keep the service in this terminal, until Ctrl+C.'],

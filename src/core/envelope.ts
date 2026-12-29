@@ -1,4 +1,5 @@
 import { toToolError, type ErrorBody } from './errors.js';
+import { withoutLogins } from './text.js';
 
 interface Common {
   target?: string;
@@ -18,7 +19,10 @@ export function ok<T>(data: T, meta: Meta): Ok<T> {
 }
 
 export function fail(e: unknown, meta: Meta): Fail {
-  return { ok: false, ...common(meta), error: toToolError(e).toBody() };
+  const error = toToolError(e).toBody();
+  // The address that somebody has typed is in many of them, and people share what goes wrong.
+  const [message, hint] = [withoutLogins(error.message), withoutLogins(error.hint)];
+  return { ok: false, ...common(meta), error: { ...error, message, hint } };
 }
 
 function common({ target, startedAt, note }: Meta): Common {

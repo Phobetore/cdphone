@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer } from 'ws';
+import { connectToBrowser } from '../../src/cdp/browser.js';
 import { MAX_PAYLOAD } from '../../src/cdp/client.js';
 import { getVersion, listTargets, newTarget } from '../../src/cdp/http.js';
 import { cleanUp } from './cleanup.js';
@@ -15,14 +16,14 @@ import { tempDir } from './system.js';
 /** A DevTools endpoint that behaves as told with each connection. Returns its port. */
 export async function fakeBrowser(
   t: Parameters<typeof cleanUp>[0],
-  onConnection: (socket: WebSocket) => void,
+  onConnection: (socket: WebSocket, path: string) => void,
 ): Promise<number> {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0, maxPayload: MAX_PAYLOAD });
   cleanUp(t, () => {
     server.close();
     for (const client of server.clients) client.terminate();
   });
-  server.on('connection', onConnection);
+  server.on('connection', (socket, { url = '' }) => onConnection(socket, url));
   await new Promise((resolve) => server.once('listening', resolve));
   return (server.address() as AddressInfo).port;
 }
@@ -56,8 +57,9 @@ export async function fakeOrphan(
  * A real browser that behaves like Chrome for Android in what matters to the tabs. It gives these ones, in the order of
  * their opening, a number for an id. It opens a tab only through a connection to the browser itself, always in front,
  * and after "opensAfterMs". With "refuses", it opens none, with "isMute", the new one never answers, and with
- * "listsOnce", the list of the tabs is only given once. With "hasSpare", this list starts with the empty page that it
- * keeps ready. With "createsAfterMs", it also opens a tab by HTTP, after this time.
+ * "listsOnce", the list of the tabs is only given once. With "hasSpare", it keeps a page of its own, which has no
+ * address and answers nothing, and tells of it like of the others. With "createsAfterMs", it also opens a tab by HTTP,
+ * after this time.
  */
 export async function browserOfPhone(
   t: TestContext,
@@ -69,7 +71,20 @@ export async function browserOfPhone(
   } = {},
 ) {
   const timeoutMs = 30_000;
-  const spareId = '4F2C6A0B9D3E4C1A8B7F5E6D2C1B0A99';
+  const spareId = '517';
+  const spare = {
+    targetId: spareId, type: 'page', title: '', url: '', attached: false,
+    // Playwright leaves out the pages that have none.
+    browserContextId: hasSpare ? await defaultContextOf(base) : undefined,
+  };
+  /** What the page kept ready was asked, and has not answered. */
+  let unanswered: (() => void)[] = [];
+  let isSpareMute = true;
+  const askSpare = (client: WebSocket, { id, sessionId }: { id: number; sessionId?: string }) => {
+    const answer = () => client.send(JSON.stringify({ id, result: {}, sessionId }));
+    if (isSpareMute) unanswered.push(answer);
+    else answer();
+  };
   /** The tabs opened through it. */
   const opened: string[] = [];
   /** The requests that change something, such as "activate 1", and the connections to the page kept ready. */
@@ -86,8 +101,8 @@ export async function browserOfPhone(
       const { port } = server.address() as AddressInfo;
       const listed = (await listTargets(base, timeoutMs)).filter((tab) => [...tabs, ...opened].includes(tab.id));
       const webSocketDebuggerUrl = `ws://127.0.0.1:${port}/devtools/page/${spareId}`;
-      const spare = { id: spareId, type: 'page', title: '', url: '', webSocketDebuggerUrl };
-      res.end(JSON.stringify([...(hasSpare ? [spare] : []), ...listed.map((tab) => {
+      const listedSpare = { id: spareId, type: 'page', title: '', url: spare.url, webSocketDebuggerUrl };
+      res.end(JSON.stringify([...(hasSpare ? [listedSpare] : []), ...listed.map((tab) => {
         const i = tabs.indexOf(tab.id);
         return i < 0 ? tab : { ...tab, id: `${i + 1}` };
       })]));
@@ -107,8 +122,12 @@ export async function browserOfPhone(
   const webSockets = new WebSocketServer({ server });
   webSockets.on('connection', async (client, { url = '' }) => {
     const isPage = url.startsWith('/devtools/page/');
-    if (url.endsWith(spareId)) asked.push('attach spare');
     if (isPage && isMute) return;
+    if (url.endsWith(spareId)) {
+      asked.push('attach spare');
+      client.on('message', (data) => askSpare(client, JSON.parse(String(data)) as { id: number }));
+      return;
+    }
     client.pause();
     const { webSocketDebuggerUrl } = await getVersion(base, timeoutMs);
     const upstream = new WebSocket(isPage ? `${base.replace('http', 'ws')}${url}` : webSocketDebuggerUrl!);
@@ -117,12 +136,27 @@ export async function browserOfPhone(
     upstream.on('error', () => client.terminate());
     upstream.on('open', () => client.resume());
     upstream.on('message', (data) => {
-      const { result } = JSON.parse(String(data)) as { result?: { targetId?: string } };
-      if (result?.targetId) opened.push(result.targetId);
-      client.send(String(data));
+      const answer = JSON.parse(String(data)) as { result?: { targetId?: string; targetInfos?: object[] } };
+      const { targetId, targetInfos } = answer.result ?? {};
+      if (targetId) opened.push(targetId);
+      if (hasSpare) targetInfos?.push(spare);
+      client.send(JSON.stringify(answer));
     });
     client.on('message', async (data) => {
-      const message = JSON.parse(String(data)) as { id: number; method: string; params: { url: string } };
+      const message = JSON.parse(String(data)) as {
+        id: number; method: string; params: { url: string }; sessionId?: string;
+      };
+      if (message.sessionId === spareId) {
+        askSpare(client, message);
+        return;
+      }
+      const tell = (method: string, more = {}) => {
+        client.send(JSON.stringify({ method, params: { targetInfo: spare, ...more } }));
+      };
+      if (hasSpare && message.method === 'Target.setDiscoverTargets') tell('Target.targetCreated');
+      if (hasSpare && message.method === 'Target.setAutoAttach' && !message.sessionId && !isPage) {
+        tell('Target.attachedToTarget', { sessionId: spareId, waitingForDebugger: false });
+      }
       if (message.method === 'Target.createTarget') {
         if (refuses) {
           client.send(JSON.stringify({ id: message.id, error: { code: -32000, message: 'Could not create a Tab' } }));
@@ -140,5 +174,32 @@ export async function browserOfPhone(
     server.close();
     server.closeAllConnections();
   });
-  return { port: (server.address() as AddressInfo).port, opened, asked };
+  return {
+    port: (server.address() as AddressInfo).port,
+    opened,
+    asked,
+    /** Makes the page kept ready answer what it was asked, and what it will be. */
+    wakeSpare: () => {
+      isSpareMute = false;
+      for (const answer of unanswered.splice(0)) answer();
+    },
+    /** Gives an address to this page, which goes on without answering. */
+    sendSpareTo: (url: string) => {
+      spare.url = url;
+      const message = { method: 'Target.targetInfoChanged', params: { targetInfo: spare } };
+      for (const client of webSockets.clients) client.send(JSON.stringify(message));
+    },
+  };
+}
+
+/** What the tabs of the user have in common, for a client of the browser. */
+async function defaultContextOf(base: string): Promise<string | undefined> {
+  const browser = await connectToBrowser(base, 30_000);
+  try {
+    type Infos = { targetInfos: { type: string; browserContextId?: string }[] };
+    const { targetInfos } = await browser.send<Infos>('Target.getTargets');
+    return targetInfos.find(({ type }) => type === 'page')?.browserContextId;
+  } finally {
+    await browser.close();
+  }
 }

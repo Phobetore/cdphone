@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, type Exec } from '../src/adb/adb.js';
 import { quoteForDeviceShell } from '../src/adb/parse.js';
 import { listTargets } from '../src/cdp/http.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
-import { createAndroidDriver } from '../src/drivers/android.js';
+import { createAndroidDriver, giveBackPhones, onlyInFront } from '../src/drivers/android.js';
 import { nameBehind } from '../src/drivers/sockets.js';
 import type { Driver } from '../src/drivers/types.js';
 import { sharedChrome } from './helpers/chrome.js';
@@ -14,6 +15,8 @@ import { adbFixture, FakeAdb, fakeAdbServer, slowAdb, type FakePhone } from './h
 import { serve } from './helpers/page.js';
 
 const SERIAL = 'R5CT1234';
+/** Windows often has none. */
+const hasShell = spawnSync('sh', ['-c', 'echo ok | grep ok']).status === 0;
 const WIFI = '192.168.1.20:5555';
 const CHROME = 'chrome_devtools_remote';
 const DUMPSYS = 'dumpsys window';
@@ -31,25 +34,33 @@ function setUp(
 ) {
   const fake = new FakeAdb(phones);
   const clock = { ms: 0 };
-  const store = { saved: opts.saved ?? {}, forwards: opts.forwards ?? {}, reverses: opts.reverses ?? {} };
-  const newDriver = (exec = fake.exec, adb = new Adb(exec, 5000)) => createAndroidDriver({
-    adb,
-    reversePorts: opts.reversePorts ?? [4780],
+  const store = {
+    saved: opts.saved ?? {}, names: {} as Saved, forwards: opts.forwards ?? {}, reverses: opts.reverses ?? {},
+  };
+  const records = {
     savedSettings: {
       read: async () => ({ ...store.saved }),
-      write: async (values) => { store.saved = values; },
+      write: async (values: Saved) => { store.saved = values; },
+    },
+    savedNames: {
+      read: async () => ({ ...store.names }),
+      write: async (names: Saved) => { store.names = names; },
     },
     savedForwards: {
       read: async () => ({ ...store.forwards }),
-      write: async (ports) => { store.forwards = ports; },
+      write: async (ports: Record<string, number>) => { store.forwards = ports; },
     },
     savedReverses: {
       read: async () => ({ ...store.reverses }),
-      write: async (ports) => { store.reverses = ports; },
+      write: async (ports: Record<string, number>) => { store.reverses = ports; },
     },
-    now: () => clock.ms,
+  };
+  const newDriver = (exec = fake.exec, adb = new Adb(exec, 5000)) => createAndroidDriver({
+    adb, reversePorts: opts.reversePorts ?? [4780], ...records, now: () => clock.ms,
   });
-  return { fake, clock, store, newDriver, driver: newDriver() };
+  /** What "cdphone down" does without a service. */
+  const giveBack = (exec = fake.exec) => giveBackPhones({ adb: new Adb(exec, 5000), ...records });
+  return { fake, clock, store, newDriver, giveBack, driver: newDriver() };
 }
 
 /** Scans until every phone has been looked at to the end. */
@@ -513,12 +524,23 @@ test('an application is in front when Android shows it, alone or not, and nothin
   await assert.rejects(ask(), failsWith('device_offline'));
 });
 
-test('no devtools socket → status no_browser', async () => {
-  const { driver } = setUp({ [SERIAL]: {} });
-  const { devices, targets } = await driver.scan();
-  assert.deepEqual(targets, []);
-  assert.equal(devices[0]?.state, 'no_browser');
-  assert.match(devices[0]?.hint ?? '', /"cdphone open <url>", which also opens the browser of the phone/);
+test('no devtools socket → status no_browser, which says whether there is a browser to open', async () => {
+  const nothing = () => {};
+  const { driver, fake } = setUp({
+    [SERIAL]: { browsers: { 'com.brave.browser': nothing } },
+    [WIFI]: { browsers: { 'org.mozilla.firefox': nothing } },
+    R6: { shell: { 'cmd package list packages -e': new Error('cmd: inaccessible or not found') } },
+  });
+  const look = async () => {
+    const { devices, targets } = await scanToTheEnd(driver);
+    assert.deepEqual([targets, devices.map(({ state }) => state)], [[], Array(3).fill('no_browser')]);
+    return devices.map(({ hint = '', error }) => [/"cdphone open <url>", which also opens/.test(hint), error?.message]);
+  };
+  const none = [false, `No browser that cdphone can use is installed and enabled on SM-S901U (${WIFI})`];
+  assert.deepEqual(await look(), [[true, undefined], none, [true, undefined]]);
+  // The user has followed the advice.
+  fake.phones[WIFI]!.browsers['com.android.chrome'] = nothing;
+  assert.deepEqual(await look(), Array(3).fill([true, undefined]));
 });
 
 test('first sight saves stay_on_while_plugged_in, sets stayon usb, adds reverse; stop restores all', async (t) => {
@@ -662,6 +684,43 @@ test('after a driver that was killed, the next one restores the value from befor
   }
 });
 
+test('what a killed service has changed is given back without using the phones, and those left are named', async () => {
+  const { fake, store, giveBack, driver } = setUp({
+    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' } }, B: { stayOn: '3' }, C: { stayOn: '1' },
+  });
+  // It is never stopped.
+  await driver.scan();
+  assert.deepEqual([store.saved, store.names], [
+    { A: '0', B: '3', C: '1' }, { A: 'Redmi A5', B: 'SM-S901U', C: 'SM-S901U' },
+  ]);
+  fake.unplug('A');
+  fake.phones.C!.state = 'unauthorized';
+  const { length } = fake.commands;
+  const first = await giveBack();
+  assert.deepEqual(first.restored, ['SM-S901U']);
+  assert.deepEqual(first.problems.map(({ message }) => message), ['Redmi A5', 'SM-S901U'].map((name) => (
+    `The phone ${name} may keep its screen on while it is plugged in. Its setting was not restored: it is not `
+      + 'connected, or has not accepted this computer'
+  )));
+  assert.equal(fake.phones.B!.stayOn, '3');
+  assert.deepEqual([store.saved, store.names], [{ A: '0', C: '1' }, { A: 'Redmi A5', C: 'SM-S901U' }]);
+  assert.deepEqual([...fake.reverses].filter((port) => port.startsWith('B ')), []);
+  const asked = fake.commands.slice(length);
+  assert.ok(!asked.some((command) => /stayon|keyevent|am start|proc/.test(command)), asked.join('\n'));
+
+  const hint = 'Correct CDPHONE_ADB.';
+  const without = await giveBack(async () => { throw new ToolError('adb_not_found', 'adb was not found', { hint }); });
+  assert.deepEqual([without.restored.length, without.problems.length], [0, 2]);
+  assert.match(without.problems[0]!.message, /^The phone Redmi A5 .*: adb was not found$/);
+  // Nothing that is done to the phone would help before that.
+  assert.match(without.problems[0]!.hint, /^Correct CDPHONE_ADB\. Then plug the phone in, and run "cdphone down" /);
+
+  fake.replug('A');
+  fake.phones.C!.state = 'device';
+  assert.deepEqual(await giveBack(), { restored: ['Redmi A5', 'SM-S901U'], problems: [] });
+  assert.deepEqual([fake.phones.A!.stayOn, fake.phones.C!.stayOn, store.saved, store.names], ['0', '1', {}, {}]);
+});
+
 test('a phone unplugged before stop keeps its saved value for the next time', async () => {
   const { fake, store, newDriver, driver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '3' } });
   await driver.start();
@@ -681,6 +740,24 @@ test('a phone unplugged before stop keeps its saved value for the next time', as
   assert.deepEqual(store.saved, {});
 });
 
+test('stop also names the phones that an earlier service has changed, and that this one has never seen', async () => {
+  const { fake, store, newDriver, driver } = setUp({
+    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' } }, B: { stayOn: '3' },
+  });
+  // It is never stopped.
+  await driver.scan();
+  fake.unplug('A');
+  const next = newDriver();
+  await next.start();
+  await next.scan();
+  await assert.rejects(next.stop(), ({ message, hint }: ToolError) => {
+    assert.match(message, /^The phone Redmi A5 may keep its screen on .*: it is not connected, or has not accepted/);
+    assert.match(hint, /^Plug the phone in, then run "cdphone down" again\./);
+    return true;
+  });
+  assert.deepEqual([fake.phones.B!.stayOn, store.saved, store.names], ['3', { A: '0' }, { A: 'Redmi A5' }]);
+});
+
 test('stop releases every phone, then names those that refused to have their setting restored', async (t) => {
   const refusal = new Error('java.lang.SecurityException: Permission denial: writing to settings');
   const port = await versionPort(t, {});
@@ -695,7 +772,7 @@ test('stop releases every phone, then names those that refused to have their set
     assert.match(e.message, /The phone SM-S901U \(A\) .*SecurityException/);
     assert.match(e.message, /The phone SM-S901U \(C\) .*SecurityException/);
     assert.doesNotMatch(e.message, /\(B\)/);
-    assert.match(e.hint, /"cdphone up", then "cdphone down"/);
+    assert.match(e.hint, /run "cdphone down" again/);
     return true;
   });
   assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['2', '3', '2']);
@@ -1325,16 +1402,42 @@ test('an application brought to the front is shown even if the user has just tur
   assert.equal(fake.received('am start').length, 2);
 });
 
-test('pressKey sends the keys of Android, in one command', async (t) => {
+test('pressKey sends a key of Android in one command, and back only to a browser that has the focus', async (t) => {
   const { fake, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } });
   await driver.scan();
+  const phone = fake.phones[SERIAL]!;
+  const pressed: string[] = [];
+  phone.onKey = (key) => pressed.push(key);
   const { pressKey } = await driver.acquire(`${SERIAL}:chrome`);
-  for (const [key, times, expected] of [
-    ['back', 2, 'KEYCODE_BACK KEYCODE_BACK'], ['home-screen', 1, 'KEYCODE_HOME'], ['recents', 1, 'KEYCODE_APP_SWITCH'],
+  for (const [key, seen, expected] of [
+    ['back', ['com.android.chrome'], 'KEYCODE_BACK'],
+    // This version of Android does not say what is on the screen.
+    ['back', undefined, 'KEYCODE_BACK'],
+    ['home-screen', ['com.example.app'], 'KEYCODE_HOME'], ['recents', [], 'KEYCODE_APP_SWITCH'],
   ] as const) {
-    await pressKey!(key, times);
-    assert.equal(fake.commands.at(-1), `${SERIAL} shell input keyevent ${expected}`);
+    phone.seen = seen && [...seen];
+    const { length } = fake.commands;
+    await pressKey!(key);
+    assert.deepEqual([pressed.splice(0), fake.commands.length], [[expected], length + 1]);
   }
+  // In front, beside it on a shared screen, or none at all.
+  for (const seen of [['com.example.app'], ['com.example.app', 'com.android.chrome'], []]) {
+    phone.seen = seen;
+    const refusal = failsWith('browser_not_running', /^Chrome on SM-S901U did not have the focus/);
+    await assert.rejects(pressKey!('back'), refusal);
+  }
+  assert.deepEqual(pressed, []);
+});
+
+test('the shell of a phone can read the command that checks what is in front', { skip: !hasShell }, () => {
+  const lookAt = (name: string) => (
+    `dumpsys() { cat <<'END'\n${adbFixture(`recorded-activities-${name}.txt`).trimEnd()}\nEND\n}; `
+  );
+  const run = (script: string) => String(execFileSync('sh', ['-c', script])).trim();
+  const command = onlyInFront('com.brave.browser', 'echo pressed');
+  assert.equal(run(lookAt('browser-in-front') + command), 'pressed');
+  for (const name of ['home-screen', 'other-app']) assert.equal(run(lookAt(name) + command), 'cdphone-not-in-front');
+  assert.equal(run(`dumpsys() { :; }; ${command}`), 'pressed');
 });
 
 test('openUrl quotes the URL for the device shell', async (t) => {
@@ -1526,7 +1629,9 @@ test('a target cannot be used until its phone, plugged in again, has been looked
 });
 
 test('a browser closed on the phone → browser_not_running', async (t) => {
-  const { fake, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } });
+  const { fake, driver } = setUp({
+    [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) }, browsers: { 'com.android.chrome': () => {} } },
+  });
   await driver.scan();
   const handle = await driver.acquire(`${SERIAL}:chrome`);
   fake.phones[SERIAL]!.sockets = {};

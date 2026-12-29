@@ -5,6 +5,7 @@ import type { Config } from '../core/config.js';
 import { hintFor, ToolError, toToolError, withTimeout, type ErrorCode } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
 import { answeringHosts, LAST_PORT } from '../core/ports.js';
+import { withoutLogins } from '../core/text.js';
 import { lockedScreen } from '../drivers/app.js';
 import { browserFor, notOpen } from '../drivers/browsers.js';
 import { isWebView, placeOf } from '../drivers/names.js';
@@ -12,11 +13,14 @@ import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
 import { hitAt, locate, nameOf as elementName, type Touched, type Wanted } from '../pages/elements.js';
 import { isAndroidKey, MAX_ANDROID_TIMES, parseKey, type AndroidKey } from '../pages/keys.js';
-import { gestureSteps, type Gesture, type Limits, type PageSession, type Press } from '../pages/page-session.js';
+import {
+  gestureSteps, type DialogAnswer, type Gesture, type Limits, type PageSession, type Press,
+} from '../pages/page-session.js';
 import { typeText } from '../pages/typing.js';
 import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
+import { Dialogs } from './dialogs.js';
 import { whileShown, type UseOptions } from './front.js';
 import type { ListedTarget, Registry } from './registry.js';
 import { waitForTabs } from './tabs.js';
@@ -69,6 +73,7 @@ interface Work {
   budget: Budget;
   /** To be called when another tab is hidden, if this can disturb anyone. */
   onHide?: () => void;
+  dialogs: Dialogs;
   /** Does something in this page, or in the tab that the browser shows when the command asks for it. */
   use<T>(work: (session: PageSession) => Promise<T>, opts?: UseOptions): Promise<T>;
 }
@@ -77,6 +82,8 @@ const WAKE_LIMIT_MS = 5000;
 const SLOW_CAPTURE_MS = 2000;
 /** How long a touch waits for the page to say what is under the finger. */
 const HIT_LIMIT_MS = 1000;
+/** How long Android waits for a second tap before the page gets the click of the first one, and a little more. */
+const SECOND_TAP_MS = 400;
 /** How long a command that failed waits to know whether its phone is still there. */
 const CHECK_LIMIT_MS = 3000;
 const CHECK_INTERVAL_MS = 200;
@@ -103,6 +110,7 @@ const isToServe = (v: unknown): v is ToServe => {
   return isText(dir) && Number.isInteger(port) && Number(port) >= 0 && Number(port) <= LAST_PORT;
 };
 const isEnding = (v: unknown): v is string => isText(v) && /^[?#]/.test(v);
+const isDialogAnswer = (v: unknown): v is DialogAnswer => v === 'accept' || v === 'dismiss';
 const isSource = (v: unknown): v is 'page' | 'screen' => v === 'page' || v === 'screen';
 
 const GESTURES: { [K in Gesture['kind']]: Record<string, (v: unknown) => boolean> } = {
@@ -138,11 +146,15 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const url = await addressOf(body, call, ctx);
       const waitFor = read(body, 'waitFor', isCondition, 'an expression, or true') || undefined;
       const port = localPortOf(url);
-      return onTarget('open', body, call, async ({ handle, page, budget, onHide }) => {
-        if (port === undefined) return page.open(handle, url, waitFor, budget, onHide);
+      return onTarget('open', body, call, async ({ handle, page, budget, onHide, dialogs }) => {
+        const open = async (address: string) => {
+          const opened = await page.open(handle, address, waitFor, budget, { onHide, dialogs });
+          return { ...opened, url: withoutLogins(opened.url) };
+        };
+        if (port === undefined) return open(url);
         const hostPort = await bringPort(handle, port, budget);
         try {
-          return await page.open(handle, hostPort === undefined ? url : withoutIpv6(url), waitFor, budget, onHide);
+          return await open(hostPort === undefined ? url : withoutIpv6(url));
         } catch (e) {
           const isRelayed = hostPort !== port;
           throw await explainLocal(toToolError(e), port, isRelayed ? undefined : handle.descriptor.serial, serve.port);
@@ -158,12 +170,12 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       if (staysBehind && wantsShownTab(body)) {
         throw new ToolError('bad_usage', 'Give either "background" or "currentTab", not both');
       }
-      return onTarget('eval', body, call, async ({ handle, page, budget, use }) => {
+      return onTarget('eval', body, call, async ({ handle, page, budget, use, dialogs }) => {
         const run = (session: PageSession) => (
           session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal })
         );
         if (!staysBehind) return use(run);
-        return page.use(handle, budget, run, { canStayBehind: true }).catch((e: unknown) => {
+        return page.use(handle, budget, run, { canStayBehind: true, dialogs }).catch((e: unknown) => {
           throw explainBehind(toToolError(e), handle.descriptor);
         });
       }, { wakes: staysBehind ? 'never' : undefined });
@@ -202,10 +214,12 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const known = wantsShown
         ? since !== undefined && current.shown.console(since)
         : current.hasConsole && current.console(since);
-      return known || onTarget('console', body, call, ({ handle, page, budget }) => (
-        wantsShown ? page.shown.readConsole(handle, budget, since)
-          : page.use(handle, budget, async () => page.console(since), { canStayBehind: true })
-      ));
+      return known || onTarget('console', body, call, async ({ handle, page, budget, dialogs }) => {
+        if (!wantsShown) return page.use(handle, budget, async () => page.console(since), { canStayBehind: true });
+        return page.shown.readConsole(handle, budget, since, dialogs).catch((e: unknown) => {
+          throw dialogs.explain(e);
+        });
+      });
     },
 
     info: async (body, call) => (
@@ -257,12 +271,19 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
         : read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async (work) => {
-        const touched = await byHand(work, async (page, limits) => {
+        const touch = async (page: PageSession, limits: () => Limits): Promise<Touched | undefined> => {
           if (!element) return touchAt(page, gesture as Gesture, limits);
           const place = await locate(page, element, limits());
           await page.touch({ ...gesture as Press, x: place.x, y: place.y }, limits());
           return place;
-        }, 'ms' in gesture ? gesture.ms : 0);
+        };
+        const canWait = gesture.kind === 'tap' && work.handle.descriptor.driver !== 'local';
+        const touched = await byHand(work, async (page, limits) => {
+          const place = await touch(page, limits);
+          // The click can open a dialog box, which this command has to answer.
+          if (canWait && place?.isZoomable) await sleep(Math.min(SECOND_TAP_MS, limits().timeoutMs / 2));
+          return place;
+        }, { usualMs: 'ms' in gesture ? gesture.ms : 0 });
         if (!touched) return {};
         const { hit, isDisabled } = touched;
         if (hit && isDisabled) call.note(`${elementName(hit)} is disabled, so the page may ignore the touch.`);
@@ -282,10 +303,21 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     // The other ones leave the browser, so there is no page to bring to the front first.
     const isForPage = key === 'back';
     return onTarget('key', body, call, async (work) => {
-      const { handle, budget } = work;
-      const press = () => withTimeout(handle.pressKey!(key, times), budget.left, 'Pressing the key', budget.signal);
-      if (isForPage) await byHand(work, press);
-      else if (await withTimeout(handle.isLocked(), budget.left, 'Looking at the lock screen', budget.signal)) {
+      const { handle, budget, dialogs } = work;
+      const press = async (count = times) => {
+        for (let done = 0; done < count; done++) {
+          const pressed = withTimeout(handle.pressKey!(key), budget.left, 'Pressing the key', budget.signal);
+          await pressed.catch((e: unknown) => { throw done > 0 ? pressedOnly(done, toToolError(e)) : e; });
+        }
+      };
+      if (isForPage) {
+        await byHand(work, async () => {
+          // The key would only have closed it, and does something else by now.
+          const wasOpen = dialogs.hasAnswered;
+          if (wasOpen) call.note('A dialog box was open, and cdphone has answered it in place of one "back".');
+          await press(wasOpen ? times - 1 : times);
+        }, { canBeHeld: true });
+      } else if (await withTimeout(handle.isLocked(), budget.left, 'Looking at the lock screen', budget.signal)) {
         throw new ToolError('device_locked', `The screen of ${handle.deviceName} is locked or off`);
       } else await press();
       return {};
@@ -302,6 +334,7 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     const timeoutMs = read(body, 'timeoutMs', isLimit, 'a number of milliseconds above 0')
       ?? (name === 'open' ? timeouts.openMs : timeouts.commandMs);
     const wantsShown = wantsShownTab(body);
+    const answer = read(body, 'dialogs', isDialogAnswer, '"accept" or "dismiss"');
     const budget = new Budget(`The command "${name}"`, timeoutMs, { signal: call.signal });
     let target: TargetDescriptor | undefined;
     try {
@@ -313,9 +346,21 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const page = ctx.pageOf(target.id);
       const place = wantsShown ? page.shown : page;
       const onHide = hidingNote(name, handle, call);
+      const typed = name === 'type' && isText(body.text) ? body.text : undefined;
+      // The tab that a phone shows can be one of the user, who then answers unless told otherwise.
+      const usual = wantsShown && target.driver !== 'local' ? undefined : 'dismiss';
+      const dialogs = new Dialogs((message) => call.note(message), answer, usual, typed);
       return await work({
-        handle, page, budget, onHide,
-        use: (workInPage, options) => place.use(handle, budget, workInPage, { ...options, onHide }),
+        handle, page, budget, onHide, dialogs,
+        use: async (workInPage, options) => {
+          try {
+            const result = await place.use(handle, budget, workInPage, { ...options, onHide, dialogs });
+            dialogs.noteLeft();
+            return result;
+          } catch (e) {
+            throw dialogs.explain(e);
+          }
+        },
       });
     } catch (e) {
       call.signal.throwIfAborted();
@@ -343,28 +388,39 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     };
   }
 
-  /** Does something that needs the page on the screen until its end, which usually takes "usualMs". */
+  /**
+   * Does something that needs the page on the screen until its end, which usually takes "usualMs", then what no longer
+   * needs it.
+   */
   function onScreen<T>(
     { handle, budget, use }: Work,
     act: (page: PageSession, limits: Limits) => Promise<T>,
-    usualMs?: number,
+    { usualMs, next, canBeHeld }: { usualMs?: number; next?: () => Promise<void>; canBeHeld?: boolean } = {},
   ): Promise<T> {
     const log = (line: string) => ctx.log(`${handle.descriptor.id}: ${line}`);
-    return use((page) => whileShown(
-      page, handle, budget, log, (signal) => act(page, { timeoutMs: budget.left, signal }), usualMs,
-    ), { mustBeShown: true });
+    return use(async (page) => {
+      const result = await whileShown(
+        page, handle, budget, log, (signal) => act(page, { timeoutMs: budget.left, signal }), usualMs,
+      );
+      await next?.();
+      return result;
+    }, { mustBeShown: true, canAskLater: next !== undefined, canBeHeld });
   }
 
   /** The same for what fingers do, one command after the other. */
   function byHand<T>(
     work: Work,
     act: (page: PageSession, limits: () => Limits) => Promise<T>,
-    usualMs?: number,
+    opts: { usualMs?: number; canBeHeld?: boolean } = {},
   ): Promise<T> {
+    let since = 0;
     return onScreen(work, (page, { timeoutMs, signal }) => {
       const share = new Budget('The gesture', timeoutMs, { signal });
-      return work.page.gestures.take(share, () => act(page, () => ({ timeoutMs: share.left, signal })));
-    }, usualMs);
+      return work.page.gestures.take(share, () => {
+        since = performance.now();
+        return act(page, () => ({ timeoutMs: share.left, signal }));
+      });
+    }, { ...opts, next: () => work.dialogs.awaitQuestions(since, work.budget) });
   }
 
   function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
@@ -513,6 +569,13 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     isOver = true;
     return result;
   }
+}
+
+/** What to say of a key that was not pressed as many times as asked. */
+function pressedOnly(times: number, { code, message, hint, retryable, details }: ToolError): ToolError {
+  if (code !== 'browser_not_running') return new ToolError(code, message, { hint, retryable, details });
+  const about = `${message} after the first ${times === 1 ? 'time' : `${times} times`}`;
+  return new ToolError(code, about, { hint, retryable, details });
 }
 
 /** What to say of a page that was left behind, and that has not answered in time. */

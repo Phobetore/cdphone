@@ -11,63 +11,18 @@ import { CdpClient, MAX_PAYLOAD } from '../src/cdp/client.js';
 import { activateTarget, ask, closeTarget, getVersion, newTarget, type CdpTargetInfo } from '../src/cdp/http.js';
 import { ToolError, withTimeout } from '../src/core/errors.js';
 import { isTaken } from '../src/core/ports.js';
-import type { TargetHandle } from '../src/drivers/types.js';
-import {
-  interceptClientMessage, openOnDevice, rewriteDebuggerUrls, startGateway, type MetricsPolicy,
-} from '../src/gateway/gateway.js';
+import { interceptClientMessage, type MetricsPolicy } from '../src/gateway/client-messages.js';
+import { rewriteDebuggerUrls } from '../src/gateway/gateway.js';
+import { openOnDevice } from '../src/gateway/opening.js';
 import { hidesWindows, hideWindow, sharedChrome } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { browserOfPhone, fakeBrowser } from './helpers/fake-browser.js';
+import { addressOf, start, until, type Options } from './helpers/gateway.js';
 import { connects, send } from './helpers/network.js';
 import { html, openPage, serve } from './helpers/page.js';
 
 const timeoutMs = 10_000;
-
-interface Options extends Partial<Omit<TargetHandle, 'descriptor' | 'cdpBase'>> {
-  /** To be given when a test has several targets at the same time: a target opens one page at a time. */
-  id?: string;
-  metricsOverride?: MetricsPolicy;
-  raw?: boolean;
-  port?: number;
-  answerTimeoutMs?: number;
-  searchTimeoutMs?: number;
-  requestTimeoutMs?: number;
-}
-
-/** A gateway in front of a browser, which is given by its address or by a function that finds it. */
-async function start(t: TestContext, browser: string | TargetHandle['cdpBase'], options: Options = {}) {
-  const {
-    id = 'phone:chrome', metricsOverride = 'ignore', raw, port = 0, answerTimeoutMs, searchTimeoutMs, requestTimeoutMs,
-    ...actions
-  } = options;
-  const unsupported = async () => { throw new ToolError('unsupported_on_target', 'Not on this target'); };
-  const handle: TargetHandle = {
-    descriptor: {
-      id,
-      driver: 'android',
-      serial: 'phone',
-      browser: { slug: 'chrome', name: 'Chrome', version: '1' },
-      capabilities: { cdp: true, eval: true, screenshot: ['page'], touch: 'real' },
-    },
-    cdpBase: typeof browser === 'string' ? async () => browser : browser,
-    wake: async () => {},
-    isLocked: async () => false,
-    openUrl: unsupported,
-    deviceInfo: async () => ({}),
-    screenCapture: unsupported,
-    ...actions,
-  };
-  const lines: string[] = [];
-  const log = (line: string) => lines.push(line);
-  const limits = { answerTimeoutMs, searchTimeoutMs, requestTimeoutMs };
-  const started = startGateway({ port, handle, metricsOverride, raw, log, ...limits });
-  cleanUp(t, () => started.then((gateway) => gateway.close(), () => {}));
-  const gateway = await started;
-  return { gateway, handle, port: gateway.port, base: addressOf(gateway.port), lines };
-}
-
-const addressOf = (port: number) => `http://127.0.0.1:${port}`;
 
 /** Opens a server for the time of a test, and returns its address. */
 async function listen(t: TestContext, server: Server, host = '127.0.0.1'): Promise<string> {
@@ -105,12 +60,6 @@ async function handshake(t: TestContext, port: number, path: string, headers: Re
     });
   });
   return { socket, ...await withTimeout(answer, timeoutMs, path) };
-}
-
-async function until(condition: () => boolean, what: string): Promise<void> {
-  for (const deadline = Date.now() + timeoutMs; !condition(); await sleep(10)) {
-    assert.ok(Date.now() < deadline, `this never happened: ${what}`);
-  }
 }
 
 const metrics = { width: 123, height: 456, deviceScaleFactor: 1, mobile: false };
@@ -592,7 +541,7 @@ test('a request that may come from a web page is refused before it reaches the b
     throw new Error('no browser');
   });
   const hosts = [
-    'attacker.example', `attacker.example:${port}`, `localhost.attacker.example:${port}`, '127.0.0.1', 'localhost',
+    'attacker.example', `attacker.example:${port}`, `localhost.attacker.example:${port}`, 'localhost.attacker.example',
     `127.0.0.1:${port + 1}`, `127.0.0.2:${port}`, `[::1]:${port}`,
   ];
   const origins = [
@@ -618,6 +567,8 @@ test('a request that may come from a web page is refused before it reaches the b
 
   const accepted: Record<string, string>[] = [
     {}, { host: `localhost:${port}` }, { host: `LOCALHOST:${port}` }, { origin: 'devtools://devtools' },
+    // The debugger of VS Code leaves out the port.
+    { host: 'localhost' }, { host: '127.0.0.1' },
     { 'sec-fetch-site': 'none' }, { 'sec-fetch-site': 'same-origin' },
   ];
   for (const headers of accepted) {

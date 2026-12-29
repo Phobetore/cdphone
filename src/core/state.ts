@@ -13,6 +13,7 @@ export interface KnownTab { id: string; digest: string }
 const STATE_FILE = 'state.json';
 const PORTS_FILE = 'ports.json';
 const SCREENS_FILE = 'device-settings.json';
+const NAMES_FILE = 'device-names.json';
 const FORWARDS_FILE = 'forwards.json';
 const REVERSES_FILE = 'reverses.json';
 const TABS_FILE = 'tabs.json';
@@ -69,6 +70,15 @@ export async function writeScreenSettings(settings: Record<string, string>): Pro
   await writeJson(SCREENS_FILE, settings);
 }
 
+/** What these phones are called, for whoever has to plug one in again, by the same identifier. */
+export async function readDeviceNames(): Promise<Record<string, string>> {
+  return readRecord(NAMES_FILE, (value) => typeof value === 'string');
+}
+
+export async function writeDeviceNames(names: Record<string, string>): Promise<void> {
+  await writeJson(NAMES_FILE, names);
+}
+
 /** The ports of this computer that adb leads to the browsers of the phones, by serial number and name of socket. */
 export async function readForwards(): Promise<Record<string, number>> {
   return readRecord(FORWARDS_FILE, isPort);
@@ -89,6 +99,14 @@ export async function readReverses(): Promise<Record<string, number>> {
 export async function writeReverses(ports: Record<string, number>): Promise<void> {
   await writeJson(REVERSES_FILE, ports);
 }
+
+/** What cdphone has changed on the phones and in adb, which outlives a service that is killed. */
+export const PHONE_RECORDS = {
+  savedSettings: { read: readScreenSettings, write: writeScreenSettings },
+  savedNames: { read: readDeviceNames, write: writeDeviceNames },
+  savedForwards: { read: readForwards, write: writeForwards },
+  savedReverses: { read: readReverses, write: writeReverses },
+};
 
 /** The tab that cdphone has opened in each browser of the phones, by target id. */
 export async function readTabs(): Promise<Record<string, KnownTab>> {

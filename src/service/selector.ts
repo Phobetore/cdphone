@@ -1,6 +1,18 @@
+import type { Config } from '../core/config.js';
 import { ToolError } from '../core/errors.js';
 
 interface Named { serial: string; label: string }
+
+/** What to do when several phones are connected: no command then uses one of them without being told which. */
+export const CHOOSE_PHONE = 'choose one with -t in each command, or for all of them with CDPHONE_TARGET';
+
+export const KNOW_ALIAS = 'The service only learns this alias when it starts: run "cdphone down", then this command '
+  + 'again.';
+
+/** Whether the service refuses an alias because it has read the configuration before this one was written there. */
+export function isNewAlias(name: string | undefined, problem: string, { aliases }: Config): boolean {
+  return name !== undefined && Object.hasOwn(aliases, name) && problem === `There is no target "${name}"`;
+}
 
 /**
  * Puts the serial number in a selector that names a phone otherwise, such as "redmi" or "redmi:brave": by the beginning

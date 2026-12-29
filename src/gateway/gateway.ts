@@ -4,11 +4,10 @@ import { connect, createServer as createTcpServer, type Server, type Socket } fr
 import type { Duplex } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
-import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { createTab } from '../cdp/browser.js';
 import { MAX_PAYLOAD } from '../cdp/client.js';
-import { ask, listTargets, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
+import { ask, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
 import { DRAWS, VISIBILITY } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
@@ -16,9 +15,13 @@ import { forLog } from '../core/log.js';
 import { listenOnLocalhost } from '../core/ports.js';
 import { isOnScreen, showApp } from '../drivers/app.js';
 import type { TargetHandle } from '../drivers/types.js';
-
-/** What to do with a message that sets the size of the page, when the page is on a real screen. */
-export type MetricsPolicy = 'ignore' | 'pass' | 'refuse';
+import { Attachments, Makers } from './attachments.js';
+import {
+  interceptClientMessage, pageToShow, SHOWS_TAB, withoutDownloadDir, type MetricsPolicy, type PageMessage,
+} from './client-messages.js';
+import { explain, openOnDevice } from './opening.js';
+import { Announcements, SilentPages } from './silent-pages.js';
+import { headOf, TargetMessages, type Ask } from './target-messages.js';
 
 export interface Gateway {
   port: number;
@@ -45,30 +48,20 @@ interface GatewayOptions {
 
 /** Where Chrome keeps the pages of its own DevTools. */
 const DEVTOOLS = 'devtools://devtools/bundled';
-const METRICS_METHOD = 'Emulation.setDeviceMetricsOverride';
 const TEXT = 'text/plain; charset=utf-8';
 // The limit of Chrome itself. The address of a new page can be a whole page, as a data: address.
 const MAX_HEADERS = 1024 * 1024;
 const ANSWER_LIMIT_MS = 10_000;
-const SEARCH_LIMIT_MS = 5000;
-const SEARCH_INTERVAL_MS = 200;
 const CLOSE_LIMIT_MS = 1000;
 /** How much of what one side says can wait for the other side to take it. A single message can be larger. */
 const WAITING_LIMIT = 4 * 1024 * 1024;
 /** What a message that waits takes in memory, besides its content. */
 const MESSAGE_COST = 512;
 const PRESENCE_CHECK_MS = 2000;
-/** What only works on a page that is shown. */
-const NEEDS_SHOWN = new RegExp('"(?:Page\\.(?:bringToFront|captureScreenshot|startScreencast)'
-  + '|Input\\.(?:dispatch(?:Touch|Mouse)Event|emulateTouchFromMouseEvent|synthesize\\w+Gesture))"');
-/** What shows a tab without a word to its page, which then says that it is visible wherever the browser is. */
-const SHOWS_TAB = /"Target\.(?:activateTarget|createTarget)"/;
-/** The types of the events that begin a gesture. The page is then shown for the next ones. */
-const BEGINNINGS = [undefined, 'touchStart', 'mousePressed'];
-/** Those that also do, unless a button is pressed: a click of Puppeteer or Playwright starts with a move. */
-const HOVERS = ['mouseMoved', 'mouseWheel'];
-/** Longer than any of these messages, which would take a while to look for in a long one. */
-const SHORT_LENGTH = 10_000;
+/** How long a client can take nothing before what waits for it goes on. It may be paused in a debugger. */
+const STALL_MS = 1000;
+/** How long the browser can take to let go what waited for a client that has left. */
+const LEAVE_LIMIT_MS = 1000;
 /** How long a page can take to say whether it is shown. */
 const VISIBILITY_LIMIT_MS = 1000;
 const SHOW_LIMIT_MS = 15_000;
@@ -116,6 +109,9 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       await withTimeout(closed, CLOSE_LIMIT_MS, 'Closing the connections').catch(() => {});
     }
     for (const socket of sockets) socket.destroy();
+    // What waits for these clients is let go first.
+    const ends = [...upstreams].map((upstream) => once(upstream, 'close').catch(() => {}));
+    await withTimeout(Promise.all(ends), CLOSE_LIMIT_MS, 'Leaving the browser').catch(() => {});
     for (const upstream of upstreams) upstream.terminate();
     await closed;
   };
@@ -161,6 +157,9 @@ function createProxy(
   let refusal: { reason: string; until: number; seenAt: number } | undefined;
   /** The phone is asked once for all the messages that wait for it, whatever their connection. */
   let phoneTurn: Promise<unknown> = Promise.resolve();
+  const isOnPhone = handle.descriptor.driver !== 'local';
+  const silentPages = new SilentPages(() => handle.cdpBase());
+  const makers = new Makers();
 
   const server = createServer({
     maxHeaderSize: MAX_HEADERS,
@@ -197,6 +196,7 @@ function createProxy(
     logRefusal('a request', refusal);
     reply(socket, refusal);
   });
+  server.on('close', () => silentPages.close());
   return server;
 
   async function answer(req: IncomingMessage): Promise<HttpAnswer> {
@@ -205,7 +205,13 @@ function createProxy(
     const [, command, query = ''] = /^\/json(?:\/([^/?]*)[^?]*)?(?:\?(.*))?$/s.exec(path) ?? notFound(path);
     const relayed = command === 'new' ? await openPage(req.socket, path, query) : await relay(method, path);
     if (command === 'new' || command === 'activate') inFrontUntil = -Infinity;
-    return relayed.status === 200 ? { ...relayed, body: rewriteBody(relayed.body, localPort) } : relayed;
+    if (relayed.status !== 200) return relayed;
+    let given = parse(relayed.body);
+    // Chrome confirms some commands with a sentence, which it also declares as JSON.
+    if (given === undefined) return relayed;
+    if (Array.isArray(given)) given = await silentPages.without(given as CdpTargetInfo[], (page) => page);
+    else if (command === 'new') makers.noteRequested((given as CdpTargetInfo).id);
+    return { ...relayed, body: JSON.stringify(rewriteDebuggerUrls(given, localPort), null, 2) };
   }
 
   async function relay(method: string, path: string): Promise<HttpAnswer> {
@@ -251,7 +257,7 @@ function createProxy(
     let isLinked = false;
     webSockets.handleUpgrade(req, socket, head, (client) => {
       isLinked = true;
-      join(client, upstream);
+      join(client, upstream, path);
     });
     if (!isLinked) upstream.terminate();
   }
@@ -301,14 +307,27 @@ function createProxy(
     return refusal.reason;
   }
 
-  function join(client: WebSocket, upstream: WebSocket): void {
+  function join(client: WebSocket, upstream: WebSocket, path: string): void {
     // The messages keep their order while the phone is being woken, and are sent even if the client leaves meanwhile.
     let turn: Promise<unknown> = Promise.resolve();
-    const fromClient = holdBack(client);
-    const fromBrowser = holdBack(upstream);
     /** What the gateway itself has asked the browser, by number. The client must not see the answers. */
     const questions = new Map<number, (answer: string) => void>();
     let lastQuestion = FIRST_QUESTION;
+    const ask: Ask = (method, params = {}, sessionId) => new Promise<string>((resolve) => {
+      const id = --lastQuestion;
+      questions.set(id, resolve);
+      upstream.send(JSON.stringify({ id, sessionId, method, params }));
+    });
+    const messages = new TargetMessages();
+    const attachments = new Attachments(makers, ask, path);
+    const announcements = new Announcements(silentPages, messages, ask);
+    const fromClient = holdBack(client);
+    const fromBrowser = holdBack(upstream, {
+      onStall: () => withTimeout(attachments.letGo(), LEAVE_LIMIT_MS, 'Letting the new pages go').catch(() => {}),
+      onEnd: () => attachments.holdAgain(),
+    });
+    /** Whether the log has said it. Playwright asks it again for each context. */
+    let hasMovedDownloads = false;
     /**
      * Until when a page is taken to be hidden by another tab, by session: it was hidden although the browser was in
      * front.
@@ -319,10 +338,7 @@ function createProxy(
 
     /** The value of an expression in a page, or nothing when it does not come in time. */
     const valueOf = async (expression: string, sessionId: string | undefined): Promise<unknown> => {
-      const id = --lastQuestion;
-      const answered = new Promise<string>((resolve) => { questions.set(id, resolve); });
-      const params = { expression, returnByValue: true, awaitPromise: true };
-      upstream.send(JSON.stringify({ id, sessionId, method: 'Runtime.evaluate', params }));
+      const answered = ask('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
       try {
         const answer = await withTimeout(answered, VISIBILITY_LIMIT_MS, 'Looking at the page');
         return (JSON.parse(answer) as { result?: { result?: { value?: unknown } } }).result?.result?.value;
@@ -392,13 +408,11 @@ function createProxy(
     };
     /** Whether this message answers the gateway. */
     const isForGateway = (data: RawData): boolean => {
-      if (questions.size === 0 || (data as Buffer).length > SHORT_LENGTH) return false;
-      const answer = String(data);
-      const [id, resolve] = [...questions].find(([question]) => answer.includes(`"id":${question}`)) ?? [];
-      if (id === undefined) return false;
-      questions.delete(id);
-      resolve?.(answer);
-      return true;
+      const [, id] = (questions.size > 0 && /"id":(-\d+)/.exec(headOf(data))) || [];
+      const resolve = questions.get(Number(id));
+      questions.delete(Number(id));
+      resolve?.(String(data));
+      return resolve !== undefined;
     };
 
     client.on('message', (data, isBinary) => {
@@ -411,11 +425,20 @@ function createProxy(
       }
       const needsShown = handle.bringToFront && pageToShow(text);
       const showsTab = handle.bringToFront && SHOWS_TAB.test(text);
+      const downloads = isOnPhone ? withoutDownloadDir(text) : undefined;
+      if (downloads && !hasMovedDownloads) {
+        hasMovedDownloads = true;
+        log('the directory chosen by a script for the downloads was ignored: it would also be that of the downloads of '
+          + 'the user. They all stay on the phone.');
+      }
+      const onTargets = messages.fromClient(text);
+      const instead = downloads ?? (onTargets && attachments.noteRequest(onTargets));
+      const toSend = instead ? JSON.stringify(instead) : data;
       const noteSent = fromClient(data);
       turn = turn.then(wake).then(async () => {
         const problem = needsShown && await show(needsShown);
         if (problem === undefined) {
-          upstream.send(data, { binary: isBinary }, noteSent);
+          upstream.send(toSend, { binary: isBinary }, noteSent);
           if (showsTab) inFrontUntil = -Infinity;
           return;
         }
@@ -430,11 +453,25 @@ function createProxy(
     client.on('error', () => {});
     client.on('close', () => {
       clearInterval(check);
-      turn = turn.then(() => upstream.close());
+      turn = turn.then(async () => {
+        const leaving = attachments.leave();
+        if (upstream.readyState === WebSocket.OPEN) {
+          await withTimeout(leaving, LEAVE_LIMIT_MS, 'Letting go what waited').catch(() => {});
+        }
+        upstream.close();
+      });
     });
 
     upstream.on('message', (data, isBinary) => {
-      if (!isForGateway(data)) client.send(data, { binary: isBinary }, fromBrowser(data));
+      if (isForGateway(data)) return;
+      const pass = (text?: string) => client.send(text ?? data, { binary: isBinary }, fromBrowser(data));
+      const news = messages.fromBrowser(data);
+      if (!news) {
+        pass();
+        return;
+      }
+      attachments.noteNews(news);
+      announcements.tell(news, pass);
     });
     upstream.on('error', (e) => log(`the connection to the browser failed: ${e.message}`));
     upstream.on('close', () => client.close(1011, 'the browser closed the connection'));
@@ -477,104 +514,47 @@ function refusalLog(log: (line: string) => void): (what: string, refusal: HttpAn
  * All of it would otherwise pile up in the memory that every target shares. To be called with each message, it gives
  * what to call once the message has left.
  */
-function holdBack(sender: WebSocket): (message: RawData) => () => void {
+function holdBack(
+  sender: WebSocket,
+  { onStall, onEnd = () => {} }: StallOptions = {},
+): (message: RawData) => () => void {
   let waiting = 0;
+  let timer: NodeJS.Timeout | undefined;
+  let isStalled = false;
+  /** Whether what is said is taken all the same, until "onStall" has ended. */
+  let isEnding = false;
+  const stall = async () => {
+    isStalled = true;
+    isEnding = true;
+    sender.resume();
+    await onStall?.();
+    isEnding = false;
+    if (waiting > WAITING_LIMIT) sender.pause();
+  };
   return (message) => {
     const cost = (message as Buffer).length + MESSAGE_COST;
     waiting += cost;
-    if (waiting > WAITING_LIMIT) sender.pause();
+    if (waiting > WAITING_LIMIT && !isEnding) {
+      sender.pause();
+      if (onStall && !isStalled) timer ??= setTimeout(() => void stall(), STALL_MS);
+    }
     return () => {
       waiting -= cost;
-      if (waiting <= WAITING_LIMIT) sender.resume();
+      if (waiting > WAITING_LIMIT) return;
+      sender.resume();
+      clearTimeout(timer);
+      timer = undefined;
+      if (isStalled) onEnd();
+      isStalled = false;
     };
   };
 }
 
-interface OpeningOptions {
-  /** Whether someone still waits for the page when its turn comes. */
-  isWanted?: () => boolean;
-  searchTimeoutMs?: number;
-}
-
-interface Opening {
-  page?: CdpTargetInfo;
-  /** Whether the page is in a tab that was not there before. */
-  isNew?: boolean;
-  /** What to write about it in the log. */
-  outcome: string;
-}
-
-/** The last opening on each target, by id. */
-const openings = new Map<string, Promise<unknown>>();
-
-/** Opens an address without the DevTools Protocol, for a browser that does not open a page itself. */
-export function openOnDevice(
-  handle: TargetHandle,
-  address: string,
-  { isWanted = () => true, searchTimeoutMs = SEARCH_LIMIT_MS }: OpeningOptions = {},
-): Promise<Opening> {
-  const { id } = handle.descriptor;
-  // One at a time: the new page is the one that was not there before, so two openings would both find the same one.
-  const opening = (openings.get(id) ?? Promise.resolve()).then(() => (
-    isWanted()
-      ? openAndFind(handle, address, searchTimeoutMs)
-      : { outcome: 'the client has left before the device was told to open it' }
-  ));
-  openings.set(id, opening.catch(() => {}));
-  return opening;
-}
-
-async function openAndFind(handle: TargetHandle, address: string, searchTimeoutMs: number): Promise<Opening> {
-  const { href } = new URL(address);
-  const list = async () => {
-    const targets = await listTargets(await handle.cdpBase(), searchTimeoutMs);
-    return targets.filter(({ type }) => type === 'page');
-  };
-  const urlsOf = (tabs: CdpTargetInfo[]) => new Map(tabs.map(({ id, url }) => [id, url]));
-  // A tab left open at the same address would otherwise be taken for the new one.
-  let known = await list().then(urlsOf, () => undefined);
-  // As the browser writes it: a failure goes in the log, where the secrets of an unusual form would be missed.
-  await handle.openUrl(href);
-
-  let pages: CdpTargetInfo[] | undefined;
-  let failure: unknown;
-  const deadline = Date.now() + searchTimeoutMs;
-  do {
-    await sleep(SEARCH_INTERVAL_MS);
-    let tabs: CdpTargetInfo[];
-    try {
-      tabs = await list();
-    } catch (e) {
-      failure = e;
-      continue;
-    }
-    pages = pagesAt(tabs, href);
-    // A browser that did not answer until now can show its old tabs before the new one.
-    const before = known ??= urlsOf(tabs);
-    // A page often changes the end of its own address. One that comes to the exact address was sent there.
-    const page = pages.find(({ id, url }) => {
-      const last = before.get(id);
-      return !last?.startsWith(href) || (url === href && last !== href);
-    });
-    if (page) return { page, isNew: !before.has(page.id), outcome: 'the device opened it instead' };
-  } while (Date.now() < deadline);
-
-  if (!pages) return { outcome: `the device was told to open it, but ${explain(failure)}` };
-  const [page] = pages;
-  if (!page) return { outcome: 'the page did not appear once the device was told to open it' };
-  // Some browsers load the address again in the tab that already has it.
-  const outcome = 'the device was told to open it, but no new tab was seen. '
-    + 'The tab given instead may have been open before, and show old content';
-  return { page, outcome };
-}
-
-/** The pages whose address starts with this one. Those that have exactly this one come first, then the most recent. */
-function pagesAt(tabs: CdpTargetInfo[], address: string): CdpTargetInfo[] {
-  const isExact = ({ url }: CdpTargetInfo) => url === address;
-  return tabs
-    .filter(({ url }) => url.startsWith(address))
-    // Chrome gives the most recent tab first, and the sort keeps this order.
-    .sort((a, b) => Number(isExact(b)) - Number(isExact(a)));
+interface StallOptions {
+  /** Called when this side has been held back for a while. It is listened to again until this has ended. */
+  onStall?(): Promise<void>;
+  /** Called when it no longer is. */
+  onEnd?(): void;
 }
 
 /**
@@ -584,8 +564,10 @@ function pagesAt(tabs: CdpTargetInfo[], address: string): CdpTargetInfo[] {
 function checkOrigin({ headers }: IncomingMessage, port: number): void {
   const { host = '', origin, 'sec-fetch-site': site } = headers;
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  // A web site can make its own name lead to this computer.
-  if (!hosts.includes(host.toLowerCase())) forbid(`the Host header must be ${hosts.join(' or ')}`);
+  // A web site can make its own name lead to this computer. Some programs, such as VS Code, leave out the port.
+  if (![...hosts, '127.0.0.1', 'localhost'].includes(host.toLowerCase())) {
+    forbid(`the Host header must be ${hosts.join(' or ')}`);
+  }
   if (origin !== undefined && !origin.startsWith('devtools://')) forbid('the Origin header shows a web page');
   if (site !== undefined && site !== 'none' && site !== 'same-origin') {
     forbid('the Sec-Fetch-Site header shows another web site');
@@ -627,11 +609,6 @@ function toAnswer(e: unknown): HttpAnswer {
   return { status: toToolError(e).code === 'timeout' ? 504 : 502, type: TEXT, body: explain(e) };
 }
 
-function explain(e: unknown): string {
-  const { message, hint } = toToolError(e);
-  return `${message}. ${hint}`;
-}
-
 function reply(socket: Duplex, { status, type, body }: HttpAnswer): void {
   // Not at once: when the end of a request has not been read yet, its client would lose the answer.
   socket.once('finish', () => setTimeout(() => socket.destroy(), CLOSE_LIMIT_MS).unref());
@@ -654,12 +631,11 @@ function decode(query: string): string {
   }
 }
 
-function rewriteBody(body: string, gatewayPort: number): string {
+function parse(body: string): unknown {
   try {
-    return JSON.stringify(rewriteDebuggerUrls(JSON.parse(body), gatewayPort), null, 2);
+    return JSON.parse(body);
   } catch {
-    // Chrome confirms some commands with a sentence, which it also declares as JSON.
-    return body;
+    return undefined;
   }
 }
 
@@ -675,59 +651,4 @@ export function rewriteDebuggerUrls<T>(json: T, gatewayPort: number): T {
     }
     return value;
   }) as T;
-}
-
-interface PageMessage {
-  id: number;
-  method: string;
-  sessionId?: string;
-  /** Whether it only moves the mouse over the page, or turns its wheel. */
-  isHover: boolean;
-}
-
-interface MouseParams { type?: string; button?: string; buttons?: number }
-
-/** This message, if its page has to be shown for it to be of any use. */
-function pageToShow(raw: string): PageMessage | undefined {
-  if (raw.length > SHORT_LENGTH || !NEEDS_SHOWN.test(raw)) return undefined;
-  try {
-    const { id, method, params, sessionId } = JSON.parse(raw) as PageMessage & { params?: MouseParams };
-    const { type, button = 'none', buttons = 0 } = params ?? {};
-    const isHover = HOVERS.includes(type ?? '') && button === 'none' && buttons === 0;
-    const isBeginning = isHover || BEGINNINGS.includes(type);
-    return isBeginning && NEEDS_SHOWN.test(`"${method}"`) ? { id, method, sessionId, isHover } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function interceptClientMessage(
-  raw: string,
-  policy: MetricsPolicy,
-): { forward: true } | { forward: false; reply: string; warn: string } {
-  // Some messages are too large to be parsed for nothing.
-  if (policy === 'pass' || !raw.includes(METRICS_METHOD)) return { forward: true };
-  let message: { id?: unknown; method?: unknown; sessionId?: unknown } | null;
-  try {
-    message = JSON.parse(raw);
-  } catch {
-    return { forward: true };
-  }
-  if (message?.method !== METRICS_METHOD || typeof message.id !== 'number') return { forward: true };
-
-  const { id, sessionId } = message;
-  const advice = 'Set gateway.metricsOverride to "pass" in cdphone.config.json to change the size of the page.';
-  if (policy === 'ignore') {
-    return {
-      forward: false,
-      reply: JSON.stringify({ id, result: {}, sessionId }),
-      warn: `${METRICS_METHOD} was ignored: the page keeps the size of the real screen. ${advice}`,
-    };
-  }
-  const error = { code: -32_000, message: `cdphone keeps the size of the real screen. ${advice}` };
-  return {
-    forward: false,
-    reply: JSON.stringify({ id, error, sessionId }),
-    warn: `${METRICS_METHOD} was refused: the page keeps the size of the real screen. ${advice}`,
-  };
 }

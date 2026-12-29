@@ -11,6 +11,7 @@ default values:
   "local": { "enabled": true, "backends": ["default"], "chromePath": null, "headless": true },
   "android": { "enabled": true, "adbPath": null, "reversePorts": [] },
   "aliases": {},
+  "target": null,
   "timeouts": { "commandMs": 30000, "openMs": 30000, "upMs": 20000, "adbMs": 10000 }
 }
 ```
@@ -27,10 +28,11 @@ default values:
 | `android.adbPath` | The path of `adb`, when it is neither in `PATH` nor in the Android SDK, which is where `ANDROID_HOME` says or where Android Studio puts it. Only in [your own file](#your-own-settings). |
 | `android.reversePorts` | Other ports of the computer that the phones can reach at their own `localhost`, such as `[3000]` for an API that your page calls. They open as soon as a phone is ready. `open` takes care of the port of the page. |
 | `aliases` | Short names for targets: `{ "pixel": "R5CT1234:chrome" }` allows `-t pixel`. |
+| `target` | What the commands use without `-t`: anything that `-t` takes, such as an alias, `"pixel"` or `"local"`. |
 | `timeouts` | The time limits, in milliseconds: of `open`, of the start of the service, of each call to `adb`, and of the other commands. `down` does not follow them: it can take up to 60 seconds, unless `--timeout` says otherwise. |
 
 Relative paths start from the directory of the file. The service reads it when it starts: after a change, run
-`cdphone down`, and the next command starts it again.
+`cdphone down`, and the next command starts it again. Only `target` counts at once, unless it names a new alias.
 
 ## Your own settings
 
@@ -43,12 +45,13 @@ file. In that of a project, they are ignored, and a warning gives what to write 
 relative one would start from there. A `serve.dir` in your file is that of every project, so prefer
 `cdphone up --serve <dir>`.
 
-Two environment variables also choose the programs, and go before both files. Set them before the service starts:
+Three environment variables go before both files. Set the first two before the service starts:
 
 | Variable | Meaning |
 |---|---|
 | `CDPHONE_ADB` | The path of `adb`, as `android.adbPath`. |
 | `CDPHONE_CHROME` | The browser of the computer to use, as `local.chromePath`. |
+| `CDPHONE_TARGET` | What the commands use without `-t`, as `target`. |
 
 ## Where cdphone keeps its files
 

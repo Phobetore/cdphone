@@ -73,7 +73,8 @@ async function examine(phones: Record<string, Partial<FakePhone>>, { config = {}
     android: { ...DEFAULTS.android, ...config.android },
   } as Config;
   const results = await runDoctor({
-    config: settings, adb: new Adb(exec, 5000), call: callService, openTab: noTab, nameOf, ...setting,
+    config: settings, adb: new Adb(exec, 5000), call: callService, openTab: noTab, nameOf, portsInUse: async () => [],
+    ...setting,
   });
   assert.deepEqual(results.map(({ id }) => id), IDS);
   for (const { id, skipped, ok: isOk, detail } of results) assert.ok(detail && !(skipped && isOk), id);
@@ -95,7 +96,7 @@ const targetOf = (id: string, gatewayPort: number | null = 9222) => ({
 /** Stands in for the service and the browsers. What it lists can change from one call to the next. */
 function fakeService({
   devices = [[PC, ready()]], targets = [targetOf(PHONE)], firstTargets = targets, serve: served = null, evaluate,
-  load = () => {},
+  load = () => {}, status = () => ({}),
 }: {
   devices?: DeviceStatus[][];
   targets?: ReturnType<typeof targetOf>[];
@@ -106,6 +107,8 @@ function fakeService({
   evaluate?: (target: string) => unknown;
   /** Throws when the target cannot load the address. */
   load?: (target: string, url: string) => void;
+  /** What the service also says of itself. */
+  status?: (body: { usual?: string }) => object;
 } = {}) {
   const evaluated: string[] = [];
   const compute = (target: string) => {
@@ -113,8 +116,8 @@ function fakeService({
     return evaluate ? evaluate(target) : 2;
   };
   let listings = 0;
-  const answers: Record<string, (body: { target: string }) => unknown> = {
-    status: () => ({ version: '0.1.0', pid: 42, serve: served, targets }),
+  const answers: Record<string, (body: { target: string; usual?: string }) => unknown> = {
+    status: (body) => ({ version: '0.1.0', pid: 42, serve: served, targets, ...status(body) }),
     devices: () => {
       const i = listings++;
       return { devices: devices[Math.min(i, devices.length - 1)], targets: i === 0 ? firstTargets : targets };
@@ -410,6 +413,61 @@ test('Firefox is named, whether cdphone can use another browser of the phone or 
   const alone = await examine({ [SERIAL]: { browsers } }, fakeService({ targets: [] }));
   assert.deepEqual(alone.red, ['browsers']);
   assert.match(alone.of('browsers').detail, /^No browser that cdphone can use is installed .* Firefox is on SM-S901U, /);
+});
+
+test('without a target, several phones or browsers give what a command needs after -t', async (t) => {
+  withoutService(t);
+  const nameOf = async (_adb: Adb, _serial: string, socket: string) => (
+    { chrome_devtools_remote: 'Brave', chrome_devtools_remote_7: 'Chrome' }[socket] ?? `WebView of ${SHOP}`
+  );
+  const both = { sockets: { ...FINE.sockets, chrome_devtools_remote_7: 10 } };
+  const closed = { browsers: { 'com.android.chrome': () => {} } };
+  const several = /\. Several phones are connected: choose one with -t in each command, or for all of them with CDP/;
+  for (const [phones, target, expected] of [
+    [{ [SERIAL]: FINE }, undefined, []],
+    [{ [SERIAL]: WITH_WEBVIEW }, undefined, []],
+    [{ [SERIAL]: both }, undefined, [`${SERIAL}:brave`]],
+    // The first one has no browser open.
+    [{ [OTHER]: closed, [SERIAL]: FINE }, undefined, [SERIAL]],
+    [{ [OTHER]: closed, [SERIAL]: closed }, undefined, [OTHER]],
+    // Nor any to open.
+    [{ [OTHER]: {}, [SERIAL]: closed }, undefined, [SERIAL]],
+    [{ [OTHER]: FINE, [SERIAL]: both }, SERIAL, []],
+  ] as const) {
+    const choices: string[] = [];
+    const { of, red } = await examine(phones, { nameOf, target, onChoice: (selector) => { choices.push(selector); } });
+    assert.deepEqual([choices, red], [expected, []]);
+    const mustChoose = Object.keys(phones).length > 1 && target === undefined;
+    assert.equal(several.test(of('devices').detail), mustChoose, of('devices').detail);
+    const { skipped, detail } = of('browsers');
+    if (skipped) assert.match(detail, /^No browser is open yet\. "cdphone open <url> -t <phone>" opens Chrome on SM-/);
+  }
+});
+
+test('a service of another version is only said to be replaced when no program uses it', async () => {
+  const service = fakeService();
+  const free = await examine({ [SERIAL]: FINE }, service);
+  assert.match(free.of('service').detail, /^cdphone 0\.1\.0, process 42\. The next command starts the service of /);
+  const asked: number[][] = [];
+  const portsInUse = async (ports: number[]) => {
+    asked.push(ports);
+    return [9222];
+  };
+  const used = await examine({ [SERIAL]: FINE }, { ...service, portsInUse });
+  assert.match(used.of('service').detail, (
+    /^cdphone 0\.1\.0, process 42\. A program is connected to port 9222\. Once it has ended, "cdphone down" makes /
+  ));
+  assert.deepEqual(asked, [[9222]]);
+});
+
+test('an alias that the service has not read yet → service red, as the commands refuse it', async () => {
+  const usualProblem = 'There is no target "mine"';
+  const service = fakeService({ status: ({ usual }) => (usual === 'mine' ? { usualProblem } : {}) });
+  const config = { aliases: { mine: PHONE } };
+  const { red, exitCode, of } = await examine({ [SERIAL]: FINE }, { ...service, config, target: 'mine' });
+  assert.deepEqual([red, exitCode, of('service').detail], [['service'], 3, usualProblem]);
+  assert.match(of('service').hint ?? '', /^The service only learns this alias when it starts: run "cdphone down"/);
+  assert.deepEqual((await examine({ [SERIAL]: FINE }, { ...service, config, target: PHONE })).red, []);
 });
 
 test('no browser to open → browsers red', async () => {

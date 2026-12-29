@@ -9,8 +9,7 @@ import { fail, ok, type Ok } from '../core/envelope.js';
 import { hintFor, LESS_DATA, ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { listenOnLocalhost } from '../core/ports.js';
 import {
-  clearState, readForwards, readPorts, readReverses, readScreenSettings, readState, readTabs, stateDir, writeForwards,
-  writePorts, writeReverses, writeScreenSettings, writeState, writeTabs, type KnownTab,
+  clearState, PHONE_RECORDS, readPorts, readState, readTabs, stateDir, writePorts, writeState, writeTabs, type KnownTab,
 } from '../core/state.js';
 import { version } from '../core/version.js';
 import { createAndroidDriver } from '../drivers/android.js';
@@ -46,6 +45,8 @@ export interface ServiceStatus {
   targets: ListedTarget[];
   /** As the last scan has found them. Only given to a client that asks for them. */
   devices?: DeviceStatus[];
+  /** Why no command can use the target that the client has given as its usual one, if so. */
+  usualProblem?: string;
 }
 
 interface ServiceOptions {
@@ -68,7 +69,7 @@ const FIRST_REFRESH_LIMIT_MS = START_LIMIT_MS + 1000;
 const DRIVER_STOP_LIMIT_MS = 30_000;
 const CLOSE_LIMIT_MS = 1000;
 const MAX_BODY = 16 * 1024 * 1024;
-const CLEAN_UP_HINT = 'Run "cdphone up", then "cdphone down": the next start cleans up what is left.';
+const CLEAN_UP_HINT = 'Run "cdphone down" again, with the phone connected, to clean up what is left.';
 
 /** The answer to a request that does not lead to any command. */
 class Refusal extends ToolError {
@@ -103,9 +104,7 @@ function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reve
     drivers.push(!exec ? driverWithoutAdb(android.adbPath) : createAndroidDriver({
       adb: new Adb(exec, timeouts.adbMs, { server, log }),
       reversePorts,
-      savedSettings: { read: readScreenSettings, write: writeScreenSettings },
-      savedForwards: { read: readForwards, write: writeForwards },
-      savedReverses: { read: readReverses, write: writeReverses },
+      ...PHONE_RECORDS,
     }));
   }
   return drivers;
@@ -181,7 +180,7 @@ class Service implements RunningService {
         isStopping: () => this.#isStopping,
         log,
       }),
-      status: async ({ devices }): Promise<ServiceStatus> => ({
+      status: async ({ devices, usual }): Promise<ServiceStatus> => ({
         version,
         pid: process.pid,
         startedAt: this.#startedAt,
@@ -190,6 +189,7 @@ class Service implements RunningService {
         drivers: [...new Set(drivers.map(({ name }) => name))],
         targets: listTargets(),
         ...(devices === true && { devices: this.#registry.list().devices }),
+        ...(typeof usual === 'string' && { usualProblem: this.#registry.problemWith(usual) }),
       }),
       devices: async () => {
         await this.#refresh(REFRESH_LIMIT_MS);
@@ -474,8 +474,9 @@ async function readBody(req: IncomingMessage): Promise<Body> {
   let body: unknown;
   try {
     body = JSON.parse(text);
-  } catch (e) {
-    throw new Refusal(400, `The command is not valid JSON: ${(e as Error).message}`);
+  } catch {
+    // The reason that Node gives quotes a part of it, which can be a text to type.
+    throw new Refusal(400, 'The command is not valid JSON');
   }
   if (typeof body === 'object' && body !== null && !Array.isArray(body)) return body as Body;
   throw new Refusal(400, 'The command must be a JSON object');

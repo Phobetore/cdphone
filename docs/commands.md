@@ -20,17 +20,17 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 | Command | What it does |
 |---|---|
 | `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the computer, `--no-android` the phones. `--foreground` keeps the service in the terminal. While the service runs, the screen of each phone that is plugged in stays on. |
-| `down` | Stops the service, and gives each phone its own screen setting back. |
+| `down` | Stops the service, and gives each phone its own screen setting back. It also does so when the service no longer runs, as after a crash of the computer, and names the phones that it could not reach. |
 | `doctor` | Looks for what prevents cdphone from working. A service or a browser that is not started yet is no problem, as `open` starts them. While the service runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
-| `open <url, port or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `5173` opens `http://localhost:5173`, unless a file has this name. With a colon, as in `:5173/admin`, it is always the port. `http://` can also be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
+| `open <url, port or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `5173` opens `http://localhost:5173`, unless a file has this name. With a colon, as in `:5173/admin`, it is always the port. `http://` can also be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. An address that is shown already is loaded again. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
 | `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, so leave out `await`, unless you add `--no-await` to start something long and get the answer at once. `--background` leaves the page [where it is](#the-page-in-use), even behind another application. |
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. Without it, the image goes in the directory `cdphone-out`, which you may want git to ignore. In a terminal with 24-bit colour, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. Use `--timeout` when another program reads them: if it stops, cdphone only notices it with the next message. |
 | `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
 | `type <text>` | Puts [a text](#type-a-text) in the field that has the focus. `--into <selector>` touches a field first. `--clear` replaces what the field holds, or only empties it when there is no text. `--file <path>` reads the text from a file, or from the standard input with `-`. |
-| `key <name>` | Presses a key of the page: `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown` or any character, alone or after `ctrl+`, `shift+`, `alt+` and `meta+`, as in `ctrl+a`. `--times <n>` repeats it. On a phone, `back`, `home-screen` and `recents` are the keys of Android, 100 times at most. One `back` closes the keyboard if it is open. Otherwise, it goes back in the browser. |
+| `key <name>` | Presses a key of the page: `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown` or any character, alone or after `ctrl+`, `shift+`, `alt+` and `meta+`, as in `ctrl+a`. `--times <n>` repeats it. On a phone, `back`, `home-screen` and `recents` are the keys of Android, 100 times at most. One `back` closes the keyboard, or [a dialog box](#the-dialog-boxes-of-the-page) of the page, if one is open. Otherwise, it goes back in the browser. It is never sent to another application, even when the one before has closed the browser: the command then fails. |
 | `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. The image that `shot` takes on a phone has more: divide a place in it by `devicePixelRatio`. `tap` and `hold` also find [an element](#touch-an-element) with `--selector <css>` or `--text <words>`. A pinch goes from one distance between the fingers to another. Two gestures asked for at once are done one after the other. |
 
 All commands take these options:
@@ -41,7 +41,12 @@ All commands take these options:
 
 `doctor` and the commands from `open` to `touch` also take `--target` or `-t`, which chooses the browser by its id, its
 alias, or the serial number or the name of its device. Those from `eval` to `touch` also take `--current-tab`, for
-[the tab that the browser shows](#the-page-in-use).
+[the tab that the browser shows](#the-page-in-use). From `open` to `touch`, all but `console` take `--dialogs accept`,
+which answers yes to [the questions of the page](#the-dialog-boxes-of-the-page).
+
+After an update of cdphone, the next command stops the service of the other version, starts its own with the same
+options, and says so on the error output. The page in use then has to be opened again. When a program is connected to a
+port, the service is left as it is, with a warning that names this port, and refuses the commands that it does not know.
 
 ## Targets
 
@@ -50,8 +55,13 @@ A target is one browser on one device, such as `R5CT1234:chrome` for a phone who
 opens a DevTools socket, and the WebViews that their application allows to debug, as
 `R5CT1234:webview:com.example.app`.
 
-Without `--target`, a command uses the only browser found on the phones. If there are several, it fails and lists them.
-It never uses the browser of the computer instead: a script that means to test a phone should not pass somewhere else.
+Without `--target`, a command uses the only browser of the only phone. If there are several, it fails and lists them.
+This is so even if a single phone is ready, as the same command would go to another one once you have unlocked it. To
+always use the same one, name it in the environment variable `CDPHONE_TARGET`, or in the `target` of the
+[configuration](configuration.md). `-t` goes before both.
+
+A command never uses the browser of the computer instead: a script that means to test a phone should not pass somewhere
+else.
 
 When no browser is open on the phone, `open` opens the one that the phone uses for its links if cdphone can drive it, or
 else the first one installed among Chrome, Brave, Samsung Internet, Edge and a few others, and says which one on the
@@ -91,10 +101,10 @@ you were reading. If you have just opened another one in the background, they ca
 
 `--current-tab` makes a command act on the tab that the browser shows, whatever `open` has done. A tab that you have
 opened in the background is not used, and the command fails when no tab is shown. cdphone leaves the tab when the
-command ends, or 10 seconds after the last look at its console, and keeps nothing of what it said. If you hide the page
-during a touch, cdphone stays until you come back to it, as the page would otherwise never see the finger go up. On a
-phone, its dialog boxes wait for you, while cdphone accepts those of the page that it has opened. `--since` and
-`--follow` stay with the tab where they have begun, even when you show another one.
+command ends, two seconds after the last touch, key or text, or 10 seconds after the last look at its console, and keeps
+nothing of what it said. If you hide the page during a touch, cdphone stays until you come back to it, as the page would
+otherwise never see the finger go up. `--since` and `--follow` stay with the tab where they have begun, even when you
+show another one.
 
 A page hidden by another tab, or by another application of the phone, draws nothing and takes no touch. So each command
 brings its page to the front, except `console`, `eval --background` and `shot --source screen`, which shows the screen
@@ -111,6 +121,28 @@ browser does not come to the front, or leaves it before the end, they
 it for about two seconds, then go on without it.
 
 A WebView opens no tab: the commands use the page that the application shows, and `open` loads its address there.
+
+### The dialog boxes of the page
+
+A dialog box, such as that of `confirm()`, blocks its page until somebody answers it. cdphone does while a command works
+on the page: it closes an `alert`, lets a page be left, and answers no to `confirm` and `prompt`. A line on the error
+output gives the question. With `--dialogs accept`, it answers yes, and leaves the text that a `prompt` proposes. The
+console keeps them all.
+
+Many pages ask a moment after the click, once a request has ended. So with `--dialogs`, `touch`, `type` and `key` wait
+for a question for two seconds at most, and for another one for 0.4 seconds after each answer. A question that comes
+later is for the next command, which needs `--dialogs accept` too.
+
+On a phone, a dialog box that opens between two commands is for you. If you leave it open, the next command answers it.
+With `--current-tab`, it is always for you: a line on the error output gives the question, and the page does nothing
+else before your answer. With `--dialogs`, cdphone answers there too, even what an earlier command has left open, or
+what the page has asked within two seconds of a touch, a key or a text. `key back` closes these boxes as well. cdphone
+does not see one that opens later: until you answer it on the phone, the commands end with `timeout`.
+
+The browser of the computer has no window by default, so nobody would see its dialog boxes. Between two commands, they
+get the same answer as during the last one, which is no without `--dialogs accept`. When it was no, the next command
+gives the question. In a tab that only `--current-tab` uses, such as one that the page has opened, this ends two seconds
+after the last touch, key or text. A box that opens later blocks this tab: `open` its address instead.
 
 ## Touch an element
 
@@ -156,6 +188,9 @@ Run it with `cdphone eval --file place.js`, then give the two numbers to `touch`
 Every touch tells what was under the first finger: the button, the link or the field if there was one, or else the
 element itself. If it is disabled, a line on the error output says so, as the page may then ignore the touch.
 
+On a page that is wider than the screen of the phone, Android waits for a second tap, which would zoom in. The page
+only gets the click after that, so `touch tap` takes 0.4 seconds more there.
+
 ## Type a text
 
 ```console
@@ -185,7 +220,8 @@ the error output says what to check:
 The text is not written in the log of the service, but your shell keeps the commands that you type. Give a password with
 `--file <path>`, or through a pipe with `--file -`. The end of the last line is left out.
 
-A shell can also change the text. Put it in a file, in UTF-8, if it has double quotes in
+A text that starts with a dash goes last, after `--`, as in `cdphone type --into "#degrees" -- "-5"`. A shell can also
+change the text. Put it in a file, in UTF-8, if it has double quotes in
 [Windows PowerShell](troubleshooting.md#windows-powershell-changes-the-quotes-and-the-accents), or if it starts with a
 slash in [Git Bash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash). The pipe of Windows PowerShell also
 replaces the accents by question marks, unless you set `$OutputEncoding` first.
@@ -260,7 +296,7 @@ the first message of the page had already been read, and the page had then writt
 
 ```console
 $ cdphone devices --json
-{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This computer","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic"},"gatewayPort":9322}]}}
+{"ok":true,"durationMs":3,"data":{"devices":[{"serial":"local","label":"This computer","driver":"local","state":"ready"}],"targets":[{"id":"local:default","driver":"local","serial":"local","browser":{"slug":"default","name":"Chrome","version":"151.0.7922.34"},"headless":true,"capabilities":{"cdp":true,"eval":true,"screenshot":["page"],"touch":"synthetic"},"gatewayPort":9322}]}}
 
 $ cdphone open examples/pages/scene.html --wait -t local --json
 {"ok":true,"target":"local:default","durationMs":512,"data":{"url":"http://localhost:4780/scene.html","status":200}}
@@ -278,10 +314,10 @@ $ cdphone console --since 2 -t local --json
 | Command | Fields of `data` |
 |---|---|
 | `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the computer, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
-| `down` | `wasRunning`, and `warnings` if it was: a list of what could not be cleaned up, such as the settings of a phone that is gone. |
+| `down` | `wasRunning`, and `warnings`, a list of what could not be cleaned up, such as the settings of a phone that is gone. When a service that was killed had left phones changed, also `restored`, the names of those that have got their setting back. When nothing was running and no phone was changed, there is neither. |
 | `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
 | `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Some have `otherBrowsers`. Also `targets`. |
-| `open` | `url`, the address after any redirection, and `status`, the HTTP status, or `null` where there is none, as for `about:blank`. |
+| `open` | `url`, the address after any redirection, without the name and the password that it can hold, and `status`, the HTTP status, or `null` where there is none, as for `about:blank`. |
 | `eval` | `type`, the JavaScript type, and `value`, which is `null` for `undefined`. With `--no-await`, a promise gives the type `promise` and the value `null`. |
 | `shot` | `path`, the full path of the image, `width` and `height`, its size in pixels, and `bytes`, the size of the file. |
 | `console` | `entries` and `cursor`. |
@@ -293,10 +329,10 @@ $ cdphone console --since 2 -t local --json
 - `otherBrowsers` lists the browsers of a phone that cdphone sees and does not drive yet: `["Firefox"]`.
 - The `label` of a device is the name that a phone is sold under, or else its model. Its `state` is `ready`, `locked`,
   `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one comes with an `error`, which looks like that of
-  a command.
+  a command, and so does `no_browser` when `open` would find no browser to open there, unless `-t` names one.
 - In `targets`, `id` is what `--target` takes, and `gatewayPort` the port for your own scripts, or `null` as long as the
   target has none. `browser` gives the `name` and the `version`, `alias` the short name that you chose, if any, and
-  `capabilities.screenshot` what `shot --source` accepts.
+  `capabilities.screenshot` what `shot --source` accepts. `headless` is `true` when the browser has no window.
 - An entry of the console has `seq`, its number, `ts`, its time in milliseconds since 1970, `kind` (`log`, `debug`,
   `info`, `warning`, `error`, `exception` or `browser`), `text` and, when they are known, `url` and `line`. With
   `--follow`, each line is one entry alone.

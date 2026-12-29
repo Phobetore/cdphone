@@ -21,13 +21,18 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
 - The file server only answers requests sent to `localhost` or `127.0.0.1`, so that a site cannot read the files through
   a name of its own. It also tells browsers to refuse the files to the pages of another site, which could otherwise load
   a script and read it. It never leaves the directory that it serves, even through a link.
+- cdphone sends nothing to anyone. Its errors, its warnings and its log never repeat what you give to `cdphone type`,
+  and the name and the password of an address such as `https://name:password@example.com` are left out of them, of the
+  answer of `open` and of the console. What the page itself says is another matter: a later command can give a question
+  that holds what you have typed.
 - A project that you have cloned cannot use its `cdphone.config.json` to run a program, serve a directory outside of
   it, or turn off the checks of the ports. Only [your own file](docs/configuration.md#your-own-settings) can.
 
 ## What it does not
 
 - The ports of the targets have no password, like those of Chrome itself. Any program that runs on the computer can use
-  them, and drive the browser of the phone with the sites where you are signed in.
+  them, and drive the browser of the phone with the sites where you are signed in. A script that you write reaches them
+  too: [keep them safe](docs/scripting.md#keep-your-own-tabs-and-sessions-safe).
 - Any program of the computer, any app of the phone, and any page that you open from there can read the served files. Do
   not serve a directory that holds secrets. When nothing is served yet, `open` with a file serves the whole directory of
   this file, with [a few exceptions](docs/commands.md#files-and-the-served-directory).
@@ -40,7 +45,13 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
   run cdphone in a project that you do not know.
 - With `gateway.raw`, only the checks of the browser itself apply to web pages.
 
-Run `cdphone down` when you have finished, and turn off USB debugging on a phone that you no longer use for this.
-
 A way around one of the protections above is a vulnerability, and so is anything that lets a page, a served file or a
 phone run a program on the computer.
+
+## When you give a phone back
+
+Run `cdphone down` when you have finished. When you no longer use a phone for this, and before you sell it, lend it or
+return it, open its developer options:
+
+1. Choose "Revoke USB debugging authorizations", so that no computer is trusted any more.
+2. Turn off "USB debugging", or the developer options as a whole.

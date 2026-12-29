@@ -75,7 +75,7 @@ class LocalDriver implements Driver {
       throw new ToolError('unsupported_on_target', `${id} cannot ${action}`);
     };
     return {
-      descriptor: describe(slot.backend, browserOf(slot)),
+      descriptor: this.#describe(slot.backend, browserOf(slot)),
       deviceName: this.#slots.length === 1 ? 'this computer' : undefined,
       cdpBase: async () => browserOf(slot).chrome.base,
       wake: async () => {},
@@ -104,13 +104,25 @@ class LocalDriver implements Driver {
     if (this.#slots.length === 0) return { devices: [], targets: [] };
     await Promise.all(this.#slots.map((slot) => this.#keepRunning(slot)));
 
-    const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? describe(backend, browser) : []));
+    const targets = this.#slots.flatMap(({ backend, browser }) => (browser ? this.#describe(backend, browser) : []));
     const status: DeviceStatus = {
       serial: SERIAL, label: 'This computer', driver: 'local', state: targets.length > 0 ? 'ready' : 'unavailable',
     };
     const error = this.#slots.find(({ failure }) => failure)?.failure?.error;
     if (error) Object.assign(status, { hint: error.hint, error: error.toBody() });
     return { devices: [status], targets };
+  }
+
+  #describe(backend: string, { version: { Browser }, path }: NonNullable<Slot['browser']>): TargetDescriptor {
+    const [product = '', number = ''] = Browser.split('/');
+    return {
+      id: `${SERIAL}:${backend}`,
+      driver: 'local',
+      serial: SERIAL,
+      browser: { slug: backend, name: nameOfBrowser(path, product), version: number },
+      ...(this.cfg.headless && { headless: true }),
+      capabilities: CAPABILITIES,
+    };
   }
 
   async #keepRunning(slot: Slot): Promise<void> {
@@ -160,17 +172,6 @@ class LocalDriver implements Driver {
   #finishLater(removal: Promise<void>): void {
     this.#removals = Promise.all([this.#removals, removal]);
   }
-}
-
-function describe(backend: string, { version: { Browser }, path }: NonNullable<Slot['browser']>): TargetDescriptor {
-  const [product = '', number = ''] = Browser.split('/');
-  return {
-    id: `${SERIAL}:${backend}`,
-    driver: 'local',
-    serial: SERIAL,
-    browser: { slug: backend, name: nameOfBrowser(path, product), version: number },
-    capabilities: CAPABILITIES,
-  };
 }
 
 function browserOf({ backend, browser, failure }: Slot): NonNullable<Slot['browser']> {

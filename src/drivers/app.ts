@@ -109,7 +109,7 @@ export async function notShown(handle: TargetHandle, budget: Budget, absence?: A
 }
 
 export function absenceOf(
-  handle: TargetHandle,
+  handle: Pick<TargetHandle, 'descriptor' | 'deviceName'>,
   { problem, hint }: Absence = { problem: 'stays behind another application of the phone' },
 ): ToolError {
   const what = isWebView(handle.descriptor.id) ? 'application' : 'browser';
