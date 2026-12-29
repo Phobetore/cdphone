@@ -5,6 +5,7 @@ import {
 } from '../adb/parse.js';
 import { getVersion, type CdpVersion } from '../cdp/http.js';
 import { hintFor, ToolError, toToolError, withTimeout } from '../core/errors.js';
+import type { AndroidKey } from '../pages/keys.js';
 import {
   browserFor, findInstalled, launcherOf, nameForSlug, noneInstalled, notOpen, slugForPackage,
 } from './browsers.js';
@@ -20,6 +21,8 @@ const END = 'cdphone-end';
 // "dumpsys window" is slow enough to disturb what is being measured on the phone.
 const LOCK_CHECK_INTERVAL_MS = 10_000;
 const RETRY_DELAY_MS = 10_000;
+/** How long nothing has to use a phone before its screen may be off. To wake it takes 140 ms. */
+const ALONE_MS = 10_000;
 // A browser that Android has frozen in the background accepts connections, and never answers.
 const ANSWER_LIMIT_MS = 5000;
 /** How long a browser can go unnoticed once it answers, when it has just left a request without an answer. */
@@ -29,6 +32,10 @@ const LOOK_LIMIT_MS = 2000;
 const FIRST_LOOK_LIMIT_MS = 10_000;
 /** A phone that is hard at work can leave a command or two without an answer, while its browser is fine. */
 const FAILURE_LIMIT = 3;
+
+const KEY_CODES: Record<AndroidKey, string> = {
+  back: 'KEYCODE_BACK', 'home-screen': 'KEYCODE_HOME', recents: 'KEYCODE_APP_SWITCH',
+};
 
 const CAPABILITIES: Capabilities = {
   cdp: true, eval: true, screenshot: ['page', 'screen'], touch: 'real',
@@ -93,6 +100,10 @@ interface Phone {
   readonly ownRoutes: Map<number, number>;
   /** Set when the phone does not respond at all, unless it was ready just before. It is then left alone for a while. */
   silence?: { error: ToolError; retryAt: number };
+  /** When a command or a script has used it last. */
+  usedAt: number;
+  /** While its screen is being turned on. */
+  waking?: Promise<void>;
   /** The last check that has succeeded. */
   lockCheck?: { at: number; isLocked: boolean };
   screen?: Screen;
@@ -173,7 +184,10 @@ class AndroidDriver implements Driver {
         const { phone, socket } = this.#find(id);
         return this.#openPort(phone, socket);
       },
-      wake: async () => { await shell('input keyevent KEYCODE_WAKEUP'); },
+      wake: (isForced) => this.#wake(phone, isForced),
+      pressKey: async (key, times) => {
+        await shell(`input keyevent ${Array(times).fill(KEY_CODES[key]).join(' ')}`);
+      },
       isLocked: async () => {
         const answer = await readWindow(this.#adb, serial, deviceName);
         return parseKeyguard(answer) === true || parseAwake(answer) === false;
@@ -212,7 +226,7 @@ class AndroidDriver implements Driver {
     if (!found) throw noneInstalled(label, wanted);
     const { browser, activity } = found;
     // Some phones refuse it, and their screen may well be on.
-    await this.#adb.shell(serial, 'input keyevent KEYCODE_WAKEUP').catch(() => {});
+    await this.#wake(phone, true).catch(() => {});
     const problem = await this.#startActivity(serial, `-W -n ${quoteForDeviceShell(activity)}`).catch((e: unknown) => {
       // It is only slow to be displayed.
       if (toToolError(e).code !== 'timeout') throw e;
@@ -227,14 +241,33 @@ class AndroidDriver implements Driver {
     return { id: `${serial}:${browser.slug}`, name: browser.name };
   }
 
+  /** One clock for all that uses the phone: the commands, the scripts, and each of its browsers. */
+  async #wake(phone: Phone, isForced = false): Promise<void> {
+    const now = this.#now();
+    const wasAlone = now - phone.usedAt > ALONE_MS;
+    phone.usedAt = now;
+    if (wasAlone || isForced) {
+      const waking = this.#adb.shell(phone.serial, 'input keyevent KEYCODE_WAKEUP').then(() => {});
+      phone.waking = waking;
+      const forget = () => { if (phone.waking === waking) phone.waking = undefined; };
+      waking.then(forget, forget);
+    }
+    await phone.waking;
+  }
+
   /** Brings the task of an application to the front as it is, without opening anything in it. */
   async #bringToFront(id: string, app: string): Promise<void> {
-    const { phone: { serial, launchers } } = this.#find(id);
+    const { phone } = this.#find(id);
+    const { serial, launchers } = phone;
     const activity = launchers.get(app) ?? await launcherOf(this.#adb, serial, app);
     if (activity === undefined) throw new Error(`${app} has no icon to open it with`);
     launchers.set(app, activity);
     const what = '-a android.intent.action.MAIN -c android.intent.category.LAUNCHER';
-    const problem = await this.#startActivity(serial, `${what} -n ${quoteForDeviceShell(activity)}`);
+    // The user may have just turned the screen off, which also hides the application.
+    const [problem] = await Promise.all([
+      this.#startActivity(serial, `${what} -n ${quoteForDeviceShell(activity)}`),
+      this.#wake(phone, true).catch(() => {}),
+    ]);
     if (problem) throw new Error(problem);
   }
 
@@ -726,6 +759,7 @@ function newPhone(serial: string, reversePorts: ReversePorts): Phone {
     sockets: new Map(),
     reversePorts,
     ownRoutes: new Map(),
+    usedAt: -Infinity,
     staysOn: false,
     stayOnRetryAt: -Infinity,
   };
@@ -734,6 +768,7 @@ function newPhone(serial: string, reversePorts: ReversePorts): Phone {
 function disconnect(phone: Phone): void {
   phone.connected = false;
   phone.losses++;
+  phone.usedAt = -Infinity;
   // Two emulators can have the same serial number, one after the other.
   phone.name = undefined;
   phone.launchers.clear();

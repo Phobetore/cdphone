@@ -1,4 +1,5 @@
 import type { ErrorBody } from '../core/errors.js';
+import type { AndroidKey } from '../pages/keys.js';
 
 export interface Capabilities {
   cdp: boolean;
@@ -36,7 +37,13 @@ export interface TargetHandle {
    * can come back on another port.
    */
   cdpBase(): Promise<string>;
-  wake(): Promise<void>;
+  /**
+   * Turns the screen on, unless something has used the device in the last seconds: its screen then stays on, as long as
+   * the user does not turn it off. To be called before each use. With "isForced", does it in any case.
+   */
+  wake(isForced?: boolean): Promise<void>;
+  /** Presses a key of the device itself, this many times. Absent when the browser runs on this computer. */
+  pressKey?(key: AndroidKey, times: number): Promise<void>;
   /** Whether the screen is locked or off at this moment. It then cannot be captured, and neither can the page. */
   isLocked(): Promise<boolean>;
   /**

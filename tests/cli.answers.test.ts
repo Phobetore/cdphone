@@ -21,14 +21,18 @@ Usage:
   cdphone status
   cdphone devices
   cdphone open <url|file> [--wait-for <expr>] [--wait]
-  cdphone eval <expr> | --file <script.js>  [--no-await]
+  cdphone eval <expr> | --file <script.js>  [--no-await] [--background]
   cdphone shot [--out <file.png>] [--source page|screen] [--no-preview]
   cdphone console [--since <seq>] [--follow]
   cdphone info
+  cdphone type <text> | --file <path|->  [--into <selector>] [--clear]
+  cdphone key <name> [--times <n>]
   cdphone touch tap <x> <y>
   cdphone touch hold <x> <y> --ms <n>
   cdphone touch swipe <x1> <y1> <x2> <y2> --ms <n>
   cdphone touch pinch <cx> <cy> <d0> <d1> --ms <n>
+  cdphone touch tap --selector <css> | --text <words>
+  cdphone touch hold --selector <css> | --text <words> --ms <n>
   All of them take --timeout <duration>, such as 500, 30s or 2m, and --json.
   From "devices" to "touch", they start the service when it is not running.
   From "open" to "touch", they also take -t or --target <id|alias|serial>, such as -t local for this computer.

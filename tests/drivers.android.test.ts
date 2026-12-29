@@ -1220,11 +1220,79 @@ test('ports lost with a connection too short to be seen are opened again', async
   assert.equal(await handle.cdpBase(), `http://127.0.0.1:${second}`);
 });
 
-test('wake turns the screen on', async (t) => {
+test('wake turns the screen on once nothing has used the phone for 10 s, whoever asks', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  const { fake, clock, driver, newDriver } = setUp({
+    [SERIAL]: { sockets: { ...sockets, Terrace_devtools_remote: await versionPort(t, {}) } }, [WIFI]: { sockets },
+  });
+  const { targets } = await scanToTheEnd(driver);
+  const [first, second, other] = await Promise.all(targets.map(({ id }) => driver.acquire(id)));
+  assert.deepEqual([first, second, other].map((handle) => handle?.descriptor.serial), [SERIAL, SERIAL, WIFI]);
+  const woken = async (...uses: Promise<void>[]) => {
+    await Promise.all(uses);
+    return fake.commands.splice(0).filter((command) => command.endsWith('shell input keyevent KEYCODE_WAKEUP')).length;
+  };
+  // The two browsers of a phone share its screen.
+  assert.equal(await woken(first!.wake(), second!.wake()), 1);
+  assert.equal(await woken(other!.wake()), 1);
+  // Each use puts off the next time, and not only those that wake the phone.
+  for (const [ms, expected] of [[9000, 0], [9000, 0], [10_000, 0], [10_001, 1], [1, 0]] as const) {
+    clock.ms += ms;
+    assert.equal(await woken(second!.wake()), expected, `after ${ms} ms`);
+  }
+  assert.equal(await woken(first!.wake(true)), 1);
+
+  // A phone that comes back may have been off, and one that refuses is not asked again and again.
+  fake.unplug(SERIAL);
+  await driver.scan();
+  fake.replug(SERIAL);
+  await scanToTheEnd(driver);
+  assert.equal(await woken(first!.wake()), 1);
+  fake.phones[WIFI]!.shell['input keyevent KEYCODE_WAKEUP'] = new Error('Injecting input events is not allowed');
+  clock.ms += 20_000;
+  await assert.rejects(other!.wake(), failsWith('internal', /not allowed/));
+  assert.equal(await woken(other!.wake()), 1);
+
+  // A second use does not begin while the screen is still coming on.
+  const slow = slowAdb(fake);
+  const patient = newDriver(slow.exec);
+  await scanToTheEnd(patient);
+  const handle = await patient.acquire(`${SERIAL}:chrome`);
+  slow.hold('KEYCODE_WAKEUP');
+  let done = 0;
+  const uses = [handle.wake(), handle.wake()].map((use) => use.then(() => { done++; }));
+  await sleep(50);
+  assert.equal(done, 0);
+  slow.release();
+  await Promise.all(uses);
+});
+
+test('an application brought to the front is shown even if the user has just turned the screen off', async (t) => {
+  const { fake, driver } = setUp({ [SERIAL]: {
+    sockets: { [CHROME]: await versionPort(t, { 'Android-Package': 'com.android.chrome' }) },
+    browsers: { 'com.android.chrome': () => {} },
+  } });
+  await driver.scan();
+  const handle = await driver.acquire(`${SERIAL}:chrome`);
+  await handle.wake();
+  assert.equal(fake.received('KEYCODE_WAKEUP').length, 1);
+  await handle.bringToFront!();
+  assert.equal(fake.received('KEYCODE_WAKEUP').length, 2);
+  fake.phones[SERIAL]!.shell['input keyevent KEYCODE_WAKEUP'] = new Error('Injecting input events is not allowed');
+  await handle.bringToFront!();
+  assert.equal(fake.received('am start').length, 2);
+});
+
+test('pressKey sends the keys of Android, in one command', async (t) => {
   const { fake, driver } = setUp({ [SERIAL]: { sockets: { [CHROME]: await versionPort(t, {}) } } });
   await driver.scan();
-  await (await driver.acquire(`${SERIAL}:chrome`)).wake();
-  assert.equal(fake.commands.at(-1), `${SERIAL} shell input keyevent KEYCODE_WAKEUP`);
+  const { pressKey } = await driver.acquire(`${SERIAL}:chrome`);
+  for (const [key, times, expected] of [
+    ['back', 2, 'KEYCODE_BACK KEYCODE_BACK'], ['home-screen', 1, 'KEYCODE_HOME'], ['recents', 1, 'KEYCODE_APP_SWITCH'],
+  ] as const) {
+    await pressKey!(key, times);
+    assert.equal(fake.commands.at(-1), `${SERIAL} shell input keyevent ${expected}`);
+  }
 });
 
 test('openUrl quotes the URL for the device shell', async (t) => {

@@ -82,8 +82,9 @@ export async function browserOfPhone(
       const webSocketDebuggerUrl = `ws://127.0.0.1:${port}/devtools/browser`;
       res.end(JSON.stringify({ ...await getVersion(base, timeoutMs), webSocketDebuggerUrl }));
     } else if (command === 'list' && !(listsOnce && lists++ > 0)) {
-      const listed = (await listTargets(base, timeoutMs)).filter((tab) => [...tabs, ...opened].includes(tab.id));
+      // Not after the wait: the test can end meanwhile, and the server with it.
       const { port } = server.address() as AddressInfo;
+      const listed = (await listTargets(base, timeoutMs)).filter((tab) => [...tabs, ...opened].includes(tab.id));
       const webSocketDebuggerUrl = `ws://127.0.0.1:${port}/devtools/page/${spareId}`;
       const spare = { id: spareId, type: 'page', title: '', url: '', webSocketDebuggerUrl };
       res.end(JSON.stringify([...(hasSpare ? [spare] : []), ...listed.map((tab) => {

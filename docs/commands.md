@@ -8,6 +8,8 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 - [Targets](#targets)
 - [Files and the served directory](#files-and-the-served-directory)
 - [The page in use](#the-page-in-use)
+- [Touch an element](#touch-an-element)
+- [Type a text](#type-a-text)
 - [What eval can return](#what-eval-can-return)
 - [In a terminal](#in-a-terminal)
 - [Results and exit codes](#results-and-exit-codes)
@@ -23,11 +25,13 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
 | `open <url or file>` | Opens an address, or [a file](#files-and-the-served-directory). On a phone where no browser is open, it opens [one](#targets) first. `http://` can be left out before `localhost:<port>`, and a file can have an ending, as in `page.html?debug=1#top`. On a phone, `localhost` leads to the server that uses this port of the computer, through the cable. `--wait` also waits until the page says that it is ready, `--wait-for <expr>` until an expression is true. |
-| `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, so leave out `await`, unless you add `--no-await` to start something long and get the answer at once. |
+| `eval <expr>` | Runs JavaScript in the page and gives its value. `--file <script.js>` reads it from a file. A promise is awaited, so leave out `await`, unless you add `--no-await` to start something long and get the answer at once. `--background` leaves the page [where it is](#the-page-in-use), even behind another application. |
 | `shot` | Saves a PNG of the page. `--source screen` captures the whole screen of a phone instead. `--out <file.png>` chooses the file. Without it, the image goes in the directory `cdphone-out`, which you may want git to ignore. In a terminal with 24-bit colour, a small preview follows, which `--no-preview` leaves out. |
 | `console` | Gives the messages and the errors of the page, and tells when it has crashed. `--since <seq>` only gives those that follow this number, which is the `cursor` of the previous answer. `--follow` goes on with the next ones as they come, one line of JSON for each, until you interrupt it or, with `--timeout`, until this time has passed. Use `--timeout` when another program reads them: if it stops, cdphone only notices it with the next message. |
 | `info` | Describes the device, the browser, the screen and the WebGL support that the page gets. |
-| `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. The image that `shot` takes on a phone has more: divide a place in it by `devicePixelRatio`. A pinch goes from one distance between the fingers to another. Two gestures asked for at once are done one after the other. |
+| `type <text>` | Puts [a text](#type-a-text) in the field that has the focus. `--into <selector>` touches a field first. `--clear` replaces what the field holds, or only empties it when there is no text. `--file <path>` reads the text from a file, or from the standard input with `-`. |
+| `key <name>` | Presses a key of the page: `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown` or any character, alone or after `ctrl+`, `shift+`, `alt+` and `meta+`, as in `ctrl+a`. `--times <n>` repeats it. On a phone, `back`, `home-screen` and `recents` are the keys of Android, 100 times at most. One `back` closes the keyboard if it is open. Otherwise, it goes back in the browser. |
+| `touch` | `tap <x> <y>`, `hold <x> <y> --ms <n>`, `swipe <x1> <y1> <x2> <y2> --ms <n>` or `pinch <cx> <cy> <d0> <d1> --ms <n>`, in CSS pixels. The image that `shot` takes on a phone has more: divide a place in it by `devicePixelRatio`. `tap` and `hold` also find [an element](#touch-an-element) with `--selector <css>` or `--text <words>`. A pinch goes from one distance between the fingers to another. Two gestures asked for at once are done one after the other. |
 
 All commands take these options:
 
@@ -93,15 +97,83 @@ phone, its dialog boxes wait for you, while cdphone accepts those of the page th
 `--follow` stay with the tab where they have begun, even when you show another one.
 
 A page hidden by another tab, or by another application of the phone, draws nothing and takes no touch. So each command
-brings its page to the front, except `console` and `shot --source screen`, which shows the screen as it is. If a script
-of yours works [through the port](scripting.md#puppeteer-playwright-and-others) at the same time, this hides its tab.
+brings its page to the front, except `console`, `eval --background` and `shot --source screen`, which shows the screen
+as it is. If a script of yours works [through the port](scripting.md#puppeteer-playwright-and-others) at the same time,
+this hides its tab.
 
-On a phone, `open`, `touch` and a `shot` of the page only succeed with the page on the screen. If the browser does not
-come to the front, or leaves it before the end, they
+`eval --background` does not wake the phone either. A page that is hidden still runs its scripts and uses the network,
+but its timers go off once per second at most, and `requestAnimationFrame` never does. After a while, Android can freeze
+the browser: nothing answers any more, and the command ends with `timeout`.
+
+On a phone, `open`, `touch`, `type`, `key` and a `shot` of the page only succeed with the page on the screen. If the
+browser does not come to the front, or leaves it before the end, they
 [fail within a few seconds](troubleshooting.md#the-browser-stays-behind-another-application). `eval` and `info` wait for
 it for about two seconds, then go on without it.
 
 A WebView opens no tab: the commands use the page that the application shows, and `open` loads its address there.
+
+## Touch an element
+
+`touch tap` and `touch hold` find an element by a CSS selector, or by the words that it shows:
+
+```console
+$ cdphone touch tap --selector "#send" -t local
+✓ Tapped button "Send"   Chrome on this computer
+
+$ cdphone touch tap --text "sign in" -t local
+✓ Tapped a "Sign in"   Chrome on this computer
+```
+
+cdphone scrolls to the element if needed, waits until it no longer moves, then touches its centre. This also works while
+the keyboard of the phone is open. What is missing, hidden or covered has one second to change, as a menu takes a moment
+to open. The command then fails, and touches nothing:
+
+- `--selector` takes the first match that is shown. For a box or a switch that the page hides to draw its own, cdphone
+  touches its label.
+- `--text` looks for whole words, whatever their capitals: `OK` is not found in "Cookies". The label of an icon and the
+  hint of a field count too. An element that shows these words and no others is preferred, and waited for during this
+  second. When there are several, the only button or link among them is touched, rather than a title. Otherwise, the
+  error lists them with a selector for each.
+- When something covers the centre of the element, such as a banner, the error names it.
+
+Both also look inside the open shadow roots, but not inside the frames, which only take coordinates.
+
+Every touch tells what was under the first finger: the button, the link or the field if there was one, or else the
+element itself. If it is disabled, a line on the error output says so, as the page may then ignore the touch.
+
+## Type a text
+
+```console
+$ cdphone type "me@example.com" --into "#email" -t local
+✓ Typed 14 characters   input "Email"   Chrome on this computer
+
+$ cdphone key enter -t local
+✓ Pressed enter   Chrome on this computer
+```
+
+`--into` touches the field as `touch` does, which opens the keyboard of the phone, and writes after what the field
+holds. Without it, the text goes where the cursor is, even inside a frame or a shadow root.
+
+The page gets the text in one piece, with the events `beforeinput` and `input`, as when a keyboard suggests a word. If
+it waits for the event `keydown`, use `key`.
+
+No text is lost without a word. The command fails when no field has the focus, when the field is read-only or disabled,
+and when it takes nothing of the text. When only you can tell whether all is well, the command succeeds, and a line on
+the error output says what to check:
+
+- The field only holds a part of the text, because of its `maxlength`, or of a script that removes the letters.
+- The page has got the text, but the field does not hold it: the page has refused it, or used it at once, as some chats
+  do.
+- With `--clear`, the field holds the same as before, and more than the text: the page may have put the old one back.
+- The field is in the frame of another site, where cdphone cannot look.
+
+The text is not written in the log of the service, but your shell keeps the commands that you type. Give a password with
+`--file <path>`, or through a pipe with `--file -`. The end of the last line is left out.
+
+A shell can also change the text. Put it in a file, in UTF-8, if it has double quotes in
+[Windows PowerShell](troubleshooting.md#windows-powershell-changes-the-quotes-and-the-accents), or if it starts with a
+slash in [Git Bash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash). The pipe of Windows PowerShell also
+replaces the accents by question marks, unless you set `$OutputEncoding` first.
 
 ## What eval can return
 
@@ -125,7 +197,7 @@ $ cdphone eval "Array.from([1, NaN, Infinity], String)" -t local --json
 
 Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
 single quotes, or use `--file`. Git Bash changes
-[what starts with a slash](troubleshooting.md#javascript-that-starts-with-a-slash-fails-in-git-bash).
+[what starts with a slash](troubleshooting.md#git-bash-changes-what-starts-with-a-slash).
 
 ## In a terminal
 
@@ -168,7 +240,7 @@ A page that the server answers with an error, such as 404, has loaded all the sa
 
 ## What each command returns
 
-The commands that a script reads most answer like this. Before the last two,
+The commands that a script reads most answer like this. Before the two that read the console,
 the first message of the page had already been read, and the page had then written `low on memory`:
 
 ```console
@@ -199,7 +271,9 @@ $ cdphone console --since 2 -t local --json
 | `shot` | `path`, the full path of the image, `width` and `height`, its size in pixels, and `bytes`, the size of the file. |
 | `console` | `entries` and `cursor`. |
 | `info` | `target`, `device` and `page`. |
-| `touch` | Nothing: `{}`. |
+| `type` | `field`, what has taken the text, described like `hit` below, and `length`, how many characters of the text it holds. An emoji counts for one. |
+| `key` | Nothing: `{}`. |
+| `touch` | `hit`, what was under the first finger: its `tag`, its `text`, cut after 80 characters, and a `selector` that finds it again, or `null` if there is none. It is `null` when there was nothing, as out of the page, and left out when the page was too busy to tell. What is typed in a field is never given. |
 
 - The `label` of a device is the name that a phone is sold under, or else its model. Its `state` is `ready`, `locked`,
   `no_browser`, `unauthorized`, `offline` or `unavailable`. The last one comes with an `error`, which looks like that of

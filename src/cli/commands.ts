@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, parse, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
@@ -6,10 +6,13 @@ import { loadConfig, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
-import type { ConsoleEntry, Gesture } from '../pages/page-session.js';
+import { readState } from '../core/state.js';
+import { version } from '../core/version.js';
+import type { ConsoleEntry, Gesture, Press } from '../pages/page-session.js';
 import { callService, NoService, STOPPING } from '../service/client.js';
 import type { ServiceStatus } from '../service/server.js';
 import type { Flags, Parsed } from './args.js';
+import { readScript, readTypedText } from './input.js';
 import { findOrStart, findRunning, leftOut, startBudget } from './lifecycle.js';
 import { commandLine, toJson } from './output.js';
 import type { Style } from './ui/style.js';
@@ -35,6 +38,8 @@ type Ask = <T>(body?: object, limitMs?: number) => Promise<Envelope<T>>;
 const ANSWER_MARGIN_MS = 2000;
 const HINT_LIMIT_MS = 2000;
 const FOLLOW_MS = 250;
+/** The commands that the service of any version knows. */
+const KNOWN_FROM_START = ['status', 'devices', 'open', 'eval', 'shot', 'console', 'info', 'touch'];
 
 /** What ends the name of a file rather than that of a site, among what somebody can want to open. */
 const FILE_EXTENSIONS = [
@@ -45,7 +50,8 @@ const FILE_EXTENSIONS = [
 /** What each command does, for whoever waits for it. */
 const ACTIVITIES: Record<string, string> = {
   eval: 'Running the script', shot: 'Taking the image', console: 'Reading the console', touch: 'Touching the page',
-  info: 'Asking the device and its browser', devices: 'Looking for phones', status: 'Asking the service',
+  type: 'Typing the text', key: 'Pressing the key', info: 'Asking the device and its browser',
+  devices: 'Looking for phones', status: 'Asking the service',
 };
 
 /**
@@ -63,6 +69,7 @@ export async function runOnService(
   const activity = ACTIVITIES[command] ?? `Opening ${first}`;
   const ask = connect(command, flags, config, budget, out, activity);
   out.wait(activity);
+  await checkVersion(command, flags, budget);
   switch (command) {
     case 'open': {
       const page = fileIn(first);
@@ -73,20 +80,46 @@ export async function runOnService(
         : open({ url: checkAddress(first, out) }, flags, ask, out);
     }
     case 'eval': {
-      const { file } = flags;
+      const { file, background } = flags;
       const expression = file === undefined ? first : await readScript(file);
-      const answer = await ask({ expression, awaitPromise: !flags.noAwait });
+      const answer = await ask({ expression, awaitPromise: !flags.noAwait, background });
       return answer.ok ? answer : { ...answer, error: aboutScript(answer.error, file !== undefined) };
     }
     case 'shot':
       return shot(flags, ask, out);
     case 'console':
       return flags.follow ? follow(flags, ask, out) : ask({ since: flags.since });
-    case 'touch':
-      return ask({ gesture: gestureOf(positionals, flags.ms) });
+    case 'type': {
+      const { file, into, clear } = flags;
+      const text = file === undefined ? first : await readTypedText(file, config, flags, budget, out);
+      return ask({ text, into, clear }, timeLeft(budget, flags));
+    }
+    case 'key':
+      return ask({ key: first, times: flags.times });
+    case 'touch': {
+      const { selector, text: words } = flags;
+      const element = selector === undefined && words === undefined ? undefined : { selector, text: words };
+      return ask({ gesture: gestureOf(positionals, flags.ms), element });
+    }
     default:
       return ask();
   }
+}
+
+/**
+ * A service goes on running after an update of cdphone. Refuses what it may not know, and could ignore without a word.
+ */
+async function checkVersion(command: string, flags: Flags, budget: Budget): Promise<void> {
+  const { background, selector, text } = flags;
+  if (KNOWN_FROM_START.includes(command) && !background && selector === undefined && text === undefined) return;
+  const state = await readState();
+  if (!state || state.version === version) return;
+  // The file can be that of a service that is gone.
+  const running = await findRunning(budget);
+  if (!running || running.version === version) return;
+  throw new ToolError('bad_usage', `The service that runs is that of another version, cdphone ${running.version}`, {
+    hint: 'Run "cdphone down", then this command again.',
+  });
 }
 
 /** Gives the means to send this command to the service, which the first request starts if needed. */
@@ -96,7 +129,8 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
   const send = async <T>(body: object | undefined, timeoutMs: number) => {
     const limits = { timeoutMs: timeoutMs + ANSWER_MARGIN_MS };
     const { target, currentTab } = flags;
-    const answer = await callService<T>(command, { ...body, target, currentTab, timeoutMs }, limits);
+    const { note, ...answer } = await callService<T>(command, { ...body, target, currentTab, timeoutMs }, limits);
+    for (const line of note?.split('\n') ?? []) out.note(line);
     if (flags.timeoutMs !== undefined && !answer.ok && answer.error.code === 'timeout') {
       // The service only knows what the previous steps have left of the time. Any other limit is one of its own, which
       // --timeout does not change.
@@ -128,7 +162,9 @@ function connect(command: string, flags: Flags, config: Config, budget: Budget, 
     } catch (e) {
       if (!(e instanceof NoService)) throw e;
     }
-    const { data: { alreadyRunning } } = await findOrStart(config, budget, { onStart });
+    // Without --timeout, the start has all of its own time, whatever somebody took to write a text before.
+    const start = flags.timeoutMs === undefined ? startBudget(config) : budget;
+    const { data: { alreadyRunning } } = await findOrStart(config, start, { onStart });
     if (out.canWait && !alreadyRunning) out.note(`Started ${describeService()}`);
     out.wait(activity);
     return send<T>(body, Math.min(timeoutMs, timeLeft(budget, flags)));
@@ -158,8 +194,7 @@ function fileIn(text: string): PageFile | undefined {
 }
 
 async function open(place: Place, { wait, waitFor }: Flags, ask: Ask, out: Output): Promise<Envelope<unknown>> {
-  const { note, ...answer } = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
-  for (const line of note?.split('\n') ?? []) out.note(line);
+  const answer = await ask<{ url: string; status: number | null }>({ ...place, waitFor: wait || waitFor });
   // In a terminal, the result tells it well enough.
   if (answer.ok && (answer.data.status ?? 0) >= 400 && !out.style) {
     out.warn(`${answer.data.url} answered ${answer.data.status}`);
@@ -240,16 +275,6 @@ function checkAddress(text: string, { style }: Output): string {
   throw new ToolError('bad_usage', `File not found: ${resolve(text)}`, {
     hint: 'Check the path of this file. An address must start with http://, https://, data: or about:.',
   });
-}
-
-async function readScript(path: string): Promise<string> {
-  try {
-    return await readFile(path, 'utf8');
-  } catch (e) {
-    throw new ToolError('bad_usage', `Cannot read ${resolve(path)}: ${toToolError(e).message}`, {
-      hint: 'Check the path given to --file.',
-    });
-  }
 }
 
 /** What to say of an error in the code that somebody has typed, instead of an advice about the script of the page. */
@@ -367,7 +392,9 @@ async function follow(
   }
 }
 
-export function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture {
+/** Without any place, that of an element is only known by the page. */
+export function gestureOf([kind, ...numbers]: string[], ms = 0): Gesture | Press {
+  if (numbers.length === 0) return kind === 'hold' ? { kind, ms } : { kind: 'tap' };
   const [a = 0, b = 0, c = 0, d = 0] = numbers.map(Number);
   switch (kind) {
     case 'hold':

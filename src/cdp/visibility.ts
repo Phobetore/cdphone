@@ -49,14 +49,15 @@ export async function displayOf(send: Send): Promise<Display> {
 
 /**
  * Asks it in a world of its own: a page can replace what its scripts read, for example to look visible at all times.
+ * Gives nothing for an expression that fails.
  */
-async function askPage<T>(send: Send, expression: string): Promise<T> {
+export async function askPage<T>(send: Send, expression: string): Promise<T> {
   const { frameTree: { frame } } = await send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
   const { executionContextId } = await send<{ executionContextId: number }>('Page.createIsolatedWorld', {
     frameId: frame.id, worldName: WORLD,
   });
   const { result } = await send<{ result: { value: T } }>('Runtime.evaluate', {
-    expression, contextId: executionContextId, awaitPromise: true,
+    expression, contextId: executionContextId, awaitPromise: true, returnByValue: true,
   });
   return result.value;
 }

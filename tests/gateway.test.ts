@@ -742,34 +742,22 @@ test('a web page open on this computer cannot use the gateway', async (t) => {
   assert.equal(reached, 0);
 });
 
-test('the phone is woken before a message that follows more than 10 s of silence', async (t) => {
-  let now = 0;
-  t.mock.method(performance, 'now', () => now);
+test('the driver is asked to wake the phone before each message that goes there, and is waited for', async (t) => {
   const events: string[] = [];
   const browser = await fakeBrowser(t, (socket) => socket.on('message', (data) => events.push(String(data))));
+  let delayMs = 50;
   const { port } = await start(t, addressOf(browser), {
     wake: async () => {
-      await sleep(50);
+      await sleep(delayMs);
+      delayMs = 0;
       events.push('wake');
     },
   });
   const { socket } = await handshake(t, port, '/devtools/browser');
-  const say = async (messages: string[], expected: string[]) => {
-    events.length = 0;
-    for (const message of messages) socket.send(message);
-    await until(() => events.length >= expected.length, `${expected}, only ${events}`);
-    assert.deepEqual(events, expected);
-  };
-
-  // Nobody knows what the phone did before this connection.
-  await say(['a', 'b'], ['wake', 'a', 'b']);
-  now += 10_000;
-  await say(['c'], ['c']);
-  now += 10_001;
-  // The first message does not reach the phone: the next one must still wake it.
-  await say([metricsMessage(), 'd', 'e'], ['wake', 'd', 'e']);
-  now += 1;
-  await say(['f'], ['f']);
+  // The first one does not reach the phone.
+  for (const message of [metricsMessage(), 'a', 'b']) socket.send(message);
+  await until(() => events.length >= 4, `every message arrives, not only ${events}`);
+  assert.deepEqual(events, ['wake', 'a', 'wake', 'b']);
 });
 
 test('a phone that cannot be woken still receives the message', async (t) => {
@@ -932,7 +920,8 @@ test('a phone that takes no messages, or is being woken, holds the client back',
       if (!reads) socket.pause();
     });
     let finishWaking = () => {};
-    const wake = () => (reads ? new Promise<void>((resolve) => { finishWaking = resolve; }) : Promise.resolve());
+    const awake = reads ? new Promise<void>((resolve) => { finishWaking = resolve; }) : Promise.resolve();
+    const wake = () => awake;
     const { port } = await start(t, addressOf(browserPort), { wake });
     const { socket } = await handshake(t, port, '/devtools/browser');
     const count = await stall(pour(socket, COUNT));
@@ -1010,7 +999,8 @@ test('messages without any content also hold their client back', async (t) => {
   let count = 0;
   const browser = await fakeBrowser(t, (socket) => socket.on('message', () => count++));
   let finishWaking = () => {};
-  const wake = () => new Promise<void>((resolve) => { finishWaking = resolve; });
+  const awake = new Promise<void>((resolve) => { finishWaking = resolve; });
+  const wake = () => awake;
   const { port } = await start(t, addressOf(browser), { wake });
   const accepted = acceptedOn(t, port);
   const { socket } = await handshake(t, port, '/devtools/browser');

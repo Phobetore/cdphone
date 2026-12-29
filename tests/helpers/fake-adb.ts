@@ -35,6 +35,8 @@ export interface FakePhone {
   defaultBrowser: string | undefined;
   /** The package of the application that was brought to the front last. */
   front: string | undefined;
+  /** What happens when a key of Android is pressed, given as "KEYCODE_BACK". */
+  onKey: (key: string) => void;
   /** The packages of the applications that can be seen. Without them, Android does not say, like an old version. */
   seen: string[] | undefined;
   /** Ports that an application of the phone already uses: "adb reverse" cannot open them. */
@@ -75,6 +77,7 @@ export class FakeAdb {
         defaultBrowser: undefined,
         front: undefined,
         seen: undefined,
+        onKey: () => {},
         takenPorts: [],
         shell: {},
         screen: Buffer.alloc(0),
@@ -247,8 +250,6 @@ export class FakeAdb {
         return OTHER_SOCKETS + Object.entries(phone.sockets)
           .map(([name, port]) => `0000000000000000: 00000002 00000000 00010000 0001 01 ${9e5 + port} @${name}\n`)
           .join('');
-      case 'input keyevent KEYCODE_WAKEUP':
-        return '';
       case 'cmd package resolve-activity --brief -a android.intent.action.VIEW -d https://example.com':
         return activityLines(phone.defaultBrowser
           ? `${phone.defaultBrowser}/com.google.android.apps.chrome.IntentDispatcher`
@@ -260,6 +261,10 @@ export class FakeAdb {
           return pkg in phone.browsers ? activityLines(`${pkg}/${MAIN_ACTIVITY}`) : 'No activity found\n';
         }
         if (command.startsWith('am start ')) return this.#startActivity(phone, command);
+        if (command.startsWith('input keyevent ')) {
+          for (const key of command.split(' ').slice(2)) phone.onKey(key);
+          return '';
+        }
         throw new Error(`/system/bin/sh: ${command}: inaccessible or not found`);
     }
   }

@@ -16,7 +16,8 @@
 </div>
 
 Some bugs only show up on a phone. Plug it in, and cdphone opens a page there, runs JavaScript in it, reads its console,
-takes screenshots and touches the screen. Every command also speaks JSON, for scripts. Nothing to install on the phone.
+takes screenshots, touches the screen and types. Every command also speaks JSON, for scripts. Nothing to install on the
+phone.
 
 ## Install
 
@@ -41,7 +42,8 @@ cdphone open http://localhost:5173        # a site, even one served by your comp
 cdphone eval "innerWidth"                 # run JavaScript in the page
 cdphone shot --out page.png               # take a screenshot
 cdphone console --follow                  # follow the console and the errors
-cdphone touch swipe 200 600 200 100 --ms 250
+cdphone touch tap --text "Sign in"        # touch a button by its words, or by its place
+cdphone type "Ada" --into "#name"         # fill in a field
 cdphone info                              # phone, browser, graphics chip, WebGL support
 cdphone down                              # stop, and let the screen of the phone turn off again
 ```

@@ -2,6 +2,7 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { parseDuration } from '../core/config.js';
 import { ToolError, toToolError } from '../core/errors.js';
 import { version } from '../core/version.js';
+import { ANDROID_KEYS, isAndroidKey, KEY_NAMES, MAX_ANDROID_TIMES, parseKey } from '../pages/keys.js';
 import { nearest } from './nearest.js';
 
 export interface Flags {
@@ -16,12 +17,18 @@ export interface Flags {
   waitFor?: string;
   file?: string;
   noAwait?: boolean;
+  background?: boolean;
   out?: string;
   source?: string;
   noPreview?: boolean;
   since?: number;
   follow?: boolean;
   ms?: number;
+  selector?: string;
+  text?: string;
+  into?: string;
+  clear?: boolean;
+  times?: number;
   currentTab?: boolean;
   [k: string]: unknown;
 }
@@ -40,12 +47,18 @@ const OPTIONS = {
   'wait-for': { type: 'string' },
   file: { type: 'string' },
   'no-await': { type: 'boolean' },
+  background: { type: 'boolean' },
   out: { type: 'string' },
   source: { type: 'string' },
   'no-preview': { type: 'boolean' },
   since: { type: 'string' },
   follow: { type: 'boolean' },
   ms: { type: 'string' },
+  selector: { type: 'string' },
+  text: { type: 'string' },
+  into: { type: 'string' },
+  clear: { type: 'boolean' },
+  times: { type: 'string' },
   'current-tab': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
@@ -54,7 +67,7 @@ const OPTIONS = {
 export type Option = keyof typeof OPTIONS;
 
 export type CommandName = 'up' | 'down' | 'doctor' | 'status' | 'devices' | 'open' | 'eval' | 'shot' | 'console'
-  | 'info' | 'touch';
+  | 'info' | 'type' | 'key' | 'touch';
 
 export const COMMON: Option[] = ['timeout', 'json'];
 
@@ -72,8 +85,8 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
   devices: { usage: ['devices'], options: [] },
   open: { usage: ['open <url|file> [--wait-for <expr>] [--wait]'], options: ['target', 'wait', 'wait-for'] },
   eval: {
-    usage: ['eval <expr> | --file <script.js>  [--no-await]'],
-    options: ['target', 'file', 'no-await', 'current-tab'],
+    usage: ['eval <expr> | --file <script.js>  [--no-await] [--background]'],
+    options: ['target', 'file', 'no-await', 'background', 'current-tab'],
   },
   shot: {
     usage: ['shot [--out <file.png>] [--source page|screen] [--no-preview]'],
@@ -84,14 +97,21 @@ export const COMMANDS: Record<CommandName, { usage: string[]; options: Option[] 
     options: ['target', 'since', 'follow', 'current-tab'],
   },
   info: { usage: ['info'], options: ['target', 'current-tab'] },
+  type: {
+    usage: ['type <text> | --file <path|->  [--into <selector>] [--clear]'],
+    options: ['target', 'file', 'into', 'clear', 'current-tab'],
+  },
+  key: { usage: ['key <name> [--times <n>]'], options: ['target', 'times', 'current-tab'] },
   touch: {
     usage: [
       'touch tap <x> <y>',
       'touch hold <x> <y> --ms <n>',
       'touch swipe <x1> <y1> <x2> <y2> --ms <n>',
       'touch pinch <cx> <cy> <d0> <d1> --ms <n>',
+      'touch tap --selector <css> | --text <words>',
+      'touch hold --selector <css> | --text <words> --ms <n>',
     ],
-    options: ['target', 'ms', 'current-tab'],
+    options: ['target', 'ms', 'selector', 'text', 'current-tab'],
   },
 };
 
@@ -100,6 +120,7 @@ const OTHER_NAMES: Record<string, string> = {
   start: 'up', stop: 'down', check: 'doctor', list: 'devices', ls: 'devices', phones: 'devices',
   goto: 'open', navigate: 'open', exec: 'eval', js: 'eval', screenshot: 'shot', capture: 'shot', log: 'console',
   logs: 'console', tap: 'touch tap', click: 'touch tap', swipe: 'touch swipe', pinch: 'touch pinch',
+  write: 'type', input: 'type', press: 'key',
 };
 
 const EXAMPLES = `Examples:
@@ -110,13 +131,16 @@ const EXAMPLES = `Examples:
 const TARGET_HELP = 'Add -t or --target <id|alias|serial> to choose the browser, such as -t local for this computer.';
 const CURRENT_TAB_HELP = 'Add --current-tab to use the tab that the browser shows, not that of "cdphone open".';
 
+const KEYS_HELP = `The keys are ${KEY_NAMES.join(', ')} and any character, alone or as in ctrl+a. Those of Android are `
+  + `${ANDROID_KEYS.join(', ')}. For several characters, use "cdphone type".`;
+
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 const AMOUNT = /^\d+(?:\.\d+)?$/;
 
 /** A command line that makes no sense. Its hint gives the usage of the command, or of all of them. */
 export class Misuse extends ToolError {
-  constructor(message: string, private readonly usage?: string[], private readonly suggestion?: string) {
-    super('bad_usage', message, { hint: [...didYouMean(suggestion), usageText(usage)].join('\n') });
+  constructor(message: string, private readonly usage?: string[], private readonly advice: string[] = []) {
+    super('bad_usage', message, { hint: [...advice, usageText(usage)].join('\n') });
   }
 
   /** The same with a shorter hint, for a terminal that the usage of every command would fill. */
@@ -124,7 +148,7 @@ export class Misuse extends ToolError {
     const [command] = this.usage?.[0]?.split(' ') ?? [];
     const more = command ? `"cdphone ${command} --help" tells more.` : '"cdphone --help" lists the commands.';
     const usage = this.usage ? [usageText(this.usage.map(withTarget))] : [];
-    const hint = [...didYouMean(this.suggestion), ...usage, more].join('\n');
+    const hint = [...this.advice, ...usage, more].join('\n');
     return new ToolError('bad_usage', this.message, { hint });
   }
 }
@@ -151,6 +175,7 @@ export function plainAnswer(question: Question): string {
   const { usage, options } = COMMANDS[question.name];
   return [
     usageText(usage),
+    ...(question.name === 'key' ? [KEYS_HELP] : []),
     ...(options.includes('target') ? [TARGET_HELP] : []),
     ...(options.includes('current-tab') ? [CURRENT_TAB_HELP] : []),
   ].join('\n');
@@ -170,20 +195,26 @@ export function parseCli(argv: string[]): Parsed {
     // Often a variable that has no value in a script.
     if (value === '') throw misused(`--${name} has an empty value`, usage);
   }
-  const { timeout, json = false, since, ms, ...others } = values;
+  const { timeout, json = false, since, ms, times, ...others } = values;
   const flags: Flags = { json };
   for (const [name, value] of Object.entries(others)) flags[camelCase(name)] = value;
   if (timeout !== undefined) flags.timeoutMs = parseDuration(timeout);
   if (since !== undefined) flags.since = toNumber('--since', since, AMOUNT, usage);
   if (ms !== undefined) flags.ms = toNumber('--ms', ms, AMOUNT, usage);
+  if (times !== undefined) {
+    if (!/^0*[1-9]\d*$/.test(times)) throw misused(`--times must be a whole number above 0, not "${times}"`, usage);
+    flags.times = Number(times);
+  }
 
-  const { timeoutMs, source, wait, waitFor, currentTab } = flags;
+  const { timeoutMs, source, wait, waitFor, background, currentTab } = flags;
   if (timeoutMs === 0) throw misused('--timeout must be more than 0', usage);
   if (source !== undefined && source !== 'page' && source !== 'screen') {
     throw misused(`--source must be page or screen, not "${source}"`, usage);
   }
   if (wait && waitFor !== undefined) throw misused('Give either --wait or --wait-for, not both', usage);
   if (source === 'screen' && currentTab) throw misused('Give either --source screen or --current-tab, not both', usage);
+  // Behind another application, no tab is shown.
+  if (background && currentTab) throw misused('Give either --background or --current-tab, not both', usage);
   checkArguments(command, positionals, flags, usage);
   return { command, positionals, flags };
 }
@@ -201,8 +232,8 @@ function split(argv: string[]) {
     const lines = command && COMMANDS[command];
     // Some of these messages are on several lines.
     const message = toToolError(e).message.replace(/\s*\n\s*/g, ' ');
-    // Node goes on with how to give a value that starts with a dash. Only a number or an expression can be one.
-    const isValue = /^Unknown option '-[^-]/.test(message) && (command === 'eval' || command === 'touch');
+    // Node goes on with how to give a value that starts with a dash. Only a number, an expression or a text can be one.
+    const isValue = /^Unknown option '-[^-]/.test(message) && ['eval', 'type', 'touch'].includes(command ?? '');
     const [, unknown = ''] = /^Unknown option '(--?[\w-]+)/.exec(message) ?? [];
     throw misused(
       isValue ? message : message.replace(/\. To specify a positional .*/, ''),
@@ -223,30 +254,56 @@ function camelCase(name: string): string {
   return name.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase());
 }
 
-function checkArguments(command: string, args: string[], { file, ms }: Flags, usage: string[]): void {
+function checkArguments(command: string, args: string[], flags: Flags, usage: string[]): void {
   if (command === 'touch') {
-    checkGesture(args, ms, usage);
+    checkGesture(args, flags, usage);
     return;
   }
-  const [first] = args;
+  const { file, clear, times = 1 } = flags;
+  const [first, second] = args;
   if (command === 'open' && !first) throw misused('Give an address or a file to open', usage);
   if (command === 'eval') {
     if (!first && file === undefined) throw misused('Give an expression, or a script with --file', usage);
     if (first && file !== undefined) throw misused('Give either an expression or --file, not both', usage);
   }
-  const extra = args[command === 'open' || command === 'eval' ? 1 : 0];
+  if (command === 'type') {
+    if (first !== undefined && file !== undefined) throw misused('Give either a text or --file, not both', usage);
+    if (first === undefined && file === undefined && !clear) throw misused('Give a text, or a file with --file', usage);
+    if (first === '' && !clear) throw misused('The text is empty', usage);
+    if (second !== undefined) throw misused(`Put the text between quotes: "${second}" is another argument`, usage);
+  }
+  if (command === 'key') {
+    if (!first) throw misused('Give the name of a key', usage);
+    if (!isAndroidKey(first) && !parseKey(first)) {
+      throw misused(`There is no key "${first}"`, usage, nearest(first, [...KEY_NAMES, ...ANDROID_KEYS]), KEYS_HELP);
+    }
+    if (isAndroidKey(first) && times > MAX_ANDROID_TIMES) {
+      throw misused(`--times must be ${MAX_ANDROID_TIMES} at most for a key of Android, not ${times}`, usage);
+    }
+  }
+  const extra = args[['open', 'eval', 'type', 'key'].includes(command) ? 1 : 0];
   if (extra !== undefined) throw misused(`Unexpected argument "${extra}"`, usage);
 }
 
-function checkGesture([kind = '', ...args]: string[], ms: number | undefined, usage: string[]): void {
-  const line = usage.find((known) => known.startsWith(`touch ${kind} `));
-  if (!line) {
+function checkGesture([kind = '', ...args]: string[], { ms, selector, text }: Flags, usage: string[]): void {
+  const [byPlace, byName] = usage.filter((known) => known.startsWith(`touch ${kind} `));
+  if (!byPlace) {
     const known = usage.map((gesture) => gesture.split(' ')[1]!);
     throw misused(kind ? `There is no gesture "${kind}"` : 'Give a gesture', usage, nearest(kind, known));
   }
-  const [places = '', duration] = line.replace(`touch ${kind} `, '').split(' --ms ');
+  const [places = '', duration] = byPlace.replace(`touch ${kind} `, '').split(' --ms ');
   const names = places.split(' ');
-  if (args.length !== names.length) throw misused(`"touch ${kind}" takes ${places}`, [line]);
+  const way = selector !== undefined ? '--selector' : text !== undefined && '--text';
+  if (way && !byName) throw misused(`"touch ${kind}" has no option ${way}`, [byPlace]);
+  const line = way && byName ? byName : byPlace;
+  if (selector !== undefined && text !== undefined) throw misused('Give either --selector or --text, not both', [line]);
+  if (way && args.length > 0) throw misused(`Give either ${way} or ${places}, not both`, [line, byPlace]);
+  if (!way && byName && !NUMBER.test(args[0] ?? '')) {
+    const words = args.join(' ');
+    const help = words ? `To touch an element, write --selector "${words}" or --text "${words}".` : undefined;
+    throw misused(`"touch ${kind}" takes ${places}, --selector or --text`, [byPlace, byName], undefined, help);
+  }
+  if (!way && args.length !== names.length) throw misused(`"touch ${kind}" takes ${places}`, [line]);
   for (const [i, arg] of args.entries()) toNumber(names[i]!, arg, NUMBER, [line]);
   if (duration && ms === undefined) throw misused(`"touch ${kind}" needs its duration, --ms`, [line]);
   if (!duration && ms !== undefined) throw misused(`"touch ${kind}" has no option --ms`, [line]);
@@ -257,12 +314,9 @@ function toNumber(name: string, text: string, format: RegExp, usage: string[]): 
   return Number(text);
 }
 
-function misused(message: string, usage?: string[], suggestion?: string): Misuse {
-  return new Misuse(message, usage, suggestion);
-}
-
-function didYouMean(suggestion: string | undefined): string[] {
-  return suggestion === undefined ? [] : [`Did you mean "${suggestion}"?`];
+function misused(message: string, usage?: string[], suggestion?: string, help?: string): Misuse {
+  const advice = [suggestion && `Did you mean "${suggestion}"?`, help];
+  return new Misuse(message, usage, advice.filter((line) => line !== undefined));
 }
 
 /** A usage that is read alone, in a terminal. */

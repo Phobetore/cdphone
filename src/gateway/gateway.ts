@@ -45,7 +45,6 @@ const MAX_HEADERS = 1024 * 1024;
 const ANSWER_LIMIT_MS = 10_000;
 const SEARCH_LIMIT_MS = 5000;
 const SEARCH_INTERVAL_MS = 200;
-const SILENCE_LIMIT_MS = 10_000;
 const CLOSE_LIMIT_MS = 1000;
 /** How much of what one side says can wait for the other side to take it. A single message can be larger. */
 const WAITING_LIMIT = 4 * 1024 * 1024;
@@ -291,8 +290,6 @@ function createProxy(
   }
 
   function join(client: WebSocket, upstream: WebSocket): void {
-    // Nothing tells whether the phone is awake when a client arrives.
-    let lastMessageAt = -Infinity;
     // The messages keep their order while the phone is being woken, and are sent even if the client leaves meanwhile.
     let turn: Promise<unknown> = Promise.resolve();
     const fromClient = holdBack(client);
@@ -400,13 +397,10 @@ function createProxy(
         client.send(verdict.reply);
         return;
       }
-      const now = performance.now();
-      if (now - lastMessageAt > SILENCE_LIMIT_MS) turn = turn.then(wake);
-      lastMessageAt = now;
       const needsShown = handle.bringToFront && pageToShow(text);
       const showsTab = handle.bringToFront && SHOWS_TAB.test(text);
       const noteSent = fromClient(data);
-      turn = turn.then(async () => {
+      turn = turn.then(wake).then(async () => {
         const problem = needsShown && await show(needsShown);
         if (problem === undefined) {
           upstream.send(data, { binary: isBinary }, noteSent);
@@ -435,6 +429,7 @@ function createProxy(
     upstream.resume();
   }
 
+  /** Costs nothing as long as something uses the phone: its driver knows when it may have gone to sleep. */
   async function wake(): Promise<void> {
     try {
       await handle.wake();

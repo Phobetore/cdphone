@@ -38,6 +38,8 @@ test('eval with expression, --target or -t, and --timeout 2m', () => {
 
 test('an expression that starts with a dash comes after --', () => {
   assert.deepEqual(parseCli(['eval', '--json', '--', '-1']).positionals, ['-1']);
+  assert.deepEqual(parseCli(['key', '-']).positionals, ['-']);
+  refuses(['type', '-5'], /-- "-5"/, /cdphone type/);
   refuses(['eval', '-1'], /-- "-1"/, /cdphone eval/);
 });
 
@@ -60,6 +62,7 @@ test('the options of each command', () => {
     [['open', 'a.html', '--wait'], { wait: true }],
     [['open', 'a.html', '--wait-for', 'window.done'], { waitFor: 'window.done' }],
     [['eval', '--file', 'a.js', '--no-await'], { file: 'a.js', noAwait: true }],
+    [['eval', '1', '--background'], { background: true }],
     [['shot', '--out', 'a.png', '--source', 'screen'], { out: 'a.png', source: 'screen' }],
     [['shot', '--no-preview'], { noPreview: true }],
     [['console', '--since', '12', '--follow'], { since: 12, follow: true }],
@@ -68,6 +71,13 @@ test('the options of each command', () => {
     [['console', '--current-tab', '--follow'], { currentTab: true, follow: true }],
     [['info', '--current-tab'], { currentTab: true }],
     [['touch', 'tap', '1', '2', '--current-tab'], { currentTab: true }],
+    [['touch', 'tap', '--selector', '#send'], { selector: '#send' }],
+    [['touch', 'hold', '--text', 'Send it', '--ms', '800'], { text: 'Send it', ms: 800 }],
+    [['type', 'hello', '--into', '#name', '--clear'], { into: '#name', clear: true }],
+    [['type', '--file', '-'], { file: '-' }],
+    [['type', '--clear'], { clear: true }],
+    [['type', '', '--clear'], { clear: true }],
+    [['key', 'ctrl+a', '--times', '2', '--current-tab'], { times: 2, currentTab: true }],
     [['status'], {}],
     [['doctor'], {}],
   ] as const) {
@@ -93,7 +103,8 @@ test('no argument, --help, -h and help give three examples and the usage, and --
     assert.doesNotMatch(text, /cdphone up/);
   }
   for (const [command, takesTarget] of [
-    ['doctor', true], ['open', true], ['eval', true], ['console', true], ['info', true], ['touch', true],
+    ['doctor', true], ['open', true], ['eval', true], ['console', true], ['info', true], ['type', true], ['key', true],
+    ['touch', true],
     ['up', false], ['down', false], ['status', false], ['devices', false],
   ] as const) {
     const text = textAskedFor([command, '--help']) ?? '';
@@ -101,6 +112,7 @@ test('no argument, --help, -h and help give three examples and the usage, and --
     assert.equal(text.includes('-t local'), takesTarget, command);
     assert.equal(text.includes('--current-tab'), takesTarget && command !== 'open' && command !== 'doctor', command);
   }
+  assert.match(textAskedFor(['key', '--help']) ?? '', /\nThe keys are enter, .* pagedown and any character.* back, /);
   const { version } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'));
   for (const argv of [['--version'], ['version'], ['-v'], ['-V']]) assert.equal(textAskedFor(argv), version, argv[0]);
 
@@ -147,6 +159,8 @@ test('a mistyped command, option or gesture gets the nearest one, before the usa
     [['open', 'x', '-w'], undefined], [['eval', '-1'], undefined],
     // Only what this command takes.
     [['status', '--folow'], undefined], [['status', '--verbose'], undefined], [['status', '-v'], undefined],
+    [['press', 'enter'], 'key'], [['write', 'a'], 'type'], [['key', 'entr'], 'enter'], [['key', 'pagedwn'], 'pagedown'],
+    [['key', 'homescreen'], 'home-screen'], [['key', 'bacck'], 'back'], [['key', 'f1'], undefined],
     [['touch', 'tapp', '1', '2'], 'tap'], [['touch', 'press', '1', '2'], undefined], [['touch'], undefined],
   ] as const) assert.equal(suggestion([...argv]), expected, argv.join(' '));
 });
@@ -182,8 +196,21 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['eval'], /expression/, /cdphone eval <expr>/],
     [['eval', '1', '--file', 'a.js'], /--file/, /cdphone eval/],
     [['open', 'a.html', '--wait', '--wait-for', 'x'], /--wait-for/, /cdphone open/],
+    [['eval', '1', '--background', '--current-tab'], /--background or --current-tab/, /cdphone eval/],
     [['shot', '--source', 'screen', '--current-tab'], /--source screen or --current-tab/, /cdphone shot/],
     [['status', 'now'], /"now"/, /cdphone status/],
+    [['type'], /a text, or a file with --file/, /cdphone type <text>/],
+    [['type', ''], /The text is empty/, /cdphone type <text>/],
+    [['type', 'a', '--file', 'b'], /either a text or --file/, /cdphone type/],
+    [['type', 'two', 'words'], /between quotes.*"words"/, /cdphone type/],
+    [['key'], /name of a key/, /cdphone key <name>/],
+    [['key', 'ctrl+enterr'], /There is no key "ctrl\+enterr"/, /cdphone key/],
+    [['key', 'f5'], /There is no key "f5"/, /^The keys are enter, .* ctrl\+a\. .* back, .*"cdphone type"\.\nUsage: /],
+    [['key', 'ctrl+back'], /There is no key "ctrl\+back"/, /cdphone key/],
+    [['key', 'a', 'b'], /"b"/, /cdphone key/],
+    [['key', 'a', '--times', '0'], /--times must be a whole number above 0/, /cdphone key/],
+    [['key', 'a', '--times', '1.5'], /--times must be a whole number/, /cdphone key/],
+    [['key', 'back', '--times', '101'], /--times must be 100 at most for a key of Android, not 101/, /cdphone key/],
     [['touch'], /gesture/, /cdphone touch tap [^]*cdphone touch pinch/],
     [['touch', 'press', '1', '2'], /"press"/, /cdphone touch tap/],
     [['touch', 'tap', '1'], /<x> <y>/, /cdphone touch tap <x> <y>$/m],
@@ -193,9 +220,19 @@ test('unknown command, missing argument, non-numeric coordinate → bad_usage wi
     [['touch', 'tap', '1', '2', '--ms', '5'], /--ms/, /cdphone touch tap/],
     [['touch', 'hold', '1', '2'], /--ms/, /cdphone touch hold/],
     [['touch', 'hold', '1', '2', '--ms', 'long'], /"long"/, /cdphone touch hold/],
+    [['touch', 'tap', '1', '2', '--selector', 'a'], /either --selector or <x> <y>/, /cdphone touch tap --selector/],
+    [['touch', 'tap', '--text', 'a', '--selector', 'a'], /either --selector or --text/, /touch tap --selector/],
+    [['touch', 'hold', '--text', 'a'], /"touch hold" needs its duration, --ms/, /touch hold --selector .* --ms <n>$/],
+    [['touch', 'tap', '--text', 'a', '--ms', '5'], /"touch tap" has no option --ms/, /cdphone touch tap/],
+    [['touch', 'swipe', '--selector', 'a', '--ms', '5'], /"touch swipe" has no option --selector/, /touch swipe <x1>/],
+    [['touch', '--selector', 'a'], /Give a gesture/, /cdphone touch tap --selector/],
+    [['touch', 'tap'], /<x> <y>, --selector or --text/, /^Usage:\n  cdphone touch tap <x> <y>\n  cdphone touch tap --/],
+    [['touch', 'tap', '#send'], /<x> <y>, --selector or --text/, /^To .*write --selector "#send" or --text "#send"\./],
+    [['touch', 'hold', 'Sign', 'in', '--ms', '9'], /<x> <y>, --selector or --text/, /--text "Sign in"\.\nUsage:/],
   ] as const) {
     refuses([...argv], message, hint);
   }
+  assert.equal(parseCli(['key', 'a', '--times', '101']).flags.times, 101);
 });
 
 test('an option that is unknown, out of place or without a value is refused', () => {

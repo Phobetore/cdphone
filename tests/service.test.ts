@@ -17,12 +17,14 @@ import { readState, writeState } from '../src/core/state.js';
 import { createAndroidDriver } from '../src/drivers/android.js';
 import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
 import type { ConsoleEntry } from '../src/pages/page-session.js';
+import type { ListedTarget } from '../src/service/registry.js';
 import { startService } from '../src/service/server.js';
 import {
   chromeOrSkip, firstTabs, hidesWindows, hideWindow, listTabs, openInBackground, sharedChrome, watchBrowsers,
   watchSessions,
 } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
+import { PIXELS } from './helpers/covered-browser.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, fakeAdbServer, slowAdb, type FakePhone } from './helpers/fake-adb.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
@@ -454,7 +456,9 @@ test('touch tap is observed by the page', async (t) => {
     window.taps = [];
     addEventListener('touchstart', ({ changedTouches: [p] }) => taps.push([p.clientX, p.clientY]));
   </script>`) });
-  assert.deepEqual(await call('touch', { target, gesture: { kind: 'tap', x: 40, y: 50 }, timeoutMs }), {});
+  assert.deepEqual(await call('touch', { target, gesture: { kind: 'tap', x: 40, y: 50 }, timeoutMs }), {
+    hit: { tag: 'body', text: '', selector: 'body' },
+  });
   assert.deepEqual(await valueOf('taps'), [[40, 50]]);
 });
 
@@ -1590,8 +1594,27 @@ test('one failed command of adb cuts off neither the gateway nor the command in 
   assert.ok(!lines.some((line) => /gone/.test(line)));
 });
 
+/** What a browser is reached through. Like adb with a phone that is unplugged, it can end every connection at once. */
+async function cableTo(t: TestContext, port: number): Promise<{ port: number; cut(): void }> {
+  const links: Socket[] = [];
+  const cable = createServer((socket) => {
+    const browser = connect({ host: '127.0.0.1', port });
+    links.push(socket, browser);
+    pipeline(socket, browser, socket).catch(() => {});
+  });
+  cleanUp(t, () => cable.close());
+  await new Promise<void>((resolve) => cable.listen(0, '127.0.0.1', resolve));
+  return {
+    port: (cable.address() as AddressInfo).port,
+    cut: () => { for (const link of links.splice(0)) link.destroy(); },
+  };
+}
+
 test('a command on an unplugged device fails with device_offline inside timeoutMs', async (t) => {
-  const running = await phoneService(t);
+  const chrome = await sharedChrome(t);
+  if (!chrome) return;
+  const cable = await cableTo(t, chrome.port);
+  const running = await phoneService(t, { phone: { sockets: { chrome_devtools_remote: cable.port } } });
   if (!running) return;
   const { call, failure, fake } = running;
   await call('open', { url: 'about:blank', timeoutMs });
@@ -1613,6 +1636,7 @@ test('a command on an unplugged device fails with device_offline inside timeoutM
 
   for (const refresh of [false, true]) {
     fake.unplug(SERIAL);
+    cable.cut();
     if (refresh) await call('devices');
     for (const target of [PHONE, undefined]) {
       const begun = Date.now();
@@ -1641,16 +1665,8 @@ test('a phone unplugged before the first byte of an image of its screen → devi
 test('a phone unplugged during a command is told at once, even while another phone does not answer', async (t) => {
   const chrome = await sharedChrome(t);
   if (!chrome) return;
-  const links: Socket[] = [];
-  const cable = createServer((socket) => {
-    const browser = connect({ host: '127.0.0.1', port: chrome.port });
-    links.push(socket, browser);
-    pipeline(socket, browser, socket).catch(() => {});
-  });
-  cleanUp(t, () => cable.close());
-  await new Promise<void>((resolve) => cable.listen(0, '127.0.0.1', resolve));
-  const sockets = { chrome_devtools_remote: (cable.address() as AddressInfo).port };
-  const fake = new FakeAdb({ [SERIAL]: { sockets }, SILENT: {} });
+  const cable = await cableTo(t, chrome.port);
+  const fake = new FakeAdb({ [SERIAL]: { sockets: { chrome_devtools_remote: cable.port } }, SILENT: {} });
   const { exec, hold, release } = slowAdb(fake);
   const config = await testConfig(undefined, { android: { enabled: true, adbPath: 'no-adb-here' } });
   const { call, failure } = await runService(t, config, { adbExec: exec });
@@ -1662,7 +1678,7 @@ test('a phone unplugged during a command is told at once, even while another pho
   // The second scan from now begins once the first one has waited for the silent phone.
   for (const { length } = fake.received('devices -l'); fake.received('devices -l').length < length + 2;) await sleep(5);
   fake.unplug(SERIAL);
-  for (const link of links) link.destroy();
+  cable.cut();
   const started = Date.now();
   const { code, message, retryable } = await pending;
   assert.deepEqual([code, retryable], ['device_offline', true]);
@@ -1683,20 +1699,199 @@ test('a phone reported as locked gets no command, even if it would still answer'
   assert.deepEqual(fake.received('KEYCODE_WAKEUP'), []);
 });
 
-test('the phone is woken before each command, but not to read the console again', async (t) => {
-  const running = await phoneService(t);
+test('the phone is woken when nothing has used it for a while, and to capture its screen', async (t) => {
+  let now = 0;
+  const running = await phoneService(t, { now: () => now, phone: { screen: Buffer.from(PIXELS, 'base64') } });
   if (!running) return;
-  const { call, fake, phone } = running;
+  const { call, fake, phone, targets } = running;
   const woken = () => fake.received('KEYCODE_WAKEUP').length;
   await call('open', { url: 'about:blank', timeoutMs });
   await call('eval', { expression: '1' });
-  assert.equal(woken(), 2);
+  assert.equal(woken(), 1);
+  now += 20_000;
   for (let i = 0; i < 3; i++) await call('console');
+  assert.equal(woken(), 1);
+  await call('eval', { expression: '1' });
   assert.equal(woken(), 2);
+  await call('shot', { source: 'screen' });
+  assert.equal(woken(), 3);
+
+  // A script that uses the phone through its port spares the next command from waking it, and the other way round.
+  now += 20_000;
+  const [{ gatewayPort }] = await targets() as [ListedTarget];
+  const { webSocketDebuggerUrl } = await getVersion(`http://127.0.0.1:${gatewayPort}`, timeoutMs);
+  const script = await CdpClient.connect(webSocketDebuggerUrl!, { timeoutMs });
+  cleanUp(t, () => script.close());
+  await script.send('Browser.getVersion');
+  assert.equal(woken(), 4);
+  now += 9000;
+  await call('eval', { expression: '1' });
+  now += 9000;
+  await script.send('Browser.getVersion');
+  assert.equal(woken(), 4);
 
   // Some phones refuse the events that come from adb.
+  now += 20_000;
   phone.shell['input keyevent KEYCODE_WAKEUP'] = new Error('Injecting input events requires the permission');
   assert.equal((await call('eval', { expression: '1 + 1' })).value, 2);
+  assert.equal(woken(), 5);
+});
+
+test('each command wakes a phone where nothing brings the browser to the front', async (t) => {
+  const running = await phoneService(t, { now: () => 0 });
+  if (!running) return;
+  const { call, chrome, fake, phone, targets } = running;
+  // Neither the browser nor the phone says which application this is.
+  phone.sockets = { other_devtools_remote: chrome.port };
+  assert.deepEqual((await targets()).map(({ browser }) => browser.package), [undefined]);
+  await call('open', { url: 'about:blank', timeoutMs });
+  const before = fake.received('KEYCODE_WAKEUP').length;
+  for (const command of ['eval', 'touch']) {
+    await call(command, { expression: '1', gesture: { kind: 'tap', x: 1, y: 1 }, timeoutMs });
+  }
+  await call('eval', { expression: '1', background: true });
+  assert.equal(fake.received('KEYCODE_WAKEUP').length - before, 2);
+});
+
+test('touch says what was under the first finger, and finds an element by its selector or its words', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { ask, call, failure, target, valueOf } = running;
+  await call('open', { target, url: html(`<!doctype html><style>body { margin: 0; touch-action: none }
+    button { display: block; width: 100px; height: 50px }</style><button id="a">One</button>
+    <button id="b">Two</button><div style="height: 3000px"></div><button id="c">Buy</button><button>Buy</button>
+    <script>
+      window.seen = [];
+      for (const type of ['touchstart', 'touchend']) addEventListener(type, ({ target }) => seen.push(target.id));
+      // What a page does of a touch must not change what was touched.
+      a.addEventListener('touchstart', () => { a.textContent = 'Touched'; });
+    </script>`), timeoutMs });
+  const touch = (gesture: object, element?: object) => call('touch', { target, gesture, element, timeoutMs });
+  const hit = (tag: string, text: string, selector: string) => ({ hit: { tag, text, selector } });
+  assert.deepEqual(await touch({ kind: 'tap', x: 50, y: 25 }), hit('button', 'One', '#a'));
+  assert.deepEqual(await touch({ kind: 'swipe', from: [50, 75], to: [50, 25], ms: 20 }), hit('button', 'Two', '#b'));
+  const pinch = { kind: 'pinch', center: [150, 75], startDistance: 200, endDistance: 100, ms: 20 };
+  assert.deepEqual(await touch(pinch), hit('button', 'Two', '#b'));
+  assert.deepEqual(await touch({ kind: 'tap', x: 5, y: 9000 }), { hit: null });
+
+  await valueOf('scrollTo(0, 0), seen.splice(0), 0');
+  assert.deepEqual(await touch({ kind: 'tap' }, { selector: '#c' }), hit('button', 'Buy', '#c'));
+  assert.deepEqual(await touch({ kind: 'hold', ms: 20 }, { text: 'two' }), hit('button', 'Two', '#b'));
+  assert.deepEqual(await valueOf('seen'), ['c', 'c', 'b', 'b']);
+  const { code, details } = await failure('touch', { target, gesture: { kind: 'tap' }, element: { text: 'Buy' } });
+  assert.deepEqual([code, (details as { found: object[] }).found.length], ['bad_usage', 2]);
+
+  await valueOf('a.disabled = true, scrollTo(0, 0), 0');
+  for (const body of [
+    { gesture: { kind: 'tap', x: 50, y: 25 } }, { gesture: { kind: 'tap' }, element: { selector: '#a' } },
+  ]) {
+    const answer = await ask('touch', { target, ...body, timeoutMs });
+    assert.ok(answer.ok);
+    assert.deepEqual([answer.data, answer.note], [
+      hit('button', 'Touched', '#a'), 'button "Touched" is disabled, so the page may ignore the touch.',
+    ]);
+  }
+
+  for (const [body, message] of [
+    [{ gesture: { kind: 'tap' } }, /"gesture" must be a tap, hold, swipe or pinch/],
+    [{ gesture: { kind: 'pinch' }, element: { selector: 'a' } }, /"gesture" must be a tap or a hold/],
+    [{ gesture: { kind: 'tap' }, element: {} }, /"element" must be a selector or a text/],
+    [{ gesture: { kind: 'tap' }, element: { selector: 'a', text: 'a' } }, /"element" must be/],
+  ] as const) assert.match((await failure('touch', { target, ...body })).message, message);
+});
+
+test('type and key act on the page in use, and refuse what makes no sense', async (t) => {
+  const running = await phoneService(t);
+  if (!running) return;
+  const { ask, call, failure, lines, valueOf } = running;
+  const url = html('<!doctype html><input id="a" maxlength="3"><input id="b" readonly>');
+  for (const [command, body] of [['type', { text: 'x' }], ['key', { key: 'a' }], ['key', { key: 'back' }]] as const) {
+    assert.equal((await failure(command, body)).message, 'No page was opened in Chrome on SM-S901U yet');
+  }
+  await call('open', { url, timeoutMs });
+  assert.match((await failure('type', { text: 'x', timeoutMs })).hint, /--into <selector>/);
+  const field = { tag: 'input', text: '', selector: '#a' };
+  assert.deepEqual(await call('type', { text: 'one', into: '#a', timeoutMs }), { field, length: 3 });
+  const cut = await ask('type', { text: 'secret', clear: true, currentTab: true, timeoutMs });
+  assert.ok(cut.ok);
+  assert.deepEqual([cut.data, cut.note], [
+    { field, length: 3 }, 'input (#a) only took 3 of the 6 characters, as it holds 3 at most.',
+  ]);
+  assert.deepEqual(await call('key', { key: 'backspace', times: 2, timeoutMs }), {});
+  assert.equal(await valueOf('a.value'), 's');
+  assert.equal((await failure('type', { text: 'secret', into: '#b', timeoutMs })).message, 'input (#b) is read-only');
+  assert.doesNotMatch(lines.join('\n'), /secret/);
+  for (const [command, body, message] of [
+    ['type', {}, /"text" is missing/], ['type', { text: 5 }, /"text" must be/],
+    ['type', { text: 'a', into: 1 }, /"into"/], ['key', {}, /"key" is missing/],
+    ['key', { key: 'entr' }, /There is no key "entr"/], ['key', { key: 'a', times: 0 }, /"times" must be/],
+    ['key', { key: 'back', times: 5e9 }, /"times" must be 100 at most for a key of Android/],
+  ] as const) assert.match((await failure(command, body)).message, message);
+});
+
+test('the keys of Android need a phone, and back only acts on the page', async (t) => {
+  const chrome = 'com.android.chrome';
+  const pressed: string[] = [];
+  const running = await phoneService(t, { phone: { seen: [chrome], browsers: { [chrome]: () => {} } } });
+  if (!running) return;
+  const { call, chrome: { base }, failure, fake, phone } = running;
+  phone.onKey = (key) => { if (key !== 'KEYCODE_WAKEUP') pressed.push(key); };
+  await openTab(base, 'owner');
+  // These two do not need any page.
+  for (const key of ['home-screen', 'recents']) assert.deepEqual(await call('key', { key }), {});
+  await call('open', { url: html('<title>opened</title>'), timeoutMs });
+  const own = await openTab(base, 'another');
+  assert.deepEqual(await call('key', { key: 'back', times: 2, timeoutMs }), {});
+  assert.deepEqual(pressed, ['KEYCODE_HOME', 'KEYCODE_APP_SWITCH', 'KEYCODE_BACK', 'KEYCODE_BACK']);
+  // It would otherwise go back in the tab that the user was reading.
+  assert.equal(await running.valueOf('document.visibilityState'), 'visible');
+  assert.equal((await listTabs(base))[0]?.title, 'opened');
+
+  phone.locked = true;
+  for (const key of ['back', 'home-screen']) {
+    assert.equal((await failure('key', { key, timeoutMs })).code, 'device_locked', key);
+  }
+  assert.equal(pressed.length, 4);
+  assert.equal(fake.received('KEYCODE_BACK').length, 1);
+  await closeTabs(base, [own]);
+});
+
+test('this computer has no key of Android', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { code, message } = await running.failure('key', { target: running.target, key: 'back' });
+  assert.deepEqual([code, message], ['unsupported_on_target', 'local:default has no key "back": it is one of Android']);
+});
+
+test('on this computer, eval can leave the page behind another tab', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { call, failure, target } = running;
+  await call('open', { target, url: html('<title>page</title>'), timeoutMs });
+  const [{ gatewayPort }] = await running.targets() as [ListedTarget];
+  await openTab(`http://127.0.0.1:${gatewayPort}`, 'other');
+  const visibility = async (background?: boolean) => (
+    (await call('eval', { target, expression: 'document.visibilityState', background, timeoutMs })).value
+  );
+  while (await visibility(true) !== 'hidden') await sleep(20);
+  const drawn = 'new Promise(requestAnimationFrame)';
+  const { code, hint } = await failure('eval', { target, expression: drawn, background: true, timeoutMs: 1000 });
+  assert.equal(code, 'timeout');
+  assert.match(hint, /^A page that is not shown draws no image.*[Ww]ithout --background/);
+  assert.equal(await visibility(), 'visible');
+});
+
+test('a page that is too busy to say what is touched is touched all the same', async (t) => {
+  const running = await localService(t);
+  if (!running) return;
+  const { call, target, valueOf } = running;
+  await call('open', { target, url: html(`<script>
+    addEventListener('touchstart', () => { window.isTouched = true; });
+  </script>`), timeoutMs });
+  await valueOf('setTimeout(() => { for (const end = Date.now() + 5000; Date.now() < end;); }, 100), 0');
+  await sleep(200);
+  assert.deepEqual(await call('touch', { target, gesture: { kind: 'tap', x: 5, y: 5 }, timeoutMs }), {});
+  assert.equal(await valueOf('isTouched'), true);
 });
 
 test('a capture that fails because the phone is locked → device_locked', async (t) => {

@@ -10,7 +10,10 @@ import { browserFor, notOpen } from '../drivers/browsers.js';
 import { placeOf } from '../drivers/names.js';
 import { missedByAdb } from '../drivers/reverse-ports.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
-import type { Gesture, Limits, PageSession } from '../pages/page-session.js';
+import { hitAt, locate, nameOf as elementName, type Touched, type Wanted } from '../pages/elements.js';
+import { isAndroidKey, MAX_ANDROID_TIMES, parseKey, type AndroidKey } from '../pages/keys.js';
+import { gestureSteps, type Gesture, type Limits, type PageSession, type Press } from '../pages/page-session.js';
+import { typeText } from '../pages/typing.js';
 import type { StaticServer } from '../serve/static.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { CurrentPage } from './current-page.js';
@@ -51,6 +54,13 @@ export interface CommandContext {
   log: (line: string) => void;
 }
 
+interface TargetOptions {
+  /** Throws when the target cannot do what is asked. */
+  check?: (target: TargetDescriptor) => void;
+  /** Whether to turn the screen on first. By default, only once nothing has used the phone for some seconds. */
+  wakes?: 'always' | 'never';
+}
+
 interface Work {
   handle: TargetHandle;
   page: CurrentPage;
@@ -61,6 +71,8 @@ interface Work {
 
 const WAKE_LIMIT_MS = 5000;
 const SLOW_CAPTURE_MS = 2000;
+/** How long a touch waits for the page to say what is under the finger. */
+const HIT_LIMIT_MS = 1000;
 /** How long a command that failed waits to know whether its phone is still there. */
 const CHECK_LIMIT_MS = 3000;
 const CHECK_INTERVAL_MS = 200;
@@ -78,6 +90,7 @@ const isFlag = (v: unknown): v is boolean => typeof v === 'boolean';
 const isNumber = (v: unknown): v is number => Number.isFinite(v);
 const isLimit = (v: unknown): v is number => isNumber(v) && v > 0;
 const isDuration = (v: unknown): v is number => isNumber(v) && v >= 0;
+const isCount = (v: unknown): v is number => Number.isInteger(v) && Number(v) > 0;
 const isPoint = (v: unknown): v is [number, number] => Array.isArray(v) && v.length === 2 && v.every(isNumber);
 const isCondition = (v: unknown): v is string | boolean => isText(v) || isFlag(v);
 const isToServe = (v: unknown): v is ToServe => {
@@ -101,6 +114,15 @@ const isGesture = (v: unknown): v is Gesture => {
   const { kind } = gesture;
   if (!isText(kind) || !Object.hasOwn(GESTURES, kind)) return false;
   return Object.entries(GESTURES[kind as Gesture['kind']]).every(([key, accepts]) => accepts(gesture[key]));
+};
+
+const isPress = (v: unknown): v is Press => {
+  const { kind, ms } = (v ?? {}) as Body;
+  return kind === 'tap' || (kind === 'hold' && isDuration(ms));
+};
+const isWanted = (v: unknown): v is Wanted => {
+  const { selector, text } = (v ?? {}) as Body;
+  return isText(selector) ? text === undefined : selector === undefined && isText(text);
 };
 
 /** The commands that act on one target. */
@@ -128,9 +150,19 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       const expression = read(body, 'expression', isText, 'the code to run');
       if (expression === undefined) throw missing('expression');
       const awaitPromise = read(body, 'awaitPromise', isFlag, 'true or false');
-      return onTarget('eval', body, call, ({ budget, use }) => use((session) => (
-        session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal })
-      )));
+      const staysBehind = read(body, 'background', isFlag, 'true or false') ?? false;
+      if (staysBehind && wantsShownTab(body)) {
+        throw new ToolError('bad_usage', 'Give either "background" or "currentTab", not both');
+      }
+      return onTarget('eval', body, call, async ({ handle, page, budget, use }) => {
+        const run = (session: PageSession) => (
+          session.evaluate(expression, { awaitPromise, timeoutMs: budget.left, signal: budget.signal })
+        );
+        if (!staysBehind) return use(run);
+        return page.use(handle, budget, run, { canStayBehind: true }).catch((e: unknown) => {
+          throw explainBehind(toToolError(e), handle.descriptor);
+        });
+      }, { wakes: staysBehind ? 'never' : undefined });
     },
 
     shot: async (body, call) => {
@@ -154,7 +186,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
           return onScreen(work, (page, limits) => page.screenshot({ hasBars, ...limits }));
         });
         return { pngBase64: image.toString('base64'), ...pngSize(image), name: nameOf(handle.descriptor) };
-      }, check);
+        // Nothing else would tell that the user has just turned the screen off: the image would be black.
+      }, { check, wakes: source === 'screen' ? 'always' : undefined });
     },
 
     console: async (body, call) => {
@@ -188,26 +221,79 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       })
     ),
 
-    touch: async (body, call) => {
-      const gesture = read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
-      if (gesture === undefined) throw missing('gesture');
-      return onTarget('touch', body, call, async (work) => {
-        const { gestures } = work.page;
-        await onScreen(work, (page, { timeoutMs, signal }) => {
-          const share = new Budget('The gesture', timeoutMs, { signal });
-          return gestures.take(share, () => page.touch(gesture, { timeoutMs: share.left, signal }));
-        }, 'ms' in gesture ? gesture.ms : 0);
+    type: async (body, call) => {
+      const text = read(body, 'text', isText, 'the text to type') ?? '';
+      const into = read(body, 'into', isText, 'a selector');
+      const clears = read(body, 'clear', isFlag, 'true or false') ?? false;
+      if (text === '' && !clears) throw missing('text');
+      return onTarget('type', body, call, async (work) => {
+        const typing = { text, into, clears };
+        const { note, ...typed } = await byHand(work, (page, limits) => typeText(page, typing, limits()));
+        if (note !== undefined) call.note(note);
+        return typed;
+      });
+    },
+
+    key: async (body, call) => {
+      const name = read(body, 'key', isText, 'the name of a key');
+      const times = read(body, 'times', isCount, 'a whole number above 0') ?? 1;
+      if (name === undefined) throw missing('key');
+      if (isAndroidKey(name)) return pressOnPhone(name, times, body, call);
+      const stroke = parseKey(name);
+      if (!stroke) throw new ToolError('bad_usage', `There is no key "${name}"`);
+      return onTarget('key', body, call, async (work) => {
+        await byHand(work, (page, limits) => page.press(stroke, times, limits()));
         return {};
       });
     },
+
+    touch: async (body, call) => {
+      const element = read(body, 'element', isWanted, 'a selector or a text');
+      const gesture = element ? read(body, 'gesture', isPress, 'a tap or a hold')
+        : read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
+      if (gesture === undefined) throw missing('gesture');
+      return onTarget('touch', body, call, async (work) => {
+        const touched = await byHand(work, async (page, limits) => {
+          if (!element) return touchAt(page, gesture as Gesture, limits);
+          const place = await locate(page, element, limits());
+          await page.touch({ ...gesture as Press, x: place.x, y: place.y }, limits());
+          return place;
+        }, 'ms' in gesture ? gesture.ms : 0);
+        if (!touched) return {};
+        const { hit, isDisabled } = touched;
+        if (hit && isDisabled) call.note(`${elementName(hit)} is disabled, so the page may ignore the touch.`);
+        return { hit };
+      });
+    },
   };
+
+  async function pressOnPhone(key: AndroidKey, times: number, body: Body, call: Call): Promise<object> {
+    if (times > MAX_ANDROID_TIMES) {
+      throw new ToolError('bad_usage', `"times" must be ${MAX_ANDROID_TIMES} at most for a key of Android`);
+    }
+    const check = ({ id, driver }: TargetDescriptor) => {
+      if (driver !== 'local') return;
+      throw new ToolError('unsupported_on_target', `${id} has no key "${key}": it is one of Android`);
+    };
+    // The other ones leave the browser, so there is no page to bring to the front first.
+    const isForPage = key === 'back';
+    return onTarget('key', body, call, async (work) => {
+      const { handle, budget } = work;
+      const press = () => withTimeout(handle.pressKey!(key, times), budget.left, 'Pressing the key', budget.signal);
+      if (isForPage) await byHand(work, press);
+      else if (await withTimeout(handle.isLocked(), budget.left, 'Looking at the lock screen', budget.signal)) {
+        throw new ToolError('device_locked', `The screen of ${handle.deviceName} is locked or off`);
+      } else await press();
+      return {};
+    }, { check, wakes: isForPage ? undefined : 'always' });
+  }
 
   async function onTarget<T>(
     name: string,
     body: Body,
     call: Call,
     work: (w: Work) => Promise<T>,
-    check?: (target: TargetDescriptor) => void,
+    { check, wakes }: TargetOptions = {},
   ): Promise<T> {
     const timeoutMs = read(body, 'timeoutMs', isLimit, 'a number of milliseconds above 0')
       ?? (name === 'open' ? timeouts.openMs : timeouts.commandMs);
@@ -218,7 +304,8 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
       target = name === 'open' ? await targetToOpen(body, call, budget) : targetOf(body, call);
       check?.(target);
       const handle = await registry.handle(target.id);
-      await wake(handle, budget);
+      // Nothing else turns on the screen of a phone where cdphone cannot bring the browser to the front.
+      if (wakes !== 'never') await wake(handle, budget, wakes === 'always' || !handle.bringToFront);
       const page = ctx.pageOf(target.id);
       const place = wantsShown ? page.shown : page;
       return await work({
@@ -244,6 +331,18 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     return use((page) => whileShown(
       page, handle, budget, log, (signal) => act(page, { timeoutMs: budget.left, signal }), usualMs,
     ), { mustBeShown: true });
+  }
+
+  /** The same for what fingers do, one command after the other. */
+  function byHand<T>(
+    work: Work,
+    act: (page: PageSession, limits: () => Limits) => Promise<T>,
+    usualMs?: number,
+  ): Promise<T> {
+    return onScreen(work, (page, { timeoutMs, signal }) => {
+      const share = new Budget('The gesture', timeoutMs, { signal });
+      return work.page.gestures.take(share, () => act(page, () => ({ timeoutMs: share.left, signal })));
+    }, usualMs);
   }
 
   function targetOf(body: Body, { noteTarget }: Call): TargetDescriptor {
@@ -314,10 +413,10 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     return withTimeout(opened, budget.left, `Opening port ${port} on the phone`, budget.signal);
   }
 
-  async function wake(handle: TargetHandle, budget: Budget): Promise<void> {
+  async function wake(handle: TargetHandle, budget: Budget, isForced: boolean): Promise<void> {
     try {
       const { left, signal } = budget;
-      await withTimeout(handle.wake(), Math.min(WAKE_LIMIT_MS, left / 2), 'Waking the phone', signal);
+      await withTimeout(handle.wake(isForced), Math.min(WAKE_LIMIT_MS, left / 2), 'Waking the phone', signal);
     } catch (e) {
       budget.signal?.throwIfAborted();
       const error = toToolError(e);
@@ -392,6 +491,33 @@ export function createTargetCommands(ctx: CommandContext): Record<string, Comman
     isOver = true;
     return result;
   }
+}
+
+/** What to say of a page that was left behind, and that has not answered in time. */
+function explainBehind(error: ToolError, { driver }: TargetDescriptor): ToolError {
+  const { code, message, details } = error;
+  if (code !== 'timeout') return error;
+  const freezes = 'Android can freeze a browser that stays behind another application, and nothing answers then. ';
+  return new ToolError(code, message, {
+    hint: `${driver === 'local' ? '' : freezes}A page that is not shown draws no image, which the script can be `
+      + 'waiting for. Without --background, the command brings the page to the front.',
+    details,
+  });
+}
+
+/** Gives what was under the first finger, or nothing at all when the page is too busy to say so in time. */
+async function touchAt(
+  page: PageSession,
+  gesture: Gesture,
+  limits: () => Limits,
+): Promise<Touched | undefined> {
+  const [{ x, y } = { x: 0, y: 0 }] = gestureSteps(gesture)[0]!.touchPoints;
+  const { timeoutMs, signal } = limits();
+  const look = { timeoutMs: Math.min(HIT_LIMIT_MS, timeoutMs / 2), signal };
+  // Before the touch, which can change the page.
+  const touched = await hitAt(page, x, y, look).catch(() => undefined);
+  await page.touch(gesture, limits());
+  return touched;
 }
 
 /** A phone that is locked gives no image, or fails for a reason that does not mention it. */

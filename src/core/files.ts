@@ -32,6 +32,14 @@ export function realPathOf(path: string): string {
   }
 }
 
+/** The text of a file. Windows PowerShell writes in UTF-16 what ">" and Out-File are given. */
+export function textOf(content: Uint8Array): string {
+  const [first, second] = content;
+  const isUtf16 = (first === 0xff && second === 0xfe) || (first === 0xfe && second === 0xff);
+  // This also leaves out the mark at the beginning.
+  return new TextDecoder(!isUtf16 ? 'utf-8' : first === 0xff ? 'utf-16le' : 'utf-16be').decode(content);
+}
+
 /** Compares the two paths as they are written. */
 export function isInside(dir: string, path: string): boolean {
   const way = relative(dir, path);

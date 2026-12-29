@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { CdpClient, tooLarge, whenCrashed } from '../cdp/client.js';
-import { displayOf, type Display } from '../cdp/visibility.js';
+import { askPage, displayOf, type Display } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
 import { hintFor, LESS_DATA, ToolError, withTimeout } from '../core/errors.js';
 import { cropPng, pngSize } from '../core/png.js';
+import { keyEvents, type KeyStroke } from './keys.js';
 
 export interface ConsoleEntry {
   seq: number;
@@ -34,6 +35,9 @@ export type Gesture =
   | { kind: 'hold'; x: number; y: number; ms: number }
   | { kind: 'swipe'; from: [number, number]; to: [number, number]; ms: number }
   | { kind: 'pinch'; center: [number, number]; startDistance: number; endDistance: number; ms: number };
+
+/** A gesture of one finger on an element, whose place is only known by the page. */
+export type Press = { kind: 'tap' } | { kind: 'hold'; ms: number };
 
 export interface TouchStep {
   type: 'touchStart' | 'touchMove' | 'touchEnd';
@@ -272,17 +276,16 @@ export class PageSession {
   /** Whether the page is on the screen. In front of the other tabs, it can still be behind another application. */
   display({ timeoutMs, signal }: Limits): Promise<Display> {
     const budget = new Budget('Looking whether the page is shown', timeoutMs, { signal });
-    return this.#run(budget, async () => {
-      for (;;) {
-        try {
-          return await displayOf((method, params) => this.#send(budget, method, params));
-        } catch (e) {
-          // The page is on its way to another address.
-          if (!isRefusal(e)) throw e;
-        }
-        await this.#pause(POLL_MS, budget);
-      }
-    });
+    return this.#askUntilAnswered(budget, displayOf);
+  }
+
+  /**
+   * The value of an expression that sees the elements of the page, but nothing of what its scripts have defined or
+   * replaced. It is asked again when the page goes to another address. "step" says what it is for.
+   */
+  ask<T>(expression: string, step: string, { timeoutMs, signal }: Limits): Promise<T | undefined> {
+    const budget = new Budget(step, timeoutMs, { signal });
+    return this.#askUntilAnswered(budget, (send) => askPage<T | undefined>(send, expression));
   }
 
   /** Without "awaitPromise", a promise gives the type "promise" and no value, and what it stands for goes on. */
@@ -373,6 +376,36 @@ export class PageSession {
     });
   }
 
+  /** Presses a key and releases it, this many times. */
+  press(stroke: KeyStroke, times: number, { timeoutMs, signal }: Limits): Promise<void> {
+    const budget = new Budget('Pressing the key', timeoutMs, { signal });
+    const events = keyEvents(stroke);
+    return this.#run(budget, async () => {
+      for (let i = 0; i < times; i++) {
+        let sent = 0;
+        try {
+          for (const event of events) {
+            const answer = this.#send(budget, 'Input.dispatchKeyEvent', event);
+            sent++;
+            await answer;
+          }
+        } catch (e) {
+          // A key left down would go on in the page, and change what the next ones do.
+          for (const event of events.slice(Math.max(sent, events.length - sent))) {
+            this.#client.send('Input.dispatchKeyEvent', event).catch(() => {});
+          }
+          throw e;
+        }
+      }
+    });
+  }
+
+  /** Writes a text where the cursor is, in one piece, as a keyboard does with a word that it suggests. */
+  insertText(text: string, { timeoutMs, signal }: Limits): Promise<void> {
+    const budget = new Budget('Typing the text', timeoutMs, { signal });
+    return this.#run(budget, async () => { await this.#send(budget, 'Input.insertText', { text }); });
+  }
+
   /**
    * Ends the process of the page, even one that a script blocks. Closing the tab would leave such a script running.
    * Does not fail when the time is up.
@@ -418,6 +451,20 @@ export class PageSession {
 
   #send<T>(budget: Budget, method: string, params: object = {}): Promise<T> {
     return this.#client.send<T>(method, params, { timeoutMs: budget.left, signal: budget.signal });
+  }
+
+  #askUntilAnswered<T>(budget: Budget, ask: (send: Parameters<typeof displayOf>[0]) => Promise<T>): Promise<T> {
+    return this.#run(budget, async () => {
+      for (;;) {
+        try {
+          return await ask((method, params) => this.#send(budget, method, params));
+        } catch (e) {
+          // The page is on its way to another address.
+          if (!isRefusal(e)) throw e;
+        }
+        await this.#pause(POLL_MS, budget);
+      }
+    });
   }
 
   #sendTouch(type: string, touchPoints: TouchStep['touchPoints']): Promise<unknown> {

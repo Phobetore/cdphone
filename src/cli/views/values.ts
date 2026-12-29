@@ -1,5 +1,5 @@
 import { inspect } from 'node:util';
-import type { Gesture } from '../../pages/page-session.js';
+import type { Gesture, Press } from '../../pages/page-session.js';
 import type { Style } from '../ui/style.js';
 import { printable } from '../ui/text.js';
 
@@ -16,10 +16,11 @@ export function valueText(type: string, value: unknown, { columns, hasColors, ye
   });
 }
 
+const time = (ms: number) => `${ms}\u00a0ms`;
+
 /** What was done, with no-break spaces where a line must not end. */
 export function gestureText(gesture: Gesture): string {
   const at = ([x, y]: readonly [number, number]) => `${x},\u00a0${y}`;
-  const time = (ms: number) => `${ms}\u00a0ms`;
   switch (gesture.kind) {
     case 'tap': return `Tapped at ${at([gesture.x, gesture.y])}`;
     case 'hold': return `Held at ${at([gesture.x, gesture.y])} for ${time(gesture.ms)}`;
@@ -29,6 +30,15 @@ export function gestureText(gesture: Gesture): string {
       return `Pinched around ${at(center)}, from ${startDistance} to ${endDistance} pixels, in ${time(ms)}`;
     }
   }
+}
+
+/** The same for an element that was found by its name. */
+export function pressText(press: Press, name: string): string {
+  return press.kind === 'tap' ? `Tapped ${name}` : `Held ${name} for ${time(press.ms)}`;
+}
+
+export function isPress(gesture: Gesture | Press): gesture is Press {
+  return (gesture.kind === 'tap' || gesture.kind === 'hold') && !('x' in gesture);
 }
 
 export function sizeText(bytes: number): string {

@@ -20,6 +20,10 @@ export async function detailsOf({ command, positionals, flags }: Parsed, target?
   switch (command) {
     case 'open':
       return { place: await findPlace(target) };
+    case 'type':
+      return { hasText: Boolean(positionals[0] || flags.file), place: await findPlace(target) };
+    case 'key':
+      return { key: positionals[0], times: flags.times, place: await findPlace(target) };
     case 'touch':
       return { gesture: gestureOf(positionals, flags.ms), place: await findPlace(target) };
     case 'up':

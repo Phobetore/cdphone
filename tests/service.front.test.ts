@@ -14,7 +14,7 @@ import { tryToShowApp, whileShown } from '../src/service/front.js';
 import { coveredBrowser, PIXELS } from './helpers/covered-browser.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
-import { FakeAdb, slowAdb } from './helpers/fake-adb.js';
+import { adbFixture, FakeAdb, slowAdb } from './helpers/fake-adb.js';
 import { html } from './helpers/page.js';
 import { phoneService, runService, SERIAL, testConfig } from './helpers/service.js';
 
@@ -42,7 +42,9 @@ async function timed<T>(work: Promise<T>): Promise<{ ms: number; result: T }> {
  */
 async function phoneToLeave(
   t: TestContext,
-  { tells = true, app = BRAVE, socket = 'chrome_devtools_remote' } = {},
+  { tells = true, app = BRAVE, socket = 'chrome_devtools_remote', now }: {
+    tells?: boolean; app?: string; socket?: string; now?: () => number;
+  } = {},
 ) {
   const browser = await coveredBrowser(t, app);
   const android = { obeys: true };
@@ -63,7 +65,7 @@ async function phoneToLeave(
   const phone = fake.phones[SERIAL]!;
   show([app]);
   const adb = slowAdb(fake);
-  const drivers = [createAndroidDriver({ adb: new Adb(adb.exec, 5000), reversePorts: [] })];
+  const drivers = [createAndroidDriver({ adb: new Adb(adb.exec, 5000), reversePorts: [], now })];
   const service = await runService(t, await testConfig(undefined), { drivers });
   /** Runs a command, and gives its result with what it has asked of the phone. */
   const watch = async (command: string, body: object = {}) => {
@@ -465,6 +467,36 @@ test('when the browser stays behind, shot, touch and open say so soon, and a scr
   }));
 });
 
+test('a screen that the user has just turned off comes on for the next command, or is said to be locked', async (t) => {
+  const { browser, call, failure, fake, phone, show } = await phoneToLeave(t);
+  await call('open', { url, timeoutMs });
+  const turnOff = () => {
+    show([]);
+    phone.shell['dumpsys window'] = adbFixture('dumpsys-window-unlocked.txt').replace('mAwake=true', 'mAwake=false');
+  };
+  let hasCode = false;
+  phone.onKey = (key) => {
+    if (key !== 'KEYCODE_WAKEUP') return;
+    delete phone.shell['dumpsys window'];
+    if (hasCode) phone.locked = true;
+    else show([BRAVE]);
+  };
+  const { length } = fake.received('KEYCODE_WAKEUP');
+  const commands = [['touch', TAP], ['shot', {}], ['eval', { expression: DRAWN }], ['open', { url }]] as const;
+  for (const [command, body] of commands) {
+    turnOff();
+    await call(command, { ...body, timeoutMs });
+    assert.equal(browser.onScreen, url, command);
+  }
+  assert.equal(fake.received('KEYCODE_WAKEUP').length, length + commands.length);
+  hasCode = true;
+  for (const [command, body] of commands.filter(([name]) => name !== 'eval')) {
+    turnOff();
+    phone.locked = false;
+    assert.equal((await failure(command, { ...body, timeoutMs })).code, 'device_locked', command);
+  }
+});
+
 test('a browser that does not answer can still do so when nothing brings it to the front', async () => {
   const lines: string[] = [];
   const handle = {
@@ -494,6 +526,41 @@ test('without any help from Android, a page still comes before the other tabs', 
   assert.equal(code, 'browser_not_running', message);
   assert.match(message, /stays behind another application/);
   assert.ok(Date.now() - startedAt < 10_000, `${Date.now() - startedAt} ms`);
+});
+
+test('eval can leave a page where it is, and says why it may not answer there', async (t) => {
+  let now = 0;
+  const { browser, call, failure, fake, show } = await phoneToLeave(t, { now: () => now });
+  await call('open', { url, timeoutMs });
+  show([HOME]);
+  now += 60_000;
+  const asked = fake.commands.length;
+  const expression = 'document.visibilityState';
+  assert.equal((await call('eval', { expression, background: true, timeoutMs })).value, 'hidden');
+  assert.deepEqual([browser.onScreen, browser.tooEarly], [undefined, []]);
+  const commands = fake.commands.slice(asked);
+  assert.ok(!commands.some((command) => /am start|KEYCODE_WAKEUP|dumpsys activity/.test(command)), commands.join('\n'));
+  const late = await failure('eval', { expression: DRAWN, background: true, timeoutMs: 1000 });
+  assert.equal(late.code, 'timeout');
+  assert.match(late.hint, /^Android can freeze a browser .*draws no image.*[Ww]ithout --background/);
+  const { code } = await failure('eval', { expression, background: true, currentTab: true });
+  assert.equal(code, 'bad_usage');
+  assert.equal((await call('eval', { expression, timeoutMs })).value, 'visible');
+});
+
+test('the key back never goes to another application', async (t) => {
+  const { android, browser, call, failure, phone, show } = await phoneToLeave(t);
+  await call('open', { url, timeoutMs });
+  const seenBy: (string | undefined)[] = [];
+  phone.onKey = (key) => { if (key === 'KEYCODE_BACK') seenBy.push(browser.onScreen); };
+  for (const currentTab of [false, true]) {
+    show([HOME]);
+    await call('key', { key: 'back', currentTab, timeoutMs });
+  }
+  android.obeys = false;
+  show([HOME]);
+  assert.match((await failure('key', { key: 'back', timeoutMs })).message, /stays behind another application/);
+  assert.deepEqual(seenBy, [url, url]);
 });
 
 test('with currentTab, the browser is brought back too, and its tabs are left as they are', async (t) => {

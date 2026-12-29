@@ -57,16 +57,20 @@ unless it is told to. Write this in `cdphone.config.json`, then run `cdphone dow
 { "local": { "backends": ["swiftshader"] } }
 ```
 
-## JavaScript is cut or refused in PowerShell
+## Windows PowerShell changes the quotes and the accents
 
 Windows PowerShell removes the double quotes that are inside an argument. Write the strings of your JavaScript with
-single quotes, or put it in a file and use `cdphone eval --file script.js`.
+single quotes, or put it in a file and use `cdphone eval --file script.js`. For a text, use
+`cdphone type --file text.txt`.
 
-## JavaScript that starts with a slash fails in Git Bash
+Its pipe also replaces the accents by question marks. Before `"Zoë" | cdphone type --file -`, run this once in the same
+window: `$OutputEncoding = [Text.UTF8Encoding]::new()`.
 
-Git Bash takes a slash at the beginning for a path, and changes it: `cdphone eval "/Home/.test(document.title)"` gives
-`Invalid regular expression flags`. Write a space before the slash, as in `" /Home/.test(document.title)"`, or use
-`--file`.
+## Git Bash changes what starts with a slash
+
+Git Bash takes a slash at the beginning for a path: `cdphone type "/products"` types `C:/Program Files/Git/products`,
+and `cdphone eval "/Home/.test(document.title)"` gives `Invalid regular expression flags`. Use `--file`, or write
+`MSYS_NO_PATHCONV=1` before the command, as in `MSYS_NO_PATHCONV=1 cdphone type "/products"`.
 
 ## The screen of the phone stays on after a crash
 

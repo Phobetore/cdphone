@@ -214,6 +214,26 @@ test('down, open, touch and shot take one line, or two when the terminal is narr
     '✓ Pinched around 200, 300, from 100 to 300 pixels, in', '  1000 ms', `  ${place}`,
   ].join('\n'));
 
+  // What was under the finger comes next to its place, or instead of it when it was found by its name.
+  const hit = { tag: 'button', text: 'Send', selector: '#send' };
+  const tap: Gesture = { kind: 'tap', x: 1, y: 2 };
+  assert.equal(show('touch', { hit }, { gesture: tap, place }), `✓ Tapped at 1, 2   button "Send"   ${place}`);
+  assert.equal(show('touch', { hit: null }, { gesture: tap, place }), `✓ Tapped at 1, 2   nothing there   ${place}`);
+  assert.equal(show('touch', { hit }, { gesture: { kind: 'tap' }, place }), `✓ Tapped button "Send"   ${place}`);
+  const hold = { kind: 'hold', ms: 800 } as const;
+  assert.equal(show('touch', { hit }, { gesture: hold, place }), `✓ Held button "Send" for 800 ms   ${place}`);
+
+  const field = { tag: 'input', text: 'Email', selector: '#email' };
+  assert.equal(show('type', { field, length: 14 }, { place }), `✓ Typed 14 characters   input "Email"   ${place}`);
+  assert.equal(show('type', { field, length: 1 }, { place }), `✓ Typed 1 character   input "Email"   ${place}`);
+  assert.equal(show('type', { field, length: 0 }, { place }), `✓ Emptied input "Email"   ${place}`);
+  // What the page has done with it comes in a note.
+  assert.equal(show('type', { field, length: 0 }, { hasText: true, place }), (
+    `✓ Typed the text in input "Email"   ${place}`
+  ));
+  assert.equal(show('key', {}, { key: 'ctrl+a', times: 1, place }), `✓ Pressed ctrl+a   ${place}`);
+  assert.equal(show('key', {}, { key: 'tab', times: 3, place }), `✓ Pressed tab 3 times   ${place}`);
+
   const image = { path: join(process.cwd(), 'out', 'a.png'), width: 1080, height: 2400, bytes: 213_900 };
   assert.equal(show('shot', image), `✓ ${join('out', 'a.png')}   1080 x 2400   214 kB`);
   // Elsewhere, only the whole path leads to it. It is never cut.
@@ -457,6 +477,17 @@ const samples: [name: string, draw: (look: Partial<Look>) => string][] = [
   ] satisfies Gesture[]).map((gesture): (typeof samples)[number] => (
     [`touch ${gesture.kind}`, (look) => show('touch', {}, { gesture, place: 'Chrome on Pixel 8' }, look)]
   )),
+  ...([{ kind: 'tap', x: 1, y: 2 }, { kind: 'hold', ms: 800 }] as const).map((gesture): (typeof samples)[number] => (
+    [`touch ${gesture.kind}, hostile`, (look) => show('touch', {
+      hit: { tag: 'button', text: HOSTILE, selector: HOSTILE },
+    }, { gesture, place: 'Chrome on Pixel 8' }, look)]
+  )),
+  ...[0, 12_345].map((length): (typeof samples)[number] => (
+    [`type, ${length} characters`, (look) => show('type', {
+      field: { tag: 'input', text: HOSTILE, selector: null }, length,
+    }, { place: 'Chrome on Pixel 8' }, look)]
+  )),
+  ['key', (look) => show('key', {}, { key: 'ctrl+shift+pagedown', times: 1000, place: 'Chrome on Pixel 8' }, look)],
   ['shot', (look) => show('shot', { path: join('out', 'a.png'), width: 1080, height: 2400, bytes: 213_900 }, {}, look)],
   ['console', (look) => show('console', { entries: [
     entry('log', HOSTILE, { url: HOSTILE, line: 3 }), entry('error', `${HOSTILE}\n    ${HOSTILE}`),
@@ -547,7 +578,7 @@ test('the help lists every command with its usage and what it does', () => {
     // Each one is also read alone.
     assert.doesNotMatch(summary, /\bit\b(?! has)/);
   }
-  assert.ok(narrow!.split('\n').length <= 49, narrow);
+  assert.ok(narrow!.split('\n').length <= 51, narrow);
   const everything = wide!;
   for (const known of [everything, narrow!]) {
     for (const text of ['--target', '--timeout', '--json', '--version', 'NO_COLOR']) {

@@ -31,7 +31,9 @@ const ANSWERS: Record<string, object> = {
   eval: { type: 'object', value: { a: 'é' } },
   shot: { pngBase64: image.toString('base64'), width: 2, height: 2, name: 'Moto g(7) Été:chrome' },
   console: { entries: [{ seq: 1, ts: 0, kind: 'warning', text: 'low\u001b[31m' }], cursor: 1 },
-  touch: {},
+  type: { field: { tag: 'input', text: 'Nom', selector: '#name' }, length: 3 },
+  key: {},
+  touch: { hit: { tag: 'button', text: 'Envoyé', selector: '#send' } },
   devices: { devices, targets: [target] },
 };
 
@@ -102,7 +104,12 @@ test('in a terminal, a result says where the command took place', async (t) => {
   };
   const opened = await show('open', 'https://example.com');
   assert.match(opened, /^✓ https:\/\/example\.com\/   200   Chrome on Pixel 8   0\.\d s\n$/);
-  assert.equal(await show('touch', 'tap', '10', '20.5'), '✓ Tapped at 10, 20.5   Chrome on Pixel 8\n');
+  assert.equal(await show('touch', 'tap', '10', '20.5'), (
+    '✓ Tapped at 10, 20.5   button "Envoyé"   Chrome on Pixel 8\n'
+  ));
+  assert.equal(await show('touch', 'tap', '--text', 'envoyé'), '✓ Tapped button "Envoyé"   Chrome on Pixel 8\n');
+  assert.equal(await show('type', 'Zoé'), '✓ Typed 3 characters   input "Nom"   Chrome on Pixel 8\n');
+  assert.equal(await show('key', 'tab', '--times', '2'), '✓ Pressed tab 2 times   Chrome on Pixel 8\n');
   assert.equal(await show('eval', '1'), "{ a: 'é' }\n");
   assert.match(await show('console'), /^\d\d:\d\d:\d\d  warning    low\[31m\n$/);
   const found = await show('devices');

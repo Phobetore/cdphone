@@ -1,11 +1,13 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import type { Config } from '../../src/core/config.js';
 import type { Envelope, Fail, Ok } from '../../src/core/envelope.js';
 import { withTimeout } from '../../src/core/errors.js';
+import { version as ownVersion } from '../../src/core/version.js';
 import { sweepOrphanBrowsers } from '../../src/drivers/local-chrome.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
 import { freePort } from './network.js';
@@ -53,6 +55,12 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
   const start = (...args: string[]) => (
     spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', 'pipe', 'pipe'] })
   );
+  /** The same, with a standard input that stays open until the test ends it. */
+  const startWithInput = (...args: string[]) => {
+    const child = spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.on('error', () => {});
+    return child;
+  };
   /** The same, with an open file in place of the pipe that carries the result. */
   const startInto = (file: number, ...args: string[]) => (
     spawn(process.execPath, [MAIN, ...args], { ...options(), stdio: ['ignore', file, 'pipe'] })
@@ -73,13 +81,22 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   };
-  const resultOf = async (child: ReturnType<typeof start>, args: string[]): Promise<Result> => {
+  const resultOf = async (
+    child: ChildProcessByStdio<Writable | null, Readable, Readable>,
+    args: string[],
+  ): Promise<Result> => {
     // Also waits for the end of the output, which a service that inherited it would keep open.
     const ended = Promise.all([text(child.stdout), text(child.stderr), once(child, 'close')]);
     const [stdout, stderr, [code]] = await withTimeout(ended, RUN_LIMIT_MS, `cdphone ${args.join(' ')}`);
     return { stdout, stderr, code };
   };
   const run = (...args: string[]) => resultOf(start(...args), args);
+  /** The same for a command that reads this text on its standard input. */
+  const runWithInput = (input: string, ...args: string[]) => {
+    const child = startWithInput(...args);
+    child.stdin.end(input);
+    return resultOf(child, args);
+  };
   const runInTerminal = (terminal: FakeTerminal, ...args: string[]) => (
     resultOf(startInTerminal(terminal, ...args), args)
   );
@@ -109,10 +126,10 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
   };
 
   /** Makes the commands talk to a site that stands in for the service, as if it were the given process. */
-  const pretend = (site: string, pid = process.pid) => {
+  const pretend = (site: string, pid = process.pid, version = ownVersion) => {
     mkdirSync(home, { recursive: true });
     const controlPort = Number(new URL(site).port);
-    const state = { pid, controlPort, token: 'a'.repeat(64), startedAt: '2026-01-02T03:04:05.000Z', version: '0.1.0' };
+    const state = { pid, controlPort, token: 'a'.repeat(64), startedAt: '2026-01-02T03:04:05.000Z', version };
     writeFileSync(join(home, 'state.json'), JSON.stringify(state));
   };
 
@@ -129,6 +146,7 @@ export async function newProject(t: Cleanable, { local }: { local?: Partial<Conf
     await sweepOrphanBrowsers(join(home, 'profiles'));
   });
   return {
-    home, dir, start, startInto, startInTerminal, run, runInTerminal, answer, call, failure, servicePid, pretend,
+    home, dir, start, startInto, startInTerminal, startWithInput, resultOf, run, runInTerminal, runWithInput, answer,
+    call, failure, servicePid, pretend,
   };
 }

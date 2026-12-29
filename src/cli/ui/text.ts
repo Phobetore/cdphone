@@ -1,3 +1,5 @@
+import { charactersOf } from '../../core/text.js';
+
 const COLOURS = /\u001b\[[\d;]*m/g;
 
 /** The most usual texts, with our own signs: each character takes one column. */
@@ -17,14 +19,6 @@ const SHORT_WORD = 4;
 
 /** What a hint gives between quotes for the user to type. */
 export const TO_TYPE = /(?<=")(?:(?:cdphone|winget|brew|sudo|adb|-t) |https?:|--\w)[^"]*(?=")|(?<=you mean ")[^"]+/g;
-
-let segmenter: Intl.Segmenter | undefined;
-/** What looks like one character can be made of several. */
-const charactersOf = (text: string) => {
-  // The first one takes a while to create, and few texts need it.
-  segmenter ??= new Intl.Segmenter();
-  return segmenter.segment(text);
-};
 
 /** A page chooses its texts, which could send commands to the terminal, or turn around what follows on the line. */
 export function printable(text: string): string {

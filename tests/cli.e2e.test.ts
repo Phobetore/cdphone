@@ -15,6 +15,7 @@ import type { Config, DeepPartial } from '../src/core/config.js';
 import { fail, type Envelope } from '../src/core/envelope.js';
 import { ToolError, withTimeout, type ErrorCode } from '../src/core/errors.js';
 import { pngSize } from '../src/core/png.js';
+import { version } from '../src/core/version.js';
 import type { ConsoleEntry } from '../src/pages/page-session.js';
 import { chromeOrSkip } from './helpers/chrome.js';
 import { cleanUp } from './helpers/cleanup.js';
@@ -586,6 +587,60 @@ test('a command that has begun is not run again when its service ends', async (t
   assert.deepEqual([servicePid(), servicePid('starting.lock')], [undefined, undefined]);
 });
 
+test('a service of another version is never asked for what it could ignore', async (t) => {
+  const { call, dir, failure, pretend } = await newProject(t, { local: { enabled: false } });
+  const received: string[] = [];
+  const site = (version: string) => {
+    const note: RequestListener = ({ url = '' }, res) => {
+      if (url !== '/v1/status') received.push(url);
+      res.end(JSON.stringify({ ok: true, durationMs: 1, data: url === '/v1/status' ? { version } : {} }));
+    };
+    return serve(t, Object.fromEntries(['status', 'eval', 'touch', 'type'].map((name) => [`/v1/${name}`, note])));
+  };
+  pretend(await site('0.0.1'), process.pid, '0.0.1');
+  writeFileSync(join(dir, 'text.txt'), 'text');
+  for (const args of [
+    ['eval', '1', '--background'], ['touch', 'tap', '--selector', 'a'], ['touch', 'tap', '--text', 'a'],
+    ['type', '--file', 'text.txt'], ['key', 'enter'],
+  ]) {
+    const { code, exitCode, message, hint } = await failure(...args);
+    assert.deepEqual([code, exitCode], ['bad_usage', 2], args.join(' '));
+    assert.equal(message, 'The service that runs is that of another version, cdphone 0.0.1');
+    assert.equal(hint, 'Run "cdphone down", then this command again.');
+  }
+  assert.deepEqual(received, []);
+  for (const args of [['eval', '1'], ['touch', 'tap', '1', '2']]) await call(...args);
+  // The file of the state can be older than the service that answers there.
+  pretend(await site(version), process.pid, '0.0.1');
+  await call('type', 'text');
+  assert.deepEqual(received, ['/v1/eval', '/v1/touch', '/v1/type']);
+});
+
+test('a text that never ends on the standard input is not waited for longer than the command can take', async (t) => {
+  const { dir, resultOf, servicePid, startWithInput } = await newProject(t, { local: { enabled: false } });
+  writeConfig(dir, { timeouts: { commandMs: 700 } });
+  for (const [limitMs, ...options] of [[1200, '--timeout', '1200'], [700]] as const) {
+    const args = ['type', '--file', '-', ...options];
+    const child = startWithInput(...args);
+    child.stdin.write('text');
+    const { code, stdout } = await resultOf(child, args);
+    const { message, hint } = JSON.parse(stdout).error;
+    assert.deepEqual([code, message], [5, `Reading the standard input did not finish within ${limitMs} ms`]);
+    assert.match(hint, /has to close the standard input.*child\.stdin\.end\(\)/);
+  }
+  assert.equal(servicePid(), undefined);
+});
+
+test('the time that a text takes to come is not taken from that of the start of the service', async (t) => {
+  const { dir, resultOf, startWithInput } = await newProject(t, { local: { enabled: false } });
+  writeConfig(dir, { timeouts: { upMs: 2000 } });
+  const args = ['type', '--file', '-'];
+  const child = startWithInput(...args);
+  setTimeout(() => child.stdin.end('text'), 5000);
+  // On a slow computer, the service can need more than these two seconds, but its start is tried.
+  assert.match((await resultOf(child, args)).stderr, /^Starting the service, which /);
+});
+
 /** Runs "cdphone up", and gives the means to check that its service was stopped. */
 function startToStop({ start, servicePid }: Project) {
   const child = start('up', '--no-local', '--no-android');
@@ -998,15 +1053,70 @@ test('touch tap exits 0', async (t) => {
   if (!project) return;
   const { call } = project;
   await call('open', join('site', 'page.html'), ...target);
+  const hit = { tag: 'body', text: '', selector: 'body' };
   for (const [gesture, start, end] of [
     [['tap', '20', '30.5'], [[20, 30.5]], [[20, 30.5]]],
     [['hold', '20', '30', '--ms', '20'], [[20, 30]], [[20, 30]]],
     [['swipe', '20', '30', '120', '40', '--ms', '40'], [[20, 30]], [[120, 40]]],
     [['pinch', '100', '90', '80', '20', '--ms', '40'], [[60, 90], [140, 90]], [[90, 90], [110, 90]]],
   ] as const) {
-    assert.deepEqual((await call('touch', ...gesture, ...target)).data, {});
+    assert.deepEqual((await call('touch', ...gesture, ...target)).data, { hit });
     assert.deepEqual((await call('eval', 'places.splice(0)', ...target)).data.value, [...start, ...end], gesture[0]);
   }
+});
+
+test('type and key write in a field, from an argument, a file or the standard input', async (t) => {
+  const project = await sharedProject(t);
+  if (!project) return;
+  const { call, dir, failure, home, run, runWithInput } = project;
+  const form = '<!doctype html><input id="a" aria-label="Name"><textarea id="b"></textarea>';
+  writeFileSync(join(dir, 'site', 'form.html'), form);
+  await call('open', join('site', 'form.html'), ...target);
+  const valueOf = async (expression: string) => (await call('eval', expression, ...target)).data.value;
+  assert.deepEqual((await call('type', 'Zoé & "co"', '--into', '#a', ...target)).data, {
+    field: { tag: 'input', text: 'Name', selector: '#a' }, length: 10,
+  });
+  await call('key', 'backspace', '--times', '5', ...target);
+  assert.equal(await valueOf('a.value'), 'Zoé &');
+  await call('key', 'tab', ...target);
+  const path = join(dir, 'secret.txt');
+  writeFileSync(path, '\ufefffirst\r\nsecond line\r\n');
+  await call('type', '--file', path, ...target);
+  assert.equal(await valueOf('b.value'), 'first\nsecond line');
+  const { code, stderr } = await runWithInput('from a pipe\n', 'type', '--file', '-', '--clear', ...target);
+  assert.deepEqual([code, stderr, await valueOf('b.value')], [0, '', 'from a pipe']);
+  // Windows PowerShell writes this way what ">" is given.
+  const utf16 = Buffer.from('\ufeffpässword\r\n', 'utf16le');
+  for (const content of [utf16, Buffer.from(utf16).swap16()]) {
+    writeFileSync(path, content);
+    await call('type', '--file', path, '--clear', ...target);
+    assert.equal(await valueOf('b.value'), 'pässword');
+  }
+  writeFileSync(path, Buffer.from('\ufeff"é"', 'utf16le'));
+  assert.equal((await call('eval', '--file', path, ...target)).data.value, 'é');
+  await call('type', '--clear', ...target);
+  assert.equal(await valueOf('b.value'), '');
+
+  // What the user has to know comes on the error output, and never in the log of the service.
+  await valueOf('a.maxLength = 8, a.value = "", 0');
+  const cut = await run('type', 'correct horse', '--into', '#a', ...target);
+  assert.deepEqual([JSON.parse(cut.stdout).data.length, cut.stderr], [
+    8, 'input "Name" only took 8 of the 13 characters, as it holds 8 at most.\n',
+  ]);
+  assert.equal('note' in JSON.parse(cut.stdout), false);
+  assert.equal((await failure('type', 'horse', ...target)).message, 'input "Name" did not take the text');
+  assert.doesNotMatch(readFileSync(join(home, 'service.log'), 'utf8'), /horse|second line|pipe|Zo/);
+
+  for (const [content, message] of [
+    ['\n', /^There is nothing to type in .*secret\.txt$/],
+    [Buffer.from('é', 'latin1'), /^What is in .*secret\.txt is not a text in UTF-8$/],
+    [Buffer.from('ab', 'utf16le'), /is not a text in UTF-8$/],
+  ] as const) {
+    writeFileSync(path, content);
+    assert.match((await failure('type', '--file', path, ...target)).message, message);
+  }
+  assert.match((await failure('type', '--file', 'none', ...target)).message, /^Cannot read .*none: /);
+  assert.equal((await failure('key', 'back', ...target)).exitCode, 7);
 });
 
 test('a file path with spaces and accents opens', async (t) => {

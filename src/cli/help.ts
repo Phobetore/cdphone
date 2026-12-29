@@ -1,4 +1,5 @@
 import { version } from '../core/version.js';
+import { KEY_NAMES } from '../pages/keys.js';
 import { COMMANDS, COMMON, withTarget, type CommandName, type Option, type Question } from './args.js';
 import { definitions, hasRoomBeside, paragraph, TEXT_WIDTH } from './ui/layout.js';
 import type { Style } from './ui/style.js';
@@ -7,7 +8,7 @@ import { widthOf, wrap } from './ui/text.js';
 const TAGLINE = 'Drive the browser of a real Android phone from your terminal.';
 
 const GROUPS: { title: string; names: CommandName[] }[] = [
-  { title: 'Page', names: ['open', 'eval', 'shot', 'console', 'touch', 'info'] },
+  { title: 'Page', names: ['open', 'eval', 'shot', 'console', 'touch', 'type', 'key', 'info'] },
   { title: 'Phones', names: ['devices', 'doctor'] },
   { title: 'Service', names: ['up', 'down', 'status'] },
 ];
@@ -43,8 +44,22 @@ export const GUIDES: Record<CommandName, Guide> = {
   touch: {
     summary: 'Tap, hold, swipe or pinch, like a finger',
     more: 'The coordinates and the distances are in CSS pixels, and not in those of an image of the phone. The two '
-      + 'fingers of a pinch go from a distance of d0 to one of d1.',
-    examples: ['touch tap 120 300', 'touch swipe 200 600 200 100 --ms 250'],
+      + 'fingers of a pinch go from a distance of d0 to one of d1. An element given by its selector or its words is '
+      + 'scrolled into view, and touched once it no longer moves.',
+    examples: ['touch tap --text "Sign in"', 'touch swipe 200 600 200 100 --ms 250'],
+  },
+  type: {
+    summary: 'Type a text in a field of the page',
+    more: 'The text goes where the cursor is, all at once. --into touches the field first, which opens the keyboard of '
+      + 'the phone, and puts the text at the end of the field.',
+    examples: ['type "me@example.com" --into "#email"', 'type --file notes.txt --clear'],
+  },
+  key: {
+    summary: 'Press a key of the page, or of Android',
+    more: `The keys of the page are ${KEY_NAMES.join(', ')} and any character, alone or as in ctrl+a or shift+tab. `
+      + 'Those of Android are back, home-screen and recents: one back closes the keyboard if it is open, and '
+      + 'otherwise goes back in the browser.',
+    examples: ['key enter', 'key back'],
   },
   info: {
     summary: 'Describe the device, the browser and WebGL',
@@ -97,22 +112,38 @@ const OPTIONS: Record<KnownOption, Meaning> = {
   'wait-for': ['--wait-for <expr>', 'Also wait until this JavaScript expression is true.'],
   file: ['--file <script.js>', 'Read the JavaScript from this file.'],
   'no-await': ['--no-await', 'Do not wait for the result of a promise.'],
+  background: ['--background', 'Do not bring the page to the front, for one that was left behind another application.'],
   out: ['--out <file.png>', 'Where to save the image. By default, in a new file of the directory cdphone-out.'],
   source: ['--source page|screen', 'What to save: the page, or the whole screen of a phone. The page by default.'],
   'no-preview': ['--no-preview', 'Do not draw the image in the terminal.'],
   since: ['--since <seq>', 'Only show what follows this number, which --json gives as "cursor".'],
   follow: ['--follow', 'Go on with what the page writes next, until Ctrl+C.'],
   ms: ['--ms <n>', 'How long the gesture lasts, in milliseconds.'],
+  selector: ['--selector <css>', 'Touch the centre of the first element shown that matches this CSS selector.'],
+  text: [
+    '--text <words>',
+    'Touch the element that shows these whole words, whatever their capitals. If there are several, the only button or '
+      + 'link among them.',
+  ],
+  into: ['--into <selector>', 'Touch the field that matches this CSS selector first.'],
+  clear: ['--clear', 'Remove what the field holds first. Without any text, only do this.'],
+  times: ['--times <n>', 'How many times to press the key.'],
   timeout: ['--timeout <duration>', 'How long to wait at most: 500 for milliseconds, 30s or 2m.'],
   json: ['--json', 'Print one line of JSON, as when the output is not a terminal.'],
 };
 
-/** The only command that can do without it whatever is open on the phones. */
-const DOCTOR_TARGET: Meaning = [
-  OPTIONS.target[0],
-  'Only check this browser, as "cdphone devices" names it: local is this computer. By default, all those of the '
-    + 'phones.',
-];
+/** The options that have another meaning in one of the commands. */
+const OWN_OPTIONS: { [name in CommandName]?: { [option in KnownOption]?: Meaning } } = {
+  // The only command that can do without it whatever is open on the phones.
+  doctor: {
+    target: [
+      OPTIONS.target[0],
+      'Only check this browser, as "cdphone devices" names it: local is this computer. By default, all those of the '
+        + 'phones.',
+    ],
+  },
+  type: { file: ['--file <path|->', 'Read the text from this file, or from the standard input with -.'] },
+};
 
 /** The answer to a request for help, in a terminal. */
 export function helpText(question: Question, style: Style): string {
@@ -228,9 +259,7 @@ function aboutCommand(name: CommandName, style: Style): string[] {
     ...definitions(usage.map((line) => [`cdphone ${withTarget(line)}`, '']), style),
     '',
     `  ${bold('Options')}`,
-    ...definitions(known.map((option) => (
-      name === 'doctor' && option === 'target' ? DOCTOR_TARGET : OPTIONS[option]
-    )), style),
+    ...definitions(known.map((option) => OWN_OPTIONS[name]?.[option] ?? OPTIONS[option]), style),
     '',
     `  ${bold('Examples')}`,
     ...examples.map((example) => `    ${cyan(`cdphone ${example}`)}`),

@@ -4,7 +4,8 @@ import type { Envelope } from '../../core/envelope.js';
 import type { ErrorBody } from '../../core/errors.js';
 import { isInside } from '../../core/files.js';
 import type { DeviceStatus } from '../../drivers/types.js';
-import type { ConsoleEntry, Gesture } from '../../pages/page-session.js';
+import { nameOf, type ElementInfo } from '../../pages/elements.js';
+import type { ConsoleEntry, Gesture, Press } from '../../pages/page-session.js';
 import type { ListedTarget } from '../../service/registry.js';
 import type { ServiceStatus } from '../../service/server.js';
 import { advice, headline, paragraph } from '../ui/layout.js';
@@ -13,13 +14,17 @@ import { cutMiddle, onOneLine, printable, printableColours, widthOf } from '../u
 import { entryLines } from './console.js';
 import { deviceLines } from './devices.js';
 import { infoLines, type Info } from './info.js';
-import { dayOf, gestureText, sizeText, timeOf, valueText } from './values.js';
+import { dayOf, gestureText, isPress, pressText, sizeText, timeOf, valueText } from './values.js';
 
 /** What a result says in a terminal besides its data. A program only gets the data. */
 export interface Details {
   /** Where the command took place, such as "Chrome on Pixel 8". */
   place?: string;
-  gesture?: Gesture;
+  gesture?: Gesture | Press;
+  /** Whether there was a text to type, and not only a field to empty. */
+  hasText?: boolean;
+  key?: string;
+  times?: number;
   devices?: DeviceStatus[];
   drivers?: ServiceStatus['drivers'];
 }
@@ -37,7 +42,9 @@ interface Results {
   shot: { path: string; width: number; height: number; bytes: number };
   console: { entries: ConsoleEntry[] };
   info: Info;
-  touch: object;
+  type: { field: ElementInfo; length: number };
+  key: object;
+  touch: { hit?: ElementInfo | null };
 }
 
 const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] } = {
@@ -63,9 +70,21 @@ const VIEWS: { [C in keyof Results]: (data: Results[C], view: View) => string[] 
     entries.length > 0 ? entries.flatMap((entry) => entryLines(entry, style)) : [style.dim('The console is empty.')]
   ),
   info: (info, { style }) => infoLines(info, style),
-  touch: (_, { details: { gesture, place = '' }, style }) => (
-    done(style, gesture ? gestureText(gesture) : 'Done', [place])
+  type: ({ field, length }, { details: { hasText, place = '' }, style }) => {
+    if (length === 0) {
+      return done(style, `${hasText ? 'Typed the text in' : 'Emptied'} ${elementText(field)}`, [place]);
+    }
+    return done(style, `Typed ${length} character${length === 1 ? '' : 's'}`, [elementText(field), place]);
+  },
+  key: (_, { details: { key = 'the key', times = 1, place = '' }, style }) => (
+    done(style, `Pressed ${onOneLine(key)}${times === 1 ? '' : ` ${times} times`}`, [place])
   ),
+  touch: ({ hit }, { details: { gesture, place = '' }, style }) => {
+    const name = hit ? elementText(hit) : hit === null ? 'nothing there' : '';
+    if (!gesture) return done(style, 'Done', [name, place]);
+    if (isPress(gesture)) return done(style, pressText(gesture, name), [place]);
+    return done(style, gestureText(gesture), [name, place]);
+  },
 };
 
 /** The text of an answer for a terminal. */
@@ -92,6 +111,11 @@ function errorLines({ message, code, hint }: ErrorBody, style: Style): string[] 
     ...others.flatMap((line) => paragraph(line, columns, 2)),
     ...advice(printable(hint), style, 2),
   ];
+}
+
+/** The page chooses the words of its elements. */
+function elementText(element: ElementInfo): string {
+  return onOneLine(nameOf(element));
 }
 
 function done(style: Style, text: string, about?: string[], isToCopy?: boolean): string[] {

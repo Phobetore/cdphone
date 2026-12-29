@@ -34,7 +34,8 @@ process.exitCode = errors.length > 0 ? 1 : 0;
 On Windows, `shell` is needed because npm installs commands as `.cmd` files. The arguments then go through a shell, even
 the addresses. Between double quotes, it leaves a space or a `&` alone, but neither a `"` nor something like `%PATH%`.
 So write your JavaScript in a file, for `cdphone eval --file check.js`, and never pass a text that comes from somewhere
-else, such as an address that a user gives: it could run another command.
+else, such as an address that a user gives: it could run another command. To type such a text, write it on the standard
+input of `cdphone type --file -`, then close this input: the command waits for its end.
 
 In a shell script, `jq` reads the same answers:
 
@@ -124,7 +125,7 @@ $ node examples/raw-cdp.mjs 9322 http://localhost:4780/scene.html
   the address.
 - `Emulation.setDeviceMetricsOverride` succeeds but does nothing, so that the page keeps the size of the real screen.
   Set [`gateway.metricsOverride`](configuration.md) to change this.
-- The phone is woken before a message that follows 10 seconds of silence.
+- The phone is woken before a message when neither a script nor a command has used it for 10 seconds.
 - When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
   touch, a click, or a move of the mouse. Its pages draw nothing until then. If it does not come within about five
   seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.
