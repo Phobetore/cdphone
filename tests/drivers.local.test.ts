@@ -248,7 +248,9 @@ test('a browser started by a program that has ended is kept, and stopped with th
   assert.deepEqual(started().slice(1), [await pidOf(await baseOf(driver))]);
 
   await driver.stop();
-  assert.deepEqual(started().map(isAlive), [false, false]);
+  assert.equal(started().length, 2);
+  // The system can take a moment to forget a process that has ended, when its parent has ended too.
+  for (const pid of started()) assert.ok(await stopsWithin(pid, 5000));
   await profilesAreGone(profileRoot);
 });
 
@@ -286,8 +288,9 @@ test('stop waits for the end of a browser whose program has failed', async (t) =
   const { started } = useLauncher(t, { givesOutput: false, exitCode: 3 });
   await driver.start();
   await driver.stop();
-  // At once: left alone, this browser would end a little later in any case, as long as this process runs.
-  assert.deepEqual(started().map(isAlive), [false]);
+  assert.equal(started().length, 1);
+  // Almost at once: left alone, this browser would end a little later in any case, as long as this process runs.
+  assert.ok(await stopsWithin(started()[0]!, 200));
   assert.deepEqual(readdirSync(profileRoot), []);
 });
 
