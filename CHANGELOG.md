@@ -10,10 +10,13 @@ behaves: it is then written here.
 - This setting only changes while you use the phone: from the first command, or the first connection of a script, until
   nothing has used it for 10 minutes. `devices`, `doctor` and `status` change nothing, and a phone that already stays
   awake on USB keeps its own setting.
-- The service ends by itself once cdphone was removed from the computer, as with `npm uninstall -g cdphone`.
+- The service ends by itself once cdphone was removed from the computer, as with `npm uninstall -g cdphone`, and nothing
+  uses it any more.
 - `shot --out` no longer replaces a file that is not a PNG, unless it is empty.
 - `touch tap` and `touch hold` ask the page whether it got the touch. They fail if it did not, and say so if no click
-  has followed a tap. A tap on an element that the page never got is done once more.
+  has followed a tap, or if the page cannot tell, as for a frame. A tap on an element that nothing has got is done once
+  more.
+- `touch` says so when the place is out of the page, as when it comes from an image of the phone, which has more pixels.
 - cdphone needs version 8.23.4 or later of `ws`, its only dependency: the earlier ones have two known vulnerabilities.
 
 ## 0.2.0

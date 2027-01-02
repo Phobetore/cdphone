@@ -5,7 +5,8 @@ import { quoteForPosix } from '../core/shell.js';
 import type { Saved } from '../core/state.js';
 import { isUnreachable } from './phones.js';
 
-const STAY_ON = 'global stay_on_while_plugged_in';
+const SETTING = 'stay_on_while_plugged_in';
+const STAY_ON = `global ${SETTING}`;
 // Emulators of the same version all have the same "ro.serialno".
 const PHONE_ID = 'secure android_id';
 /** What keeps the screen on while a computer charges the phone. The setting adds up such values, one for each plug. */
@@ -16,6 +17,7 @@ const RETRY_DELAY_MS = 10_000;
 const KEPT_ON = 'cdphone-kept-on';
 const GIVEN_BACK = 'cdphone-given-back';
 const DONE = 'cdphone-done';
+const NOT_CONNECTED = 'it is not connected, or has not accepted this computer';
 
 /** The screen setting of one phone, which has two serial numbers when it is connected by USB and over Wi-Fi. */
 interface Setting {
@@ -25,6 +27,11 @@ interface Setting {
   name?: string;
   /** What keeps the screen on. "own" is for a phone that does it by its own setting. */
   keeper?: HeldCommand | 'own';
+  /**
+   * When to look at the value once more, because the keeper of an earlier service can have given the setting back after
+   * it was changed again. Infinity as long as nothing has changed it again.
+   */
+  checkAt?: number;
   /** The connections of a phone take turns: one must not read as original the value that the other has just set. */
   readonly turns: Queue;
 }
@@ -52,6 +59,8 @@ export class Screens {
   readonly #settings = new Map<string, Setting>();
   readonly #screens: PhoneScreen[] = [];
   readonly #writing = new Queue();
+  /** What has gone wrong already, as most of it is tried again and again. */
+  readonly #logged = new Set<string>();
   /** Whether the setting of every phone has to stay as it is from now on. */
   isStopped = false;
 
@@ -62,7 +71,8 @@ export class Screens {
     const originals = await this.opts.savedSettings?.read() ?? {};
     const names = await this.opts.savedNames?.read() ?? {};
     for (const [id, original] of Object.entries(originals)) {
-      if (isSetting(original)) this.#settings.set(id, { original, name: names[id], turns: new Queue() });
+      if (!isSetting(original)) continue;
+      this.#settings.set(id, { original, name: names[id], checkAt: Infinity, turns: new Queue() });
     }
   }
 
@@ -117,7 +127,7 @@ export class Screens {
   /** "name" is what to call the phone once it is gone. Does nothing when its screen is kept on already. */
   keepOn(setting: Setting, serial: string, name: string): Promise<void> {
     return setting.turns.add(async () => {
-      if (isKept(setting)) return;
+      if (isKept(setting)) return this.#checkAgain(setting, serial);
       setting.name = name;
       const value = await this.#read(serial, STAY_ON, isSetting);
       // That of cdphone is what an earlier keeper has left there. Any other one is that of the user.
@@ -132,13 +142,21 @@ export class Screens {
       }
       try {
         setting.keeper = await this.opts.adb.hold(serial, keepOnCommand(setting.original!), KEPT_ON);
+        if (setting.checkAt !== undefined) setting.checkAt = this.now() + RETRY_DELAY_MS;
       } catch (e) {
         // A phone that refuses keeps its own value, and then has nothing to get back.
         if (toToolError(e).code === 'internal') await this.#restore(setting, [serial]).catch(() => {});
-        throw e;
+        throw this.#inWords(e);
       }
       this.opts.log?.(`${serial}: its screen stays on while it is used`);
     });
+  }
+
+  async #checkAgain(setting: Setting, serial: string): Promise<void> {
+    if (setting.checkAt === undefined || this.now() < setting.checkAt) return;
+    const value = await this.#read(serial, STAY_ON, isSetting);
+    if (value === setting.original) await this.#shell(serial, `settings put ${STAY_ON} ${USB}`);
+    setting.checkAt = undefined;
   }
 
   /**
@@ -193,22 +211,40 @@ export class Screens {
   }
 
   async #read(serial: string, name: string, isValid: (value: string) => boolean): Promise<string> {
-    const value = (await this.opts.adb.shell(serial, `settings get ${name}`)).trim();
+    const value = (await this.#shell(serial, `settings get ${name}`, 'read the settings')).trim();
     if (!isValid(value)) throw new Error(`"settings get ${name}" answered "${value}"`);
     return value;
   }
 
   /** Tries the connections of a phone until the command succeeds on one. Gives the last problem if none works. */
   async #shellOnAny(serials: string[], command: string): Promise<string | ToolError> {
-    let problem = new ToolError('device_offline', 'it is not connected, or has not accepted this computer');
+    let problem = new ToolError('device_offline', NOT_CONNECTED);
     for (const serial of serials) {
       try {
-        return await this.opts.adb.shell(serial, command);
+        return await this.#shell(serial, command);
       } catch (e) {
         problem = toToolError(e);
       }
     }
     return problem;
+  }
+
+  #shell(serial: string, command: string, purpose?: string): Promise<string> {
+    return this.opts.adb.shell(serial, command).catch((e: unknown) => { throw this.#inWords(e, purpose); });
+  }
+
+  /** What to say of a command that has failed, by its purpose. The command itself is only for the log. */
+  #inWords(e: unknown, purpose = `change ${SETTING}`): ToolError {
+    const error = toToolError(e);
+    if (isUnreachable(error)) return error;
+    const { code, message } = error;
+    if (!this.#logged.has(message)) this.opts.log?.(message);
+    this.#logged.add(message);
+    if (code === 'timeout') return error.with({ message: 'the phone did not answer in time' });
+    if (code !== 'internal') return error;
+    if (!isRefusal(error)) return error.with({ message: `adb could not ${purpose}` });
+    const reason = reasonOf(error);
+    return error.with({ message: `the phone refused to let adb ${purpose}${reason && `: ${reason}`}` });
   }
 }
 
@@ -297,7 +333,9 @@ export class PhoneScreen {
       const error = toToolError(e);
       if (isUnreachable(error)) throw error;
       this.#retryAt = this.now() + RETRY_DELAY_MS;
-      this.problem = `The screen of the phone may ${isUsed ? 'turn off' : 'stay on'}: ${error.message}.`;
+      const [risk, remedy] = isUsed ? ['turn off', 'keep it on, turn on'] : ['stay on', 'let it turn off, turn off'];
+      this.problem = `The screen of the phone may ${risk}: ${error.message}.`
+        + (isRefusal(error) ? ` To ${remedy} "Stay awake" in the developer options of the phone.` : '');
     }
   }
 }
@@ -318,11 +356,24 @@ export function giveBackCommand(original: string): string {
   return `case "$(settings get ${STAY_ON})" in ${USB}|'') ${restore} && echo ${GIVEN_BACK};; esac && echo ${DONE}`;
 }
 
+/** Whether the phone has answered, but with a failure. */
+function isRefusal({ code, details }: ToolError): boolean {
+  return code === 'internal' && details !== undefined;
+}
+
+/** The line that says why, in what a command that failed has written. Android can put a whole trace around it. */
+function reasonOf({ details }: ToolError): string {
+  const { stderr, stdout } = details as { stderr: string; stdout: string };
+  const lines = `${stderr}\n${stdout}`.split('\n').map((line) => line.trim()).filter(Boolean);
+  return lines.find((line) => line.includes('Exception: ')) ?? lines[0] ?? '';
+}
+
 /** What to say of a phone that may not have its own value. "remedy" is what to do before it can be reached. */
-function keepsItsScreenOn(name: string, { code, message }: ToolError, remedy?: string): ToolError {
+function keepsItsScreenOn(name: string, problem: ToolError, remedy?: string): ToolError {
+  const { code, message } = problem;
   const consequence = `The phone ${name} may keep its screen on while it is plugged in`;
-  if (code === 'device_offline') {
-    return new ToolError(code, `${consequence}. Its setting could not be checked: ${message}`, {
+  if (isUnreachable(problem)) {
+    return new ToolError(code, `${consequence}. Its setting could not be checked: ${NOT_CONNECTED}`, {
       hint: 'A phone gives it back by itself once it is unplugged. To make sure, plug it in, then run "cdphone down" '
         + 'again.',
     });

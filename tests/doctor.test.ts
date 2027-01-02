@@ -904,7 +904,7 @@ test('the browser of this computer has a name, unless there are several', async 
 });
 
 test('what the service says of a phone that is ready is told', async () => {
-  const hint = `The screen of the phone may turn off: adb -s ${SERIAL} shell svc power stayon usb: exit code 255.`;
+  const hint = 'The screen of the phone may turn off: the phone did not answer in time.';
   const devices = [[{ ...ready(), hint }, { ...ready(OTHER), hint: 'Not to be checked.' }]];
   const { red, of } = await examine({ [SERIAL]: FINE }, fakeService({ devices }));
   assert.deepEqual([red, of('page_eval').detail], [[], `"1+1" gave 2 in ${PLACE}. ${NAME}: ${hint}`]);

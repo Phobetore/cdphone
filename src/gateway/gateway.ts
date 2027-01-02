@@ -87,7 +87,9 @@ const FIRST_QUESTION = -1_000_000_000;
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const webSockets = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
   const upstreams = new Set<WebSocket>();
-  const server = opts.raw ? createPipe(opts) : createProxy(opts, webSockets, upstreams);
+  /** The scripts that are connected to a port that passes every byte as it is. */
+  const pipes = new Set<Socket>();
+  const server = opts.raw ? createPipe(opts, pipes) : createProxy(opts, webSockets, upstreams);
   const sockets = new Set<Socket>();
   server.on('connection', (socket: Socket) => {
     sockets.add(socket);
@@ -111,22 +113,26 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   let closing: Promise<void> | undefined;
   return {
     port,
-    // Without looking inside, a connection for one request cannot be told from the others.
-    get isInUse() { return (opts.raw ? sockets : webSockets.clients).size > 0; },
+    get isInUse() { return (opts.raw ? pipes : webSockets.clients).size > 0; },
     close: () => closing ??= close(),
   };
 }
 
-function createPipe({ handle, log, noteClient = () => () => {} }: GatewayOptions): Server {
+function createPipe({ handle, log, noteClient = () => () => {} }: GatewayOptions, pipes: Set<Socket>): Server {
   // Without noDelay, a small message can wait until the one before it is acknowledged.
   const options = { allowHalfOpen: true, noDelay: true };
   return createTcpServer(options, async (client) => {
     client.on('error', () => {});
-    client.on('close', noteClient());
+    client.on('close', () => pipes.delete(client));
     try {
       const { hostname: host, port } = new URL(await handle.cdpBase());
       const upstream = connect({ ...options, host, port: Number(port) });
       await once(upstream, 'connect').catch((e: unknown) => { throw outOfReach(e); });
+      readHead(client, (head) => {
+        if (!/^upgrade: *websocket/im.test(head)) return;
+        pipes.add(client);
+        if (!head.toLowerCase().includes(`\n${CHECK_HEADER}:`)) client.on('close', noteClient());
+      });
       // Fails when one side breaks the connection. The other one is then disconnected too.
       await pipeline(client, upstream, client).catch(() => {});
     } catch (e) {
@@ -134,6 +140,18 @@ function createPipe({ handle, log, noteClient = () => () => {} }: GatewayOptions
       log(`${handle.descriptor.id}: a connection could not reach the browser: ${explain(toToolError(e))}`);
     }
   });
+}
+
+/** Gives the first request of a client, whose bytes still go to whoever else listens to them. */
+function readHead(client: Socket, onHead: (head: string) => void): void {
+  let head = '';
+  const look = (data: Buffer) => {
+    head += data.toString('latin1');
+    const isWhole = head.includes('\r\n\r\n');
+    if (isWhole || head.length > MAX_HEADERS) client.off('data', look);
+    if (isWhole) onHead(head);
+  };
+  client.on('data', look);
 }
 
 function createProxy(

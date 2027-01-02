@@ -21,9 +21,15 @@ export type FieldState = 'ready' | 'read-only' | 'disabled' | 'no-text' | 'other
 
 /**
  * What a finger touches, or null for nothing. A page may ignore the touch when it is disabled. "isZoomable" tells
- * whether the page is wider than the screen: Android then takes two quick taps for a zoom.
+ * whether the page is wider than the screen: Android then takes two quick taps for a zoom. "scrolled" is how far the
+ * visible part of the page is in its document.
  */
-export interface Touched { hit: ElementInfo | null; isDisabled: boolean; isZoomable: boolean }
+export interface Touched {
+  hit: ElementInfo | null;
+  isDisabled: boolean;
+  isZoomable: boolean;
+  scrolled: [x: number, y: number];
+}
 
 /** Where to put a finger, in the visible part of the page, and what is there. */
 export interface Place extends Touched { x: number; y: number; hit: ElementInfo; field: FieldState }
@@ -42,8 +48,8 @@ export const LOOK = '"cdphone shot" shows the page as it is now.';
 const MAY_BE_CLOSED = 'Something may have to be opened first, such as a menu.';
 
 /** What a finger does in them is not told to the page around them, and nothing there can be looked at. */
-const FRAMES = ['iframe', 'frame', 'object', 'embed'];
-export const isFrame = ({ tag }: ElementInfo) => FRAMES.includes(tag);
+const FRAMES = ['iframe', 'frame', 'fencedframe', 'object', 'embed'];
+export const isFrame = ({ tag }: Pick<ElementInfo, 'tag'>) => FRAMES.includes(tag);
 
 /**
  * What the page runs to look at its elements. The coordinates of a finger start from the visible part of the page, and
@@ -71,6 +77,7 @@ const IN_PAGE = String.raw`
     requestAnimationFrame(resolve);
     setTimeout(resolve, IMAGE_LIMIT_MS);
   });
+  const isFrame = (el) => ['${FRAMES.join("', '")}'].includes(el?.localName);
   const isInput = (el, types) => el.localName === 'input' && types.includes(el.type);
   const holdsText = (el) => (
     el.isContentEditable || (['input', 'textarea', 'select'].includes(el.localName) && !isInput(el, BUTTONS))
@@ -274,24 +281,28 @@ const IN_PAGE = String.raw`
   const isZoomable = () => (
     document.documentElement.scrollWidth > Math.ceil(visualViewport.width * visualViewport.scale)
   );
+  const view = () => ({ isZoomable: isZoomable(), scrolled: [visualViewport.pageLeft, visualViewport.pageTop] });
   /** What a finger has to touch, for the code that looks at it then: "el" if it was asked for, or else "hit". */
   let aim;
   const touchedOn = (el) => {
     const control = controlOf(el);
     const target = (control.localName === 'label' && control.control) || control;
     const isDisabled = target.matches(':disabled, [aria-disabled=true]');
-    return { hit: describe(control), isDisabled, isZoomable: isZoomable() };
+    return { hit: describe(control), isDisabled, ...view() };
   };
+  /** The element under a finger. */
+  const elementUnder = (x, y) => elementAt(x + visualViewport.offsetLeft, y + visualViewport.offsetTop);
   const hitAt = (x, y) => {
-    const { offsetLeft, offsetTop } = visualViewport;
-    const el = elementAt(x + offsetLeft, y + offsetTop);
-    const touched = el ? touchedOn(el) : { hit: null, isDisabled: false, isZoomable: isZoomable() };
+    const { width, height } = visualViewport;
+    const el = elementUnder(x, y);
+    const touched = el ? touchedOn(el)
+      : { hit: null, isDisabled: false, ...view(), visible: [width, height].map(Math.round) };
     aim = { hit: el, name: touched.hit };
     return touched;
   };
 
   const fieldState = (el) => {
-    if (['${FRAMES.join("', '")}'].includes(el.localName) || el.editContext) return 'unseen';
+    if (isFrame(el) || el.editContext) return 'unseen';
     if (el.isContentEditable || el.localName === 'textarea' || isInput(el, TYPED)) {
       if (el.matches(':disabled')) return 'disabled';
       return el.readOnly ? 'read-only' : 'ready';
@@ -394,9 +405,15 @@ export async function locate(
   return answer;
 }
 
-/** The element under a finger, with "before" as above. */
-export function hitAt(page: PageSession, x: number, y: number, limits: Limits, before = ''): Promise<Touched> {
-  return askElements<Touched>(page, `${before} return hitAt(${x}, ${y});`, 'Looking under the finger', limits);
+/** The element under a finger, or null with the size of what can be seen of the page. With "before" as above. */
+export function hitAt(
+  page: PageSession,
+  x: number,
+  y: number,
+  limits: Limits,
+  before = '',
+): Promise<Touched & ({ hit: ElementInfo } | { hit: null; visible: [width: number, height: number] })> {
+  return askElements(page, `${before} return hitAt(${x}, ${y});`, 'Looking under the finger', limits);
 }
 
 /** The name of an element in a sentence, such as: button "Send". */

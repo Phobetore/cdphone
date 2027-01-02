@@ -1834,7 +1834,10 @@ test('touch says what was under the first finger, and finds an element by its se
   assert.deepEqual(await touch({ kind: 'swipe', from: [50, 75], to: [50, 25], ms: 20 }), hit('button', 'Two', '#b'));
   const pinch = { kind: 'pinch', center: [150, 75], startDistance: 200, endDistance: 100, ms: 20 };
   assert.deepEqual(await touch(pinch), hit('button', 'Two', '#b'));
-  assert.deepEqual(await touch({ kind: 'tap', x: 5, y: 9000 }), { hit: null });
+  const outside = await ask('touch', { target, gesture: { kind: 'tap', x: 5, y: 9000 }, timeoutMs });
+  assert.ok(outside.ok);
+  assert.deepEqual(outside.data, { hit: null });
+  assert.match(outside.note ?? '', /^Nothing of the page is at 5, 9000: /);
 
   await valueOf('scrollTo(0, 0), seen.splice(0), 0');
   assert.deepEqual(await touch({ kind: 'tap' }, { selector: '#c' }), hit('button', 'Buy', '#c'));
@@ -1960,13 +1963,16 @@ test('on this computer, eval can leave the page behind another tab', async (t) =
 test('a page that is too busy to say what is touched is touched all the same', async (t) => {
   const running = await localService(t);
   if (!running) return;
-  const { call, target, valueOf } = running;
+  const { ask, call, target, valueOf } = running;
   await call('open', { target, url: html(`<script>
     addEventListener('touchstart', () => { window.isTouched = true; });
   </script>`), timeoutMs });
   await valueOf('setTimeout(() => { for (const end = Date.now() + 5000; Date.now() < end;); }, 100), 0');
   await sleep(200);
-  assert.deepEqual(await call('touch', { target, gesture: { kind: 'tap', x: 5, y: 5 }, timeoutMs }), {});
+  const answer = await ask('touch', { target, gesture: { kind: 'tap', x: 5, y: 5 }, timeoutMs });
+  assert.ok(answer.ok);
+  assert.deepEqual(answer.data, {});
+  assert.match(answer.note ?? '', /^The page does not tell what is at 5, 5, /);
   assert.equal(await valueOf('isTouched'), true);
 });
 
@@ -2443,7 +2449,7 @@ test('a service that cannot start leaves nothing behind', async (t) => {
   assert.equal(await isTaken(config.serve.port), false);
 });
 
-test('the service ends once its program was removed, but not while it is updated nor during a command', async (t) => {
+test('the service ends once its program was removed, but neither during an update nor while it is used', async (t) => {
   const file = join(tempDir(t), 'server.js');
   writeFileSync(file, '');
   let isStopped = false;
@@ -2451,7 +2457,7 @@ test('the service ends once its program was removed, but not while it is updated
     drivers: [driverThatStops(async () => { isStopped = true; })], program: { file, goneLimitMs: 3000 },
   });
   if (!phone) return;
-  const { service, call, lines } = phone;
+  const { service, call, lines, targets } = phone;
   let hasEnded = false;
   void service.stopped.then(() => { hasEnded = true; });
   await call('open', { url: 'about:blank', timeoutMs });
@@ -2462,9 +2468,14 @@ test('the service ends once its program was removed, but not while it is updated
   await sleep(4000);
   assert.equal(hasEnded, false);
 
+  const [target] = await targets();
+  const script = await connectToBrowser(`http://127.0.0.1:${target!.gatewayPort}`, timeoutMs);
   rmSync(file);
   const expression = 'new Promise((resolve) => setTimeout(resolve, 7000, "done"))';
   assert.equal((await call('eval', { expression, timeoutMs })).value, 'done');
+  await sleep(5000);
+  assert.equal(hasEnded, false, 'a script is connected');
+  await script.close();
   await until(() => hasEnded, 'the service ends');
   assert.equal(isStopped, true);
   assert.equal(await readState(), null);
@@ -2544,6 +2555,21 @@ test('a phone is only changed by a command or a script, and for as long as one o
   assert.equal(await isLeft(), false);
   await script.close();
   await until(isLeft, 'the script is gone');
+});
+
+test('on a raw port too, doctor leaves the phone as it is, and a script does not', async (t) => {
+  const running = await phoneService(t, { config: { gateway: { raw: true } } });
+  if (!running) return;
+  const { call, fake, phone, targets } = running;
+  const [target] = await targets();
+  const tab = await openOwnTab(target!, timeoutMs);
+  assert.equal(await tab.evaluate('1+1', timeoutMs), 2);
+  await tab.close();
+  await call('devices');
+  assert.deepEqual([phone.stayOn, fake.received('settings')], ['0', []]);
+  const script = await connectToBrowser(`http://127.0.0.1:${target!.gatewayPort}`, timeoutMs);
+  await until(() => phone.stayOn === '2', 'the screen is kept on');
+  await script.close();
 });
 
 test('the ports of android.reversePorts are open as soon as a phone is ready, even before their servers', async (t) => {

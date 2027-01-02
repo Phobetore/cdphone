@@ -8,6 +8,7 @@ import { hintFor, isTimeout, LESS_DATA, settlesWithin, ToolError, withTimeout } 
 import { cropPng, pngSize } from '../core/png.js';
 import { addressForMessage, ENCODE_LOGIN, excerptOf } from '../core/text.js';
 import { ConsoleLog, consoleKind, type ConsoleEntry } from './console.js';
+import { isFrame } from './elements.js';
 import { gestureSteps, type Gesture, type TouchStep } from './gestures.js';
 import { keyEvents, type KeyStroke } from './keys.js';
 import {
@@ -334,6 +335,31 @@ export class PageSession {
     return this.#askUntilAnswered(budget, (send) => askPage<T | undefined>(send, expression));
   }
 
+  /**
+   * Whether there is a frame under a finger, even in a closed shadow root, which only Chrome sees. When "scrolled" says
+   * how far the page was last, Chrome looks there before it does what comes next, such as a touch, and looks once more
+   * if the page has moved.
+   */
+  hasFrameAt(
+    x: number,
+    y: number,
+    { timeoutMs, signal, scrolled }: Limits & { scrolled?: [x: number, y: number] },
+  ): Promise<boolean> {
+    const budget = new Budget('Looking for a frame', timeoutMs, { signal });
+    const lookNow = async () => {
+      const { visualViewport, cssVisualViewport: { pageX, pageY } = visualViewport } = await this.#send<{
+        visualViewport: { pageX: number; pageY: number };
+        cssVisualViewport?: { pageX: number; pageY: number };
+      }>(budget, 'Page.getLayoutMetrics');
+      const hasMoved = pageX !== scrolled?.[0] || pageY !== scrolled[1];
+      return hasMoved && this.#isFrameIn(budget, x + pageX, y + pageY);
+    };
+    return this.#run(budget, async () => {
+      const first = scrolled ? this.#isFrameIn(budget, x + scrolled[0], y + scrolled[1]) : false;
+      return (await Promise.all([first, lookNow()])).includes(true);
+    });
+  }
+
   /** Without "awaitPromise", a promise gives the type "promise" and no value, and what it stands for goes on. */
   evaluate(
     expression: string,
@@ -391,8 +417,11 @@ export class PageSession {
     return { entries: this.#console.since(since), cursor: this.#console.lastSeq };
   }
 
-  /** Ends as soon as the page has taken it, or shows a dialog box that is not answered here. */
-  touch(gesture: Gesture, { timeoutMs, signal }: Limits): Promise<void> {
+  /**
+   * Ends as soon as the page has taken it, or shows a dialog box that is not answered here. "onStart" is called just
+   * before the first finger is sent, for what has to be asked at this very moment.
+   */
+  touch(gesture: Gesture, { timeoutMs, signal, onStart }: Limits & { onStart?: () => void }): Promise<void> {
     const budget = new Budget(`The ${gesture.kind} gesture`, timeoutMs, { signal });
     const ms = 'ms' in gesture ? gesture.ms : 0;
     const { signal: disconnected } = this.#disconnected;
@@ -411,6 +440,7 @@ export class PageSession {
           due += delayMs;
           const wait = due - performance.now();
           if (wait > 0) await this.#pause(wait, budget, ended);
+          if (type === 'touchStart') onStart?.();
           await budget.wait(() => this.#untilTaken(this.#sendTouch(type, touchPoints)));
           if (type === 'touchStart') due = performance.now();
         }
@@ -595,6 +625,21 @@ export class PageSession {
       return;
     }
     if (ms > left) throw budget.spent();
+  }
+
+  /** Whether there is a frame at this place of the document. */
+  async #isFrameIn(budget: Budget, x: number, y: number): Promise<boolean> {
+    const place = { x: Math.round(x), y: Math.round(y) };
+    const found = await this.#send<{ backendNodeId: number; frameId: string }>(
+      budget, 'DOM.getNodeForLocation', place,
+    ).catch((e: ToolError) => {
+      if (!e.message.includes('No node found')) throw e;
+    });
+    if (!found) return false;
+    const { backendNodeId, frameId } = found;
+    const { node } = await this.#send<{ node: { localName: string } }>(budget, 'DOM.describeNode', { backendNodeId });
+    // It can also be something in the frame, when it is of the same site. One that has closed meanwhile keeps its name.
+    return isFrame({ tag: node.localName }) || frameId !== (await this.#mainFrame(budget)).id;
   }
 
   async #mainFrame(budget: Budget): Promise<Frame> {

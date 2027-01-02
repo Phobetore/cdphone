@@ -14,7 +14,7 @@ import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, fakeAdbServer } from './helpers/fake-adb.js';
 import { freePort } from './helpers/network.js';
-import { setEnv, stopsWithin, tempDir } from './helpers/system.js';
+import { setEnv, stopsWithin, tempDir, until } from './helpers/system.js';
 
 const SERIAL = 'R5CT1234ABC';
 
@@ -379,6 +379,25 @@ test('a command that ends before its mark, or never, is a failure', async (t) =>
   await assert.rejects(held.release(), failsWith('timeout', /5000 ms/));
   assert.equal(held.isOver, true);
   assert.ok(await stopsWithin(Number(readFileSync('shell.pid', 'utf8')), 10_000));
+});
+
+test('a command that is held does not wait for the server that it has started again', async (t) => {
+  const adb = adbWithShell(t, `${START_SERVER}
+    process.stdout.write('mark');
+    process.stdin.resume();`, 20_000);
+  const held = await adb.hold(SERIAL, 'command', 'mark');
+  assert.match(await held.release(), /^mark/);
+  // It keeps the output open for as long as it runs.
+  assert.ok(isAlive(Number(readFileSync('server.pid', 'utf8'))));
+});
+
+test('a command that writes its mark too late still sees the end of its input', async (t) => {
+  const adb = adbWithShell(t, `
+    setTimeout(() => process.stdout.write('mark'), 6000);
+    process.stdin.resume().on('end', () => require('node:fs').writeFileSync('ended', ''));
+    setTimeout(() => process.exit(), 30000);`, 5000);
+  await assert.rejects(adb.hold(SERIAL, 'command', 'mark'), failsWith('timeout', /5000 ms/));
+  await until(() => existsSync('ended'), 'the end of its input');
 });
 
 test('a command that is held ends with the process that holds it, even one that is killed', async (t) => {

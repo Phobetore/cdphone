@@ -1308,6 +1308,48 @@ test('touch hold lasts as long as asked even when the page is slow to take the t
   assert.ok(lasted >= 280, `${lasted} ms`);
 });
 
+test('a frame under a finger is looked for before the touch, and known even if it closes meanwhile', async (t) => {
+  const asked: [method: string, params: object][] = [];
+  let answers: Record<string, object> = {};
+  const port = await fakeBrowser(t, (socket) => socket.on('message', (data) => {
+    const { id, method, params } = JSON.parse(String(data));
+    asked.push([method, params]);
+    socket.send(JSON.stringify({ id, ...(answers[method] ?? { result: {} }) }));
+  }));
+  const page = await PageSession.attach(`ws://127.0.0.1:${port}`, { timeoutMs });
+  cleanUp(t, () => page.close());
+  const answer = (frameId: string, localName: string, pageY: number) => {
+    asked.length = 0;
+    answers = {
+      'Page.getLayoutMetrics': { result: { visualViewport: { pageX: 0, pageY } } },
+      'Page.getFrameTree': { result: { frameTree: { frame: { id: 'main' } } } },
+      'DOM.getNodeForLocation': { result: { backendNodeId: 1, frameId } },
+      // Chrome only gives the id of a frame as long as it is in the page.
+      'DOM.describeNode': { result: { node: { localName } } },
+    };
+  };
+  const places = () => asked.filter(([method]) => method === 'DOM.getNodeForLocation').map(([, place]) => place);
+  for (const [frameId, localName, expected] of [
+    ['main', 'iframe', true], ['inner', 'button', true], ['main', 'button', false],
+  ] as const) {
+    answer(frameId, localName, 300);
+    let hasFrame: Promise<boolean> | undefined;
+    const onStart = () => { hasFrame = page.hasFrameAt(20, 30, { timeoutMs, scrolled: [0, 300] }); };
+    await page.touch({ kind: 'tap', x: 20, y: 30 }, { timeoutMs, onStart });
+    assert.equal(await hasFrame, expected, `${localName} in ${frameId}`);
+    const methods = asked.map(([method]) => method);
+    assert.ok(methods.includes('Input.dispatchTouchEvent'));
+    assert.equal(methods[0], 'DOM.getNodeForLocation');
+    assert.deepEqual(places(), [{ x: 20, y: 330 }]);
+  }
+  // The page has moved since.
+  answer('main', 'button', 500);
+  assert.equal(await page.hasFrameAt(20, 30, { timeoutMs, scrolled: [0, 300] }), false);
+  assert.deepEqual(places(), [{ x: 20, y: 330 }, { x: 20, y: 530 }]);
+  answers['DOM.getNodeForLocation'] = { error: { code: -32000, message: 'No node found at given location' } };
+  assert.equal(await page.hasFrameAt(20, 30, { timeoutMs }), false);
+});
+
 test('a gesture longer than the time limit is refused before it starts', async (t) => {
   const opened = await openPage(t);
   if (!opened) return;

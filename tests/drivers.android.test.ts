@@ -57,12 +57,14 @@ function setUp(
       write: async (ports: Record<string, number>) => { store.reverses = ports; },
     },
   };
+  const lines: string[] = [];
+  const log = (line: string) => { lines.push(line); };
   const newDriver = (exec = fake.exec, adb = new Adb(exec, 5000)) => createAndroidDriver({
-    adb, reversePorts: opts.reversePorts ?? [4780], ...records, now: () => clock.ms,
+    adb, reversePorts: opts.reversePorts ?? [4780], ...records, now: () => clock.ms, log,
   });
   /** What "cdphone down" does without a service. */
   const giveBack = (exec = fake.exec) => giveBackPhones({ adb: new Adb(exec, 5000), ...records });
-  return { fake, clock, store, newDriver, giveBack, driver: newDriver() };
+  return { fake, clock, store, lines, newDriver, giveBack, driver: newDriver() };
 }
 
 /** Scans until every phone has been looked at to the end. */
@@ -890,6 +892,49 @@ test('after a driver that was killed, the next one restores the value from befor
   }
 });
 
+test('the screen stays on when the phone gives the setting of a killed driver back after the next use', async () => {
+  for (const [meanwhile, expected] of [['0', '2'], ['7', '7'], ['2', '2']] as const) {
+    const { fake, clock, store, newDriver, driver } = setUp({ [SERIAL]: { stayOn: '0', keepsShells: false } });
+    const phone = fake.phones[SERIAL]!;
+    await driver.scan();
+    await use(driver, SERIAL);
+    fake.cutShells(SERIAL);
+
+    const next = newDriver();
+    await next.start();
+    await next.scan();
+    await use(next, SERIAL);
+    assert.equal(phone.stayOn, '2');
+    // What the shell of the first one does, or the user.
+    phone.stayOn = meanwhile;
+    clock.ms += 10_000;
+    await next.scan();
+    assert.equal(phone.stayOn, expected);
+    const { length } = fake.received('settings');
+    clock.ms += MINUTE_MS;
+    await next.scan();
+    assert.deepEqual([fake.received('settings').length, fake.held], [length, 1]);
+    await next.stop();
+    assert.deepEqual([phone.stayOn, store.saved], [meanwhile === '7' ? '7' : '0', {}]);
+  }
+});
+
+test('a phone whose setting is still being changed when the driver stops gets it back too', async () => {
+  const { fake, store, newDriver } = setUp({ [SERIAL]: { stayOn: '0' } });
+  const slow = slowAdb(fake);
+  const driver = newDriver(slow.exec);
+  await driver.scan();
+  slow.hold(`settings get ${STAY_ON}`);
+  driver.use!(SERIAL);
+  const stopped = driver.stop();
+  await sleep(50);
+  slow.release();
+  await stopped;
+  // Nothing goes on once it has stopped.
+  await sleep(50);
+  assert.deepEqual([fake.phones[SERIAL]!.stayOn, store.saved, fake.held], ['0', {}, 0]);
+});
+
 test('what a killed service has changed is given back without using the phones, and those left are named', async () => {
   const keepsShells = false;
   const { fake, store, giveBack, driver } = setUp({
@@ -942,7 +987,9 @@ test('a phone unplugged before stop keeps its saved value for the next time', as
   await use(driver, 'A', 'B');
   assert.deepEqual(store.saved, { A: '0', B: '5' });
   fake.unplug('B');
-  await assert.rejects(driver.stop(), failsWith('device_offline', /The phone SM-S901U \(B\) /));
+  const message = 'The phone SM-S901U (B) may keep its screen on while it is plugged in. Its setting could not be '
+    + 'checked: it is not connected, or has not accepted this computer';
+  await assert.rejects(driver.stop(), { code: 'device_offline', message });
   assert.deepEqual(store.saved, { B: '5' });
   assert.equal(fake.phones.A?.stayOn, '0');
 
@@ -1169,6 +1216,88 @@ test('a phone that refuses the screen setting can still be used, and its status 
   assert.equal(fake.phones[SERIAL]?.stayOn, '2');
 });
 
+test('a change of the screen setting that fails is told without its command, which goes to the log', async (t) => {
+  const port = await versionPort(t, {});
+  const { fake, clock, lines, driver } = setUp({ [SERIAL]: { stayOn: '0', sockets: { [CHROME]: port } } });
+  const phone = fake.phones[SERIAL]!;
+  const reason = 'java.lang.SecurityException: Permission denial: writing to settings';
+  await driver.scan();
+  const hintAfter = async (ms: number) => {
+    clock.ms += ms;
+    return (await driver.scan()).devices[0]?.hint;
+  };
+  // As Android writes it, with the place in its own code.
+  const trace = `\nException occurred while executing 'put':\n${reason}\n\tat a.b`;
+  phone.shell[`settings put ${STAY_ON} 2`] = new Error(trace);
+  const end = await use(driver, SERIAL);
+  const refusal = `the phone refused to let adb change stay_on_while_plugged_in: ${reason}.`;
+  const advice = '"Stay awake" in the developer options of the phone.';
+  const mayTurnOff = `The screen of the phone may turn off: ${refusal} To keep it on, turn on ${advice}`;
+  for (let i = 0; i < 3; i++) assert.equal(await hintAfter(10_000), mayTurnOff);
+  assert.equal(lines.filter((line) => line.startsWith(`adb -s ${SERIAL} shell trap`)).length, 1);
+
+  phone.shell = {};
+  assert.equal(await hintAfter(10_000), undefined);
+  phone.shell[`settings put ${STAY_ON} '0'`] = new Error(reason);
+  end();
+  const mayStayOn = `The screen of the phone may stay on: ${refusal} To let it turn off, turn off ${advice}`;
+  assert.equal(await hintAfter(10 * MINUTE_MS), mayStayOn);
+  await assert.rejects(driver.stop(), {
+    message: 'The phone SM-S901U may keep its screen on while it is plugged in. Its setting was not restored: '
+      + refusal.slice(0, -1),
+  });
+});
+
+test('a screen setting that cannot be read is told without the command too', async (t) => {
+  const port = await versionPort(t, {});
+  const reason = 'java.lang.SecurityException: Permission denial';
+  const trace = `\nException occurred while executing 'get':\n${reason}\n\tat a.b`;
+  for (const command of [`settings get ${STAY_ON}`, 'settings get secure android_id']) {
+    for (const [failure, expected] of [
+      [new Error(trace), `the phone refused to let adb read the settings: ${reason}. To keep it on, turn on "Stay `
+        + 'awake" in the developer options of the phone.'],
+      [undefined, 'the phone did not answer in time.'],
+    ] as const) {
+      const { fake, clock, lines, newDriver } = setUp({ [SERIAL]: { stayOn: '0', sockets: { [CHROME]: port } } });
+      const line = `adb -s ${SERIAL} shell ${command}`;
+      let isSlow = failure === undefined;
+      if (failure) fake.phones[SERIAL]!.shell[command] = failure;
+      const driver = newDriver(async (args, limits) => {
+        if (isSlow && args.at(-1) === command) throw new ToolError('timeout', `${line} did not finish within 5000 ms`);
+        return fake.exec(args, limits);
+      });
+      await driver.scan();
+      await use(driver, SERIAL);
+      const hintAfter = async (ms: number) => {
+        clock.ms += ms;
+        return (await driver.scan()).devices[0]?.hint;
+      };
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await hintAfter(10_000), `The screen of the phone may turn off: ${expected}`);
+      }
+      assert.equal(lines.filter((said) => said.startsWith(line)).length, 1);
+      isSlow = false;
+      fake.phones[SERIAL]!.shell = {};
+      assert.equal(await hintAfter(10_000), undefined);
+      assert.equal(fake.phones[SERIAL]?.stayOn, '2');
+      await driver.stop();
+    }
+  }
+});
+
+test('a phone that no longer accepts this computer when its setting is changed is told as such', async () => {
+  const { fake, driver } = setUp({ [SERIAL]: { stayOn: '0' } });
+  await driver.scan();
+  fake.phones[SERIAL]!.shell[`settings put ${STAY_ON} 2`] = new Error('adb: device unauthorized.');
+  await use(driver, SERIAL);
+  const { devices: [status] } = await driver.scan();
+  assert.equal(status?.state, 'unauthorized');
+  fake.phones[SERIAL]!.state = 'unauthorized';
+  const message = 'The phone SM-S901U may keep its screen on while it is plugged in. Its setting could not be checked: '
+    + 'it is not connected, or has not accepted this computer';
+  await assert.rejects(driver.stop(), { code: 'device_unauthorized', message });
+});
+
 test('a phone that refuses both the screen setting and a port says it in two sentences', async (t) => {
   const { driver } = setUp({ [SERIAL]: {
     sockets: { [CHROME]: await versionPort(t, {}) }, takenPorts: [4780],
@@ -1177,7 +1306,8 @@ test('a phone that refuses both the screen setting and a port says it in two sen
   await driver.scan();
   await use(driver, SERIAL);
   const { devices: [status] } = await driver.scan();
-  assert.match(status?.hint ?? '', /^The screen .* may turn off: .*denial\. The phone cannot reach port 4780 /);
+  assert.match(status?.hint ?? '', new RegExp('^The screen .* may turn off: .*denial\\. To keep it on, turn on .*\\. '
+    + 'The phone cannot reach port 4780 '));
 });
 
 test('a phone that refuses a port can still be used, and its status names the port until it is open', async (t) => {

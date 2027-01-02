@@ -1110,13 +1110,11 @@ test('each program is noted from its connection to its end, but neither a reques
       return () => { noted.push(`-${name}`); };
     };
     const { base, port } = await start(t, page.chrome.base, { raw, noteClient });
-    if (!raw) {
-      await getVersion(base, timeoutMs);
-      const check = await CdpClient.connect(`ws://127.0.0.1:${port}${page.path}`, { timeoutMs, isCheck: true });
-      await check.send('Page.enable');
-      await check.close();
-      assert.deepEqual(noted, []);
-    }
+    await getVersion(base, timeoutMs);
+    const check = await CdpClient.connect(`ws://127.0.0.1:${port}${page.path}`, { timeoutMs, isCheck: true });
+    await check.send('Page.enable');
+    await check.close();
+    assert.deepEqual(noted, []);
     const [first, second] = [await page.through(port), await page.through(port)];
     await first.send('Page.enable');
     assert.deepEqual(noted, ['+1', '+2']);

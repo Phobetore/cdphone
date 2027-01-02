@@ -48,7 +48,8 @@ alias, or the serial number or the name of its device. Those from `eval` to `tou
 After an update of cdphone, the next command stops the service of the other version, starts its own with the same
 options, and says so on the error output. The page in use then has to be opened again. When a program is connected to a
 port, the service is left as it is, with a warning that names this port, and refuses the commands that it does not know.
-Once cdphone is removed from the computer, its service ends by itself within a minute.
+Once cdphone is removed from the computer, its service ends by itself within a minute, or as soon as no program is
+connected to a port any more.
 
 ## Targets
 
@@ -195,11 +196,16 @@ element itself. If it is disabled, a line on the error output says so, as the pa
 The page also tells cdphone what it has got of a tap or a hold:
 
 - If it got nothing, the command fails with `page_exception`. A tap on an element is first tried a second time, as the
-  page can have moved when the keyboard of the phone closes. A touch that the page has got is never repeated.
+  page can have moved when the keyboard of the phone closes. A touch that the page has got is never repeated, nor one
+  that a frame may have got, even if this frame has closed since.
 - The command also fails when something else than the element got the touch, because the page has just moved, and when
   the browser has cancelled the tap, as it does for a scroll.
 - If the page got the touch without the click that usually follows, or if the click went elsewhere, a line on the error
-  output says so. It also does when a menu of the phone has ended a hold, and when the page cannot tell.
+  output says so. It also does when a menu of the phone has ended a hold, and when the page cannot tell: a frame keeps
+  for itself what it gets, and a page can be too busy to answer.
+
+A place out of what can be seen of the page is the exception: the command succeeds, `hit` is `null`, and a line on the
+error output gives the size of the part that can be seen.
 
 On a page that is wider than the screen of the phone, Android waits for a second tap, which would zoom in. The page
 only gets the click after that, so `touch tap` takes 0.3 seconds more there.

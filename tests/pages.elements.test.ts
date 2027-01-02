@@ -52,7 +52,7 @@ test('an element is found by its selector, scrolled into view, and its centre is
   const { find, tap, valueOf } = opened;
   assert.deepEqual(await find({ selector: '#first' }), {
     x: 50, y: 20, hit: { tag: 'button', text: 'First', selector: '#first' }, field: 'no-text', isDisabled: false,
-    isZoomable: false,
+    isZoomable: false, scrolled: [0, 0],
   });
   assert.equal(await valueOf('scrollY'), 0);
   for (const id of ['first', 'last', 'deep', 'fixed']) assert.deepEqual(await tap({ selector: `#${id}` }), [id]);
@@ -346,8 +346,8 @@ test('what is disabled is told, even by its label', async (t) => {
   for (const [selector, isDisabled] of [['#pay', true], ['#aria', true], ['#label', true], ['#on', false]] as const) {
     const place = await find({ selector });
     assert.equal(place.isDisabled, isDisabled, selector);
-    const { hit } = place;
-    assert.deepEqual(await hitAt(page, place.x, place.y, { timeoutMs }), { hit, isDisabled, isZoomable: false });
+    const { x, y, field, ...touched } = place;
+    assert.deepEqual(await hitAt(page, x, y, { timeoutMs }), touched);
   }
 });
 

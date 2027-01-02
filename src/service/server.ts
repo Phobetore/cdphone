@@ -227,7 +227,8 @@ class Service implements RunningService {
       await sleep(REFRESH_INTERVAL_MS, undefined, { signal: this.#ending.signal }).catch(() => {});
       await this.#refresh(REFRESH_LIMIT_MS);
       goneSince = existsSync(file) ? undefined : goneSince ?? performance.now();
-      if (goneSince !== undefined && performance.now() - goneSince > goneLimitMs && this.#running === 0) {
+      const isInUse = this.#running > 0 || [...this.#gateways.values()].some((gateway) => gateway.isInUse);
+      if (goneSince !== undefined && performance.now() - goneSince > goneLimitMs && !isInUse) {
         log(`stopping because cdphone was removed: ${file} is gone`);
         void this.stop();
       }

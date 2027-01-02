@@ -25,6 +25,8 @@ const url = 'https://page.example/';
 const DRAWN = 'new Promise((resolve) => requestAnimationFrame(() => resolve("drawn")))';
 const LOOK = 'dumpsys activity activities';
 const TAP = { gesture: { kind: 'tap', x: 1, y: 1 } };
+/** Unlike that of a tap, its answer has no note when the page does not say what it has got. */
+const SWIPE = { gesture: { kind: 'swipe', from: [1, 1], to: [1, 2], ms: 1 } };
 const TOUCH = 'Input.dispatchTouchEvent';
 const MOUSE = 'Input.dispatchMouseEvent';
 const CAPTURE = 'Page.captureScreenshot';
@@ -693,7 +695,7 @@ test('a command that hides the tab of a script says so once, and only then', asy
   const [{ gatewayPort } = { gatewayPort: 0 }] = await targets();
   const showOwn = () => client.send('Target.createTarget', { url: 'https://script.example/' });
   for (const [command, body, choice] of [
-    ['touch', TAP, ' To work .* --current-tab\\.'], ['shot', {}, ' To work .*'],
+    ['touch', SWIPE, ' To work .* --current-tab\\.'], ['shot', {}, ' To work .*'],
     ['eval', { expression: '1' }, ' To work .*'], ['open', { url }, ''],
   ] as const) {
     await showOwn();
@@ -732,7 +734,7 @@ for (const [which, phone] of [
     await call('open', { url, timeoutMs });
     await (await script()).connect('browser');
     for (const [command, body] of [
-      ['eval', { expression: '1' }], ['touch', TAP], ['shot', {}], ['open', { url }],
+      ['eval', { expression: '1' }], ['touch', SWIPE], ['shot', {}], ['open', { url }],
     ] as const) {
       show([HOME]);
       assert.equal(await noteFrom(ask)(command, body), undefined, command);

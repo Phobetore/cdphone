@@ -9,7 +9,7 @@ import { nameOf as elementName } from '../pages/elements.js';
 import type { ElementGesture, Gesture } from '../pages/gestures.js';
 import { isAndroidKey, MAX_ANDROID_TIMES, parseKey, type AndroidKey } from '../pages/keys.js';
 import type { PageSession } from '../pages/page-session.js';
-import { touchElement, touchPlace } from '../pages/touching.js';
+import { touchElement, touchPlace, type TouchResult } from '../pages/touching.js';
 import { typeText } from '../pages/typing.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { Answers } from './answers.js';
@@ -160,12 +160,10 @@ export function createTargetCommands(ctx: CommandContext): { [C in TargetCommand
         : read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async (work) => {
-        const touched = await byHand(work, (page, limits) => (
+        const { hit, isDisabled, note } = await byHand<Partial<TouchResult>>(work, (page, limits) => (
           element ? touchElement(page, element, gesture as ElementGesture, limits)
             : touchPlace(page, gesture as Gesture, limits)
         ), { usualMs: 'ms' in gesture ? gesture.ms : 0 });
-        if (!touched) return {};
-        const { hit, isDisabled, note } = touched;
         if (note !== undefined) call.note(note);
         if (hit && isDisabled) call.note(`${elementName(hit)} is disabled, so the page may ignore the touch.`);
         return { hit };

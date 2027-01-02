@@ -23,7 +23,8 @@ and it will be written here.
 One setting, "Stay awake" of the developer options, which keeps the screen on while the phone is plugged in. It only
 changes while you use the phone: from the first command, or the first connection of a script, until `cdphone down`, or
 until nothing has used the phone for 10 minutes. `cdphone devices`, `doctor` and `status` leave it as it is, and a phone
-that already stays awake on USB keeps its own setting.
+that already stays awake on USB keeps its own setting. If the phone refuses the change, `cdphone devices` says so: turn
+on "Stay awake" yourself.
 
 The phone puts the previous value back by itself. It also does when you pull the cable out, when the service is killed
 and when the computer stops. A value that you have chosen meanwhile stays.
