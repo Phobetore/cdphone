@@ -3,6 +3,14 @@
 The versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version can change how a command
 behaves: it is then written here.
 
+## Unreleased
+
+- The phone gives its screen setting back by itself: also when the cable is pulled out, when the service is killed and
+  when the computer stops. A value that you have chosen meanwhile stays.
+- This setting only changes while you use the phone: from the first command, or the first connection of a script, until
+  nothing has used it for 10 minutes. `devices`, `doctor` and `status` change nothing, and a phone that already stays
+  awake on USB keeps its own setting.
+
 ## 0.2.0
 
 - `type` puts a text in a field, which `--into` touches first so that the keyboard of the phone opens.

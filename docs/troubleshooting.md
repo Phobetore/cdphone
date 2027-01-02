@@ -16,7 +16,7 @@ Add `-t local` if you use the browser of the computer and no phone.
 | `No phone is connected` | Turn on [USB debugging](phone.md) on the phone. Use a data cable: many cables only charge. Unlock the phone, and choose "File transfer" in the USB notification if it asks. On Windows, some phones need the [USB driver of their maker](https://developer.android.com/studio/run/oem-usb). |
 | `unauthorized` | Unlock the phone and accept "Allow USB debugging". If you have and nothing changes, plug the phone in again, or run `adb kill-server`. If nothing appears, use "Revoke USB debugging authorizations" in the developer options, then plug the phone in again. |
 | `offline` | Unplug the phone, plug it in again. If it goes on, run `adb kill-server`, then try again. |
-| `locked` | Unlock the phone once. Its screen then stays on while it is plugged in. |
+| `locked` | Unlock the phone. Its screen then stays on while you use it with cdphone, and for 10 minutes after. To keep it on for longer, turn on "Stay awake" in the developer options: cdphone leaves this setting as it is. |
 | `no browser` | Run `cdphone open <url>`, which opens the browser of the phone too. If it says that there is none, install Chrome or Brave, or enable it in the settings of Android. |
 | `unavailable` | The message gives the reason, such as `adb` that is missing. |
 
@@ -83,15 +83,16 @@ and `cdphone eval "/Home/.test(document.title)"` gives `Invalid regular expressi
 
 ## The screen of the phone stays on after a crash
 
-cdphone keeps the screen on while it runs, and gives the setting its previous value back with `cdphone down`. If the
-service was killed, connect the phone and run `cdphone down` all the same: it names the phones that are still changed.
+The phone [gives its setting back by itself](phone.md#what-cdphone-changes-on-the-phone), even when the service is
+killed or the cable pulled out. If it has restarted meanwhile, connect it and run `cdphone down`, even if the service no
+longer runs: this gives the setting its previous value back, and names the phones that could not be checked.
 
 ## Start again from nothing
 
 Connect the phones that you have used, then run `cdphone down`. If it gave no warning, delete `~/.cdphone`. It holds the
 state of the service, its log, the port given to each browser, which tab cdphone has opened there, and the name and the
-previous screen setting of each phone. A phone that did not get this setting back would keep its screen on. Keep the
-`cdphone.config.json` that you may have written there.
+previous screen setting of the phones that may not have it back. Keep the `cdphone.config.json` that you may have
+written there.
 
 If this page did not help, [open an issue](https://github.com/Phobetore/cdphone/issues/new/choose) with the output of
 `cdphone doctor` and the end of `~/.cdphone/service.log`. Remove the serial number of your phone and the addresses that

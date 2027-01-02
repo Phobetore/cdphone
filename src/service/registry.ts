@@ -158,6 +158,15 @@ export class Registry {
     }
   }
 
+  /** Tells that something uses the device of this target, until the function that it gives is called. */
+  use(id: string): () => void {
+    for (const { driver, result: { devices } } of this.#sources) {
+      const device = devices.find(({ serial }) => isOn(id, serial));
+      if (device) return driver.use?.(device.serial) ?? (() => {});
+    }
+    return () => {};
+  }
+
   async handle(id: string): Promise<TargetHandle> {
     // A driver can still give a target that its last scan has reported as locked or unavailable.
     this.#find(id);

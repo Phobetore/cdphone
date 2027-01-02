@@ -29,7 +29,8 @@ export async function openOwnTab(
   const budget = new Budget('Opening a tab', timeoutMs);
   try {
     const known = await listTabs(base, budget.left);
-    const browser = await connectToBrowser(base, budget.left);
+    const isCheck = true;
+    const browser = await connectToBrowser(base, budget.left, isCheck);
     // A recent browser keeps a hidden tab out of those of the user, and ends it with this connection. Another one can
     // leave it in the background. Chrome for Android has long done neither, and shows it.
     const params = { url: 'about:blank', hidden: true, background: true };
@@ -49,7 +50,9 @@ export async function openOwnTab(
     };
     try {
       const { targetId } = await withTimeout(opening, budget.left, budget.step);
-      const page = await PageSession.attach(socketAt(base, `/devtools/page/${targetId}`), { timeoutMs: budget.left });
+      const page = await PageSession.attach(socketAt(base, `/devtools/page/${targetId}`), {
+        timeoutMs: budget.left, isCheck,
+      });
       return {
         evaluate: async (expression, limitMs) => (await page.evaluate(expression, { timeoutMs: limitMs })).value,
         navigate: async (url, limitMs) => { await page.navigate(url, { timeoutMs: limitMs }); },

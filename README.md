@@ -41,7 +41,8 @@ says what is missing.
 
 cdphone drives Chrome, Brave, Samsung Internet, Edge and other browsers made from Chromium, and the WebViews that their
 application allows to debug. It sends nothing to anyone: it only talks to your phone and to the browser of your
-computer. On the phone, it changes one setting, so that the screen stays on, and `cdphone down` gives it back.
+computer. On the phone, it changes one setting, so that the screen stays on while you use it. The phone then
+[gives it back by itself](docs/phone.md#what-cdphone-changes-on-the-phone).
 
 No phone at hand? `cdphone open https://example.com -t local` uses a browser of your computer, without adb. The other
 commands about a page take `-t local` too.

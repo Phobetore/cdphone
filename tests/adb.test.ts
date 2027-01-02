@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Adb, findAdb, realExec, withoutAdb, type Exec } from '../src/adb/adb.js';
 import { serverAddress } from '../src/adb/server.js';
 import { ToolError } from '../src/core/errors.js';
+import { isAlive } from '../src/core/state.js';
 import { cleanUp } from './helpers/cleanup.js';
 import { failsWith } from './helpers/errors.js';
 import { FakeAdb, fakeAdbServer } from './helpers/fake-adb.js';
@@ -341,6 +345,60 @@ test('a command runs even if the server cannot be started, so that adb says why'
     devices: "console.error('error: cannot connect to daemon'); process.exitCode = 1;",
   });
   await assert.rejects(new Adb(exec, 10_000).devices(), failsWith('internal', /cannot connect to daemon/));
+});
+
+/** An Adb whose "shell" runs this script in place of a command of the phone. */
+function adbWithShell(t: TestContext, script: string, timeoutMs: number): Adb {
+  const { exec } = fakeAdb(t, { 'start-server': '', shell: script });
+  return new Adb((args, opts) => exec(args.slice(2), opts), timeoutMs);
+}
+
+test('a command that is held goes on until it is released, and gives all that it has written', async (t) => {
+  const adb = adbWithShell(t, `
+    process.stdout.write('first words, mark');
+    process.stdin.resume().on('end', () => setTimeout(() => process.stdout.write(', last words'), 100));`, 20_000);
+  const held = await adb.hold(SERIAL, 'command', 'mark');
+  await sleep(200);
+  assert.equal(held.isOver, false);
+  assert.equal(await held.release(), 'first words, mark, last words');
+  assert.equal(held.isOver, true);
+});
+
+test('a command that ends before its mark, or never, is a failure', async (t) => {
+  const refused = adbWithShell(t, "console.error('Permission denial'); process.exitCode = 255;", 20_000);
+  await assert.rejects(refused.hold(SERIAL, 'command', 'mark'), failsWith('internal', /Permission denial$/));
+  const early = adbWithShell(t, "process.stdout.write('words')", 20_000);
+  await assert.rejects(early.hold(SERIAL, 'command', 'mark'), failsWith('internal', /shell command: words$/));
+
+  // It does not see the end of its input.
+  const deaf = adbWithShell(t, `
+    require('node:fs').writeFileSync('shell.pid', String(process.pid));
+    process.stdout.write('mark');
+    setInterval(() => {}, 1000);`, 5000);
+  const held = await deaf.hold(SERIAL, 'command', 'mark');
+  await assert.rejects(held.release(), failsWith('timeout', /5000 ms/));
+  assert.equal(held.isOver, true);
+  assert.ok(await stopsWithin(Number(readFileSync('shell.pid', 'utf8')), 10_000));
+});
+
+test('a command that is held ends with the process that holds it, even one that is killed', async (t) => {
+  const shell = join(tempDir(t), 'shell.js');
+  // It ends with its input. Windows ends it even before.
+  writeFileSync(shell, "process.stdout.write('mark' + process.pid); process.stdin.resume();");
+  const holder = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { Adb, realExec } from ${JSON.stringify(new URL('../src/adb/adb.ts', import.meta.url).href)};
+    const exec = realExec(process.execPath);
+    const adb = new Adb((args, { input, ...opts }) => exec([${JSON.stringify(shell)}], { ...opts, input: {
+      ...input, onOutput: (text) => { console.log(text.slice(4)); input.onOutput(text); },
+    } }), 60_000);
+    await adb.hold('', '', 'mark');
+    setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  cleanUp(t, () => holder.kill('SIGKILL'));
+  const [output] = await once(holder.stdout, 'data') as [Buffer];
+  const pid = Number(output);
+  assert.ok(pid > 0 && isAlive(pid));
+  holder.kill('SIGKILL');
+  assert.ok(await stopsWithin(pid, 30_000));
 });
 
 test('realExec passes arguments and output through unchanged', async () => {

@@ -7,6 +7,8 @@ import { isObject, parseJson } from '../core/values.js';
 
 // Screenshots and large evaluation results exceed the 100 MiB that ws accepts by default.
 export const MAX_PAYLOAD = 256 * 1024 * 1024;
+/** Tells the port of a target that a connection is only there to check it, and is no use of the phone. */
+export const CHECK_HEADER = 'x-cdphone-check';
 const CLOSE_LIMIT_MS = 1000;
 /** How long a busy browser can take to end the connection to a tab that it closes, once its process is gone. */
 const CLOSING_LIMIT_MS = 2000;
@@ -51,10 +53,14 @@ export class CdpClient {
   #lastId = 0;
   #closure: string | undefined;
 
-  static async connect(wsUrl: string, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<CdpClient> {
+  static async connect(
+    wsUrl: string,
+    opts: { timeoutMs: number; signal?: AbortSignal; isCheck?: boolean },
+  ): Promise<CdpClient> {
     let socket: WebSocket;
     try {
-      socket = new WebSocket(wsUrl, { maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+      const headers = opts.isCheck ? { [CHECK_HEADER]: '1' } : undefined;
+      socket = new WebSocket(wsUrl, { maxPayload: MAX_PAYLOAD, perMessageDeflate: false, headers });
     } catch (e) {
       throw new ToolError('bad_usage', `Invalid address "${wsUrl}": ${toToolError(e).message}`, {
         hint: 'Give a complete address, such as ws://127.0.0.1:9222/devtools/page/<id>.',

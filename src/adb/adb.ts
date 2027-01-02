@@ -10,13 +10,30 @@ import { excerptOf, withoutLogins } from '../core/text.js';
 import { parseDevices, parseReverses, type AdbDevice } from './parse.js';
 import { NoAnswer, Refusal, reverseOnLocalhost, type ServerAddress } from './server.js';
 
-export type Exec = (args: string[], opts: { timeoutMs: number }) => Promise<ExecResult>;
+/** With "input", the time limit only counts for the start of the command, then from the end of its input. */
+export type Exec = (args: string[], opts: { timeoutMs: number; input?: Input }) => Promise<ExecResult>;
 
 interface ExecResult { code: number; stdout: Buffer; stderr: string }
+
+/** For a command that goes on for as long as its standard input is open. */
+export interface Input {
+  /** Resolves when the input has to end. */
+  closed: Promise<void>;
+  onOutput(text: string): void;
+}
+
+/** A command that goes on in the phone until it is released, or until the phone or adb is gone. */
+export interface HeldCommand {
+  readonly isOver: boolean;
+  /** Ends its standard input, and gives all that it has written once it has ended. */
+  release(): Promise<string>;
+}
 
 const WINDOWS = process.platform === 'win32';
 const PROGRAM = WINDOWS ? 'adb.exe' : 'adb';
 const OUTPUT_LENGTH = 2000;
+/** How long what a program has written can take to come, once it has ended. */
+const LAST_WORDS_MS = 200;
 /** The server has just answered another command when it is asked for a port. */
 const SERVER_LIMIT_MS = 3000;
 /** It can still be busy for a moment, and what adb does without it opens the port to every network of the phone. */
@@ -93,11 +110,11 @@ export function realExec(adbPath: string): Exec {
     }
   };
 
-  return async (args, { timeoutMs }) => {
+  return async (args, { timeoutMs, input }) => {
     const deadline = performance.now() + timeoutMs;
     try {
       const start = await waitForServer(timeoutMs);
-      const result = await run(adbPath, args, deadline - performance.now());
+      const result = await run(adbPath, args, input ? timeoutMs : deadline - performance.now(), input);
       if (result) return result;
       // The server may be what did not answer, or be stopped by the user as advised below.
       forget(start);
@@ -155,14 +172,19 @@ function cannotRun(adbPath: string, args: string[], { code, message }: NodeJS.Er
 }
 
 /** Resolves to undefined when the time is up. */
-function run(adbPath: string, args: string[], timeoutMs: number): Promise<ExecResult | undefined> {
+function run(
+  adbPath: string,
+  args: string[],
+  timeoutMs: number,
+  input?: Input,
+): Promise<ExecResult | undefined> {
   if (timeoutMs <= 0) return Promise.resolve(undefined);
   return new Promise((done, reject) => {
-    execFile(adbPath, args, {
+    const child = execFile(adbPath, args, {
       encoding: 'buffer',
       maxBuffer: Infinity,
       windowsHide: true,
-      timeout: Math.min(Math.ceil(timeoutMs), MAX_DELAY_MS),
+      timeout: input ? 0 : Math.min(Math.ceil(timeoutMs), MAX_DELAY_MS),
       killSignal: 'SIGKILL',
     }, (error, stdout, stderr) => {
       if (typeof error?.code === 'string') return reject(error);
@@ -171,7 +193,23 @@ function run(adbPath: string, args: string[], timeoutMs: number): Promise<ExecRe
       if (error?.killed && error.signal) return done(undefined);
       done({ code: error ? error.code ?? 1 : 0, stdout, stderr: stderr.toString() });
     });
+    if (input) keepOpen(child, input, timeoutMs);
   });
+}
+
+/** Leaves the input of a command open for as long as it has to be. The command then has this time to end. */
+function keepOpen(child: ChildProcess, { closed, onOutput }: Input, timeoutMs: number): void {
+  const { stdin, stdout, stderr } = child;
+  stdout?.on('data', (data) => onOutput(String(data)));
+  // The command can end first.
+  stdin?.on('error', () => {});
+  void closed.then(() => {
+    stdin?.end();
+    setTimeout(() => child.kill('SIGKILL'), Math.min(timeoutMs, MAX_DELAY_MS)).unref();
+  });
+  // A server of adb that this command has started again would keep them open for as long as it runs.
+  const letGo = () => { for (const stream of [stdout, stderr]) stream?.destroy(); };
+  child.on('exit', () => { setTimeout(letGo, LAST_WORDS_MS).unref(); });
 }
 
 // Only whole phrases of adb itself: the commands run on the phone write to the same place, and a shell that does not
@@ -224,6 +262,41 @@ export class Adb {
 
   shell(serial: string, command: string): Promise<string> {
     return this.text(['-s', serial, 'shell', command]);
+  }
+
+  /**
+   * Starts a command that goes on for as long as its standard input is open, which the phone ends by itself once adb or
+   * the cable is gone. Gives it once it has written "mark". Rejects when it ends before, or takes too long to do so.
+   */
+  async hold(serial: string, command: string, mark: string): Promise<HeldCommand> {
+    const args = ['-s', serial, 'shell', command];
+    let close = () => {};
+    const closed = new Promise<void>((resolve) => { close = resolve; });
+    let noteMark = () => {};
+    const marked = new Promise<void>((resolve) => { noteMark = resolve; });
+    let written = '';
+    const onOutput = (text: string) => {
+      written += text;
+      if (written.includes(mark)) noteMark();
+    };
+    let isOver = false;
+    const ended = this.execute(args, { input: { closed, onOutput } }).finally(() => { isOver = true; });
+    const endedFirst = ended.then((result) => { throw failure(args, result, 'it has ended by itself'); });
+    // Nobody listens to it any more once the mark has come.
+    endedFirst.catch(() => {});
+    try {
+      await withTimeout(Promise.race([marked, endedFirst]), this.timeoutMs, commandLine(args));
+    } catch (e) {
+      close();
+      throw e;
+    }
+    return {
+      get isOver() { return isOver; },
+      release: async () => {
+        close();
+        return (await ended).stdout.toString();
+      },
+    };
   }
 
   /** Port 0 lets adb choose a free port. Returns the port. */
@@ -326,11 +399,14 @@ export class Adb {
 
   // adb drops the ports of a phone that is unplugged.
   private async remove(args: string[]): Promise<void> {
-    await this.execute(args, /listener '.*' not found/);
+    await this.execute(args, { harmless: /listener '.*' not found/ });
   }
 
-  private async execute(args: string[], harmless?: RegExp): Promise<ExecResult> {
-    const result = await this.exec(args, { timeoutMs: this.timeoutMs });
+  private async execute(
+    args: string[],
+    { harmless, input }: { harmless?: RegExp; input?: Input } = {},
+  ): Promise<ExecResult> {
+    const result = await this.exec(args, { timeoutMs: this.timeoutMs, input });
     if (result.code !== 0 && !harmless?.test(result.stderr)) throw failure(args, result);
     return result;
   }

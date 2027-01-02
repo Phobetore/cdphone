@@ -20,8 +20,8 @@ terminal, as one line of JSON in a script. `cdphone --help` gives the usage of a
 
 | Command | What it does |
 |---|---|
-| `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the computer, `--no-android` the phones. `--foreground` keeps the service in the terminal. While the service runs, the screen of each phone that is plugged in stays on. |
-| `down` | Stops the service, and gives each phone its own screen setting back. It also does so when the service no longer runs, as after a crash of the computer, and names the phones that it could not reach. |
+| `up [--serve <dir>]` | Starts the service. The commands from `devices` to `touch` do it too when it is not running. `--no-local` leaves out the browser of the computer, `--no-android` the phones. `--foreground` keeps the service in the terminal. It leaves the phones as they are until [you use one](phone.md#what-cdphone-changes-on-the-phone). |
+| `down` | Stops the service, and gives each phone its own screen setting back. It also does so when the service no longer runs, for a phone that [could not do it by itself](phone.md#what-cdphone-changes-on-the-phone), and names those that it could not check. |
 | `doctor` | Looks for what prevents cdphone from working. A service or a browser that is not started yet is no problem, as `open` starts them. While the service runs, `doctor` also tries the browser, in an empty tab of its own that it closes afterwards. |
 | `status` | Describes the service: version, process, served directory, targets. |
 | `devices` | Lists the phones, even those that cannot be used and why, and the targets with their ports. |
@@ -316,7 +316,7 @@ $ cdphone console --since 2 -t local --json
 | Command | Fields of `data` |
 |---|---|
 | `up`, `status` | `version`, `pid`, `startedAt`, `controlPort`, `serve` (its `dir` and its `port`, with `isImplicit` when [you did not choose this directory](#files-and-the-served-directory), or `null` when nothing is served), `drivers` (`local` for the browser of the computer, `android` for the phones, without those left out) and `targets`. `up` adds `alreadyRunning`. |
-| `down` | `wasRunning`, and `warnings`, a list of what could not be cleaned up, such as the settings of a phone that is gone. When a service that was killed had left phones changed, also `restored`, the names of those that have got their setting back. When nothing was running and no phone was changed, there is neither. |
+| `down` | `wasRunning`, and `warnings`, a list of what could not be cleaned up, such as the settings of a phone that is gone. When a service that was killed may have left phones changed, also `restored`, the names of those that only got their setting back now. When nothing was running and no phone was changed, there is neither. |
 | `doctor` | `checks`, each with `id`, `ok`, `skipped`, `detail` and, when it has found a problem, `code`, as in `error.code`, and `hint`. |
 | `devices` | `devices`, each with `serial`, `label`, `driver`, `state` and, when there is something to do, `hint`. Some have `otherBrowsers`. Also `targets`. |
 | `open` | `url`, the address after any redirection, without the name and the password that it can hold, and `status`, the HTTP status, or `null` where there is none, as for `about:blank`. |

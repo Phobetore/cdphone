@@ -304,7 +304,7 @@ class Examination {
     await this.#onEach(this.#serials, async (serial) => {
       if (parseKeyguard(await readWindow(this.#adb, serial, this.#nameOf(serial))) !== true) return;
       throw new ToolError('device_locked', 'the phone is locked', {
-        hint: 'Unlock the phone once. While the service runs, its screen then stays on as long as it is plugged in.',
+        hint: 'Unlock the phone once. Its screen then stays on while cdphone uses it.',
       });
     });
     return 'Not locked';
@@ -590,7 +590,7 @@ class Examination {
   /** For a WebView, which opens no tab, or where there is no target: the answer of the service then says why. */
   async #computeInService(id: string, timeoutMs: number): Promise<unknown> {
     try {
-      return (await this.#ask('eval', { target: id, expression: '1+1', timeoutMs })).value;
+      return (await this.#ask('eval', { target: id, expression: '1+1', timeoutMs, isCheck: true })).value;
     } catch (e) {
       // There is one by now, and the service only uses the pages that it has opened.
       if (toToolError(e).code !== 'bad_usage') throw e;

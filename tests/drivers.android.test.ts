@@ -7,6 +7,7 @@ import { listTargets } from '../src/cdp/http.js';
 import { ToolError, type ErrorCode } from '../src/core/errors.js';
 import { quoteForPosix } from '../src/core/shell.js';
 import { createAndroidDriver, giveBackPhones, onlyInFront } from '../src/drivers/android.js';
+import { giveBackCommand, keepOnCommand } from '../src/drivers/screens.js';
 import { nameBehind } from '../src/drivers/sockets.js';
 import type { Driver } from '../src/drivers/types.js';
 import { sharedChrome } from './helpers/chrome.js';
@@ -22,6 +23,7 @@ const CHROME = 'chrome_devtools_remote';
 const DUMPSYS = 'dumpsys window';
 const LOCK_CHECK = `${DUMPSYS} && echo cdphone-end`;
 const STAY_ON = 'global stay_on_while_plugged_in';
+const MINUTE_MS = 60_000;
 
 type Saved = Record<string, string>;
 
@@ -69,6 +71,19 @@ async function scanToTheEnd(driver: Driver) {
     const result = await driver.scan();
     if (!result.devices.some(({ error }) => error?.code === 'timeout')) return result;
   }
+}
+
+/** Uses these phones as a command does, until the function that it gives is called. */
+async function use(driver: Driver, ...serials: string[]): Promise<() => void> {
+  const ends = serials.map((serial) => driver.use!(serial));
+  // Also waits for what the use has changed.
+  await driver.scan();
+  return () => { for (const end of ends) end(); };
+}
+
+/** A phone with too much to do does not say what its settings are. */
+function phoneIsBusy({ phones }: FakeAdb, isBusy: boolean): void {
+  phones[SERIAL]!.shell = isBusy ? { 'settings get secure android_id': '' } : {};
 }
 
 /** The port of something that answers /json/version like a browser of a phone. */
@@ -543,7 +558,7 @@ test('no devtools socket → status no_browser, which says whether there is a br
   assert.deepEqual(await look(), Array(3).fill([true, undefined]));
 });
 
-test('first sight saves stay_on_while_plugged_in, sets stayon usb, adds reverse; stop restores all', async (t) => {
+test('a phone is left as it is until it is used, then stays on, and has its setting back after stop', async (t) => {
   const port = await versionPort(t, {});
   const { fake, store, driver } = setUp(
     { [SERIAL]: { stayOn: '5', sockets: { [CHROME]: port } } },
@@ -552,19 +567,182 @@ test('first sight saves stay_on_while_plugged_in, sets stayon usb, adds reverse;
   await driver.start();
   assert.deepEqual(fake.commands, []);
   await driver.scan();
-  assert.equal(fake.phones[SERIAL]?.stayOn, '2');
-  assert.deepEqual(store.saved, { [SERIAL]: '5' });
+  await driver.scan();
   assert.deepEqual([...fake.reverses].sort(), [`${SERIAL} tcp:4780 tcp:4780`, `${SERIAL} tcp:5173 tcp:5173`]);
   assert.deepEqual([...fake.forwards], [`${SERIAL} tcp:${port} localabstract:${CHROME}`]);
+  assert.deepEqual([fake.received('settings'), store.saved], [[], {}], 'a phone that is only there is left as it is');
 
-  await driver.scan();
-  assert.equal(fake.received(STAY_ON).length, 1);
-  assert.equal(fake.received('svc power').length, 1);
+  await use(driver, SERIAL);
+  assert.equal(fake.phones[SERIAL]?.stayOn, '2');
+  assert.deepEqual([store.saved, store.names], [{ [SERIAL]: '5' }, { [SERIAL]: 'SM-S901U' }]);
+  const { length } = fake.received('settings');
+  await use(driver, SERIAL);
+  assert.equal(fake.received('settings').length, length);
 
   await driver.stop();
   assert.equal(fake.phones[SERIAL]?.stayOn, '5');
-  assert.deepEqual(store.saved, {});
+  // The shell that had changed it was enough.
+  assert.equal(fake.received('settings').length, length);
+  assert.deepEqual([store.saved, store.names, fake.held], [{}, {}, 0]);
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
+  driver.use!(SERIAL)();
+  assert.equal(fake.received('settings').length, length);
+});
+
+test('a phone gets its setting back 10 minutes after its last use, and the next one changes it again', async () => {
+  const { fake, clock, store, driver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '0' } });
+  const valueAfter = async (ms: number) => {
+    clock.ms += ms;
+    await driver.scan();
+    return fake.phones.A!.stayOn;
+  };
+  await driver.scan();
+  const endFirst = await use(driver, 'A');
+  const endSecond = await use(driver, 'A');
+  // A script that is connected, even if it does nothing.
+  assert.equal(await valueAfter(60 * MINUTE_MS), '2');
+  endFirst();
+  assert.equal(await valueAfter(60 * MINUTE_MS), '2');
+  endSecond();
+  endSecond();
+  assert.equal(await valueAfter(9 * MINUTE_MS), '2');
+  (await use(driver, 'A'))();
+  assert.equal(await valueAfter(10 * MINUTE_MS - 1), '2');
+  assert.equal(await valueAfter(1), '0');
+  assert.deepEqual(store.saved, {});
+
+  const { length } = fake.received('settings');
+  assert.equal(await valueAfter(60 * MINUTE_MS), '0');
+  assert.equal(fake.received('settings').length, length, 'an idle phone is not asked anything');
+  fake.phones.A!.stayOn = '1';
+  (await use(driver, 'A'))();
+  assert.deepEqual([fake.phones.A!.stayOn, store.saved], ['2', { A: '1' }]);
+  assert.equal(fake.phones.B!.stayOn, '0');
+  await driver.stop();
+  assert.equal(fake.phones.A!.stayOn, '1');
+});
+
+test('a phone gives its setting back by itself when the cable is pulled out or adb is killed', async () => {
+  const { fake, clock, store, driver } = setUp({ [SERIAL]: { stayOn: '0' } });
+  const phone = fake.phones[SERIAL]!;
+  await driver.scan();
+  await use(driver, SERIAL);
+  fake.unplug(SERIAL);
+  assert.equal(phone.stayOn, '0');
+  await driver.scan();
+  fake.replug(SERIAL);
+  await driver.scan();
+  assert.deepEqual([phone.stayOn, store.saved], ['0', {}], 'the phone is not used any more');
+
+  await use(driver, SERIAL);
+  assert.equal(phone.stayOn, '2');
+  // Another tool runs "adb kill-server". The phone can take a moment to notice it.
+  fake.cutShells(SERIAL);
+  await driver.scan();
+  clock.ms += 9999;
+  await driver.scan();
+  assert.equal(phone.stayOn, '0');
+  clock.ms += 1;
+  await driver.scan();
+  assert.deepEqual([phone.stayOn, store.saved, fake.held], ['2', { [SERIAL]: '0' }, 1]);
+  await driver.stop();
+  assert.equal(phone.stayOn, '0');
+});
+
+test('a phone that restarts gets its setting back as soon as it is seen again', async (t) => {
+  const sockets = { [CHROME]: await versionPort(t, {}) };
+  for (const isSameService of [true, false]) {
+    const { fake, clock, store, newDriver, driver } = setUp({
+      [SERIAL]: { stayOn: '1', sockets, keepsShells: false },
+    });
+    const phone = fake.phones[SERIAL]!;
+    await driver.scan();
+    await use(driver, SERIAL);
+    fake.unplug(SERIAL);
+    await driver.scan();
+    fake.replug(SERIAL);
+    assert.deepEqual([phone.stayOn, store.saved], ['2', { [SERIAL]: '1' }]);
+    const next = isSameService ? driver : newDriver();
+    await next.start();
+    // For a moment, it has no settings yet.
+    phone.shell = { 'settings get secure android_id': '' };
+    assert.match((await next.scan()).devices[0]?.hint ?? '', /may stay on: "settings get secure android_id" answered/);
+    phone.shell = {};
+    clock.ms += 10_000;
+    assert.equal((await next.scan()).devices[0]?.hint, undefined);
+    assert.deepEqual([phone.stayOn, store.saved], ['1', {}]);
+  }
+});
+
+test('a value that the user has chosen meanwhile stays, whatever gives the setting back', async () => {
+  for (const chosen of ['0', '7', 'null']) {
+    const { fake, store, driver, giveBack } = setUp({ [SERIAL]: { stayOn: '1' } });
+    const phone = fake.phones[SERIAL]!;
+    await driver.scan();
+    await use(driver, SERIAL);
+    phone.stayOn = chosen;
+    await driver.scan();
+    assert.equal(phone.stayOn, chosen, 'cdphone does not insist');
+    await driver.stop();
+    assert.deepEqual([phone.stayOn, store.saved], [chosen, {}]);
+
+    store.saved = { [SERIAL]: '1' };
+    assert.deepEqual(await giveBack(), { restored: [], problems: [] });
+    assert.deepEqual([phone.stayOn, store.saved], [chosen, {}]);
+  }
+});
+
+test('a phone that keeps its screen on by its own setting is left as it is', async () => {
+  for (const stayOn of ['2', '3', '7', '15']) {
+    const { fake, clock, store, driver } = setUp({ [SERIAL]: { stayOn } });
+    await driver.scan();
+    const end = await use(driver, SERIAL);
+    await driver.scan();
+    assert.deepEqual([fake.phones[SERIAL]!.stayOn, store.saved, fake.held], [stayOn, {}, 0]);
+    assert.equal(fake.received(`settings get ${STAY_ON}`).length, 1);
+    end();
+    clock.ms += 10 * MINUTE_MS;
+    await driver.scan();
+    // The user has turned it off since.
+    fake.phones[SERIAL]!.stayOn = '0';
+    await use(driver, SERIAL);
+    assert.deepEqual([fake.phones[SERIAL]!.stayOn, store.saved], ['2', { [SERIAL]: '0' }]);
+    await driver.stop();
+    assert.equal(fake.phones[SERIAL]!.stayOn, '0');
+  }
+});
+
+test('the shell of a phone can read what changes its setting and gives it back', { skip: !hasShell }, () => {
+  // The commands of Android, on a file.
+  const settings = (value: string, refusal = '') => `
+    value=${value}
+    settings() {
+      case "$1" in
+        get) echo "$value";;
+        delete) value=null;;
+        put) ${refusal || 'value=$4'};;
+      esac
+    }`;
+  const run = (script: string, input = '') => {
+    const { status, stdout } = spawnSync('sh', ['-c', `${script}; echo "value=$value"`], { input });
+    return [status, ...String(stdout).trim().split(/\s+/)];
+  };
+  const [on, back, done] = ['cdphone-kept-on', 'cdphone-given-back', 'cdphone-done'];
+  for (const original of ['0', '5', 'null']) {
+    const keepOn = keepOnCommand(original);
+    assert.deepEqual(run(`${settings(original)}\n${keepOn}`), [0, on, back, done, `value=${original}`]);
+    // The user has changed it while the shell was waiting.
+    const changed = keepOn.replace('cat >/dev/null', 'value=7');
+    assert.deepEqual(run(`${settings(original)}\n${changed}`), [0, on, done, 'value=7']);
+    assert.deepEqual(run(`${settings('2')}\n${giveBackCommand(original)}`), [0, back, done, `value=${original}`]);
+    // It does not say which value it has.
+    assert.deepEqual(run(`${settings('')}\n${giveBackCommand(original)}`), [0, back, done, `value=${original}`]);
+  }
+  // A phone that refuses the change has nothing to wait for.
+  assert.deepEqual(run(`${settings('0', 'return 255')}\n${keepOnCommand('0')}`), [255, '']);
+  // The signal that Android sends when the connection is lost.
+  const signalled = keepOnCommand('0').replace('cat >/dev/null', 'kill -HUP $$');
+  assert.deepEqual(run(`${settings('0')}\n${signalled}`), [0, on, back, done, 'value=0']);
 });
 
 test('a port added later is opened at once on the phones that are there, then on those that come', async () => {
@@ -635,6 +813,7 @@ test('the setting is saved before it is changed', async () => {
     },
   });
   await driver.scan();
+  await use(driver, SERIAL);
   assert.deepEqual(valuesWhenSaved, ['1']);
   assert.equal(fake.phones[SERIAL]?.stayOn, '2');
 });
@@ -652,15 +831,16 @@ test('a phone whose setting cannot be saved keeps it', async () => {
     now: () => now,
   });
   await driver.scan();
+  await use(driver, SERIAL);
   // Another try.
   now += 10_000;
-  await driver.scan();
+  assert.match((await driver.scan()).devices[0]?.hint ?? '', /./);
   assert.equal(fake.phones[SERIAL]?.stayOn, '0');
-  assert.deepEqual(fake.received('stayon'), []);
+  assert.deepEqual(fake.received('trap'), []);
 });
 
 test('phones seen at the same time are all saved, even when the first write ends last', async () => {
-  const fake = new FakeAdb({ A: { stayOn: '0' }, B: { stayOn: '3' } });
+  const fake = new FakeAdb({ A: { stayOn: '0' }, B: { stayOn: '1' } });
   // B answers later than A, so its write starts while that of A is in progress.
   const exec: Exec = async (args, opts) => {
     if (args[1] === 'B') await sleep(5);
@@ -682,51 +862,65 @@ test('phones seen at the same time are all saved, even when the first write ends
     },
   });
   await driver.scan();
-  assert.deepEqual(saved, { A: '0', B: '3' });
+  await use(driver, 'A', 'B');
+  assert.deepEqual(saved, { A: '0', B: '1' });
 });
 
 test('after a driver that was killed, the next one restores the value from before both', async () => {
   for (const original of ['0', 'null']) {
-    const { fake, store, newDriver, driver } = setUp({ [SERIAL]: { stayOn: original } });
+    const { fake, clock, store, newDriver, driver } = setUp({ [SERIAL]: { stayOn: original, keepsShells: false } });
     await driver.start();
     await driver.scan();
-    assert.equal(fake.phones[SERIAL]?.stayOn, '2');
+    await use(driver, SERIAL);
+    fake.cutShells(SERIAL);
 
     const next = newDriver();
     await next.start();
+    // Nothing tells yet whether the phone has it back.
+    phoneIsBusy(fake, true);
     await next.scan();
-    assert.equal(fake.phones[SERIAL]?.stayOn, '2');
+    await use(next, SERIAL);
+    phoneIsBusy(fake, false);
+    clock.ms += 10_000;
+    await next.scan();
+    assert.deepEqual([fake.phones[SERIAL]?.stayOn, store.saved], ['2', { [SERIAL]: original }]);
     await next.stop();
     assert.equal(fake.phones[SERIAL]?.stayOn, original);
     assert.deepEqual(store.saved, {});
-    const restore = original === 'null' ? `settings delete ${STAY_ON}` : `settings put ${STAY_ON} 0`;
-    assert.deepEqual(fake.received(STAY_ON).slice(1), [`${SERIAL} shell ${restore}`]);
   }
 });
 
 test('what a killed service has changed is given back without using the phones, and those left are named', async () => {
+  const keepsShells = false;
   const { fake, store, giveBack, driver } = setUp({
-    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' } }, B: { stayOn: '3' }, C: { stayOn: '1' },
+    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' }, keepsShells },
+    B: { stayOn: '5', keepsShells }, C: { stayOn: '1', keepsShells },
+    // This one has done it by itself.
+    D: { stayOn: '4' },
   });
   // It is never stopped.
   await driver.scan();
+  await use(driver, 'A', 'B', 'C', 'D');
+  const name = 'SM-S901U';
   assert.deepEqual([store.saved, store.names], [
-    { A: '0', B: '3', C: '1' }, { A: 'Redmi A5', B: 'SM-S901U', C: 'SM-S901U' },
+    { A: '0', B: '5', C: '1', D: '4' }, { A: 'Redmi A5', B: name, C: name, D: name },
   ]);
+  for (const serial of ['A', 'B', 'C', 'D']) fake.cutShells(serial);
   fake.unplug('A');
   fake.phones.C!.state = 'unauthorized';
   const { length } = fake.commands;
   const first = await giveBack();
-  assert.deepEqual(first.restored, ['SM-S901U']);
-  assert.deepEqual(first.problems.map(({ message }) => message), ['Redmi A5', 'SM-S901U'].map((name) => (
-    `The phone ${name} may keep its screen on while it is plugged in. Its setting was not restored: it is not `
+  assert.deepEqual(first.restored, [`${name} (B)`]);
+  assert.deepEqual(first.problems.map(({ message }) => message), ['Redmi A5', name].map((phone) => (
+    `The phone ${phone} may keep its screen on while it is plugged in. Its setting could not be checked: it is not `
       + 'connected, or has not accepted this computer'
   )));
-  assert.equal(fake.phones.B!.stayOn, '3');
-  assert.deepEqual([store.saved, store.names], [{ A: '0', C: '1' }, { A: 'Redmi A5', C: 'SM-S901U' }]);
+  assert.match(first.problems[0]!.hint, /^A phone gives it back by itself once it is unplugged\. To make sure, plug /);
+  assert.deepEqual([fake.phones.B!.stayOn, fake.phones.D!.stayOn], ['5', '4']);
+  assert.deepEqual([store.saved, store.names], [{ A: '0', C: '1' }, { A: 'Redmi A5', C: name }]);
   assert.deepEqual([...fake.reverses].filter((port) => port.startsWith('B ')), []);
   const asked = fake.commands.slice(length);
-  assert.ok(!asked.some((command) => /stayon|keyevent|am start|proc/.test(command)), asked.join('\n'));
+  assert.ok(!asked.some((command) => /trap|keyevent|am start|proc/.test(command)), asked.join('\n'));
 
   const hint = 'Correct CDPHONE_ADB.';
   const without = await giveBack(async () => { throw new ToolError('adb_not_found', 'adb was not found', { hint }); });
@@ -737,18 +931,19 @@ test('what a killed service has changed is given back without using the phones, 
 
   fake.replug('A');
   fake.phones.C!.state = 'device';
-  assert.deepEqual(await giveBack(), { restored: ['Redmi A5', 'SM-S901U'], problems: [] });
+  assert.deepEqual(await giveBack(), { restored: ['Redmi A5', name], problems: [] });
   assert.deepEqual([fake.phones.A!.stayOn, fake.phones.C!.stayOn, store.saved, store.names], ['0', '1', {}, {}]);
 });
 
 test('a phone unplugged before stop keeps its saved value for the next time', async () => {
-  const { fake, store, newDriver, driver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '3' } });
+  const { fake, store, newDriver, driver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '5', keepsShells: false } });
   await driver.start();
   await driver.scan();
-  assert.deepEqual(store.saved, { A: '0', B: '3' });
+  await use(driver, 'A', 'B');
+  assert.deepEqual(store.saved, { A: '0', B: '5' });
   fake.unplug('B');
   await assert.rejects(driver.stop(), failsWith('device_offline', /The phone SM-S901U \(B\) /));
-  assert.deepEqual(store.saved, { B: '3' });
+  assert.deepEqual(store.saved, { B: '5' });
   assert.equal(fake.phones.A?.stayOn, '0');
 
   fake.replug('B');
@@ -756,46 +951,47 @@ test('a phone unplugged before stop keeps its saved value for the next time', as
   await next.start();
   await next.scan();
   await next.stop();
-  assert.equal(fake.phones.B?.stayOn, '3');
+  assert.equal(fake.phones.B?.stayOn, '5');
   assert.deepEqual(store.saved, {});
 });
 
 test('stop also names the phones that an earlier service has changed, and that this one has never seen', async () => {
   const { fake, store, newDriver, driver } = setUp({
-    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' } }, B: { stayOn: '3' },
+    A: { stayOn: '0', properties: { 'ro.product.marketname': 'Redmi A5' } }, B: { stayOn: '5', keepsShells: false },
   });
   // It is never stopped.
   await driver.scan();
+  await use(driver, 'A', 'B');
   fake.unplug('A');
+  fake.cutShells('B');
   const next = newDriver();
   await next.start();
   await next.scan();
   await assert.rejects(next.stop(), ({ message, hint }: ToolError) => {
     assert.match(message, /^The phone Redmi A5 may keep its screen on .*: it is not connected, or has not accepted/);
-    assert.match(hint, /^Plug the phone in, then run "cdphone down" again\./);
+    assert.match(hint, / plug it in, then run "cdphone down" again\.$/);
     return true;
   });
-  assert.deepEqual([fake.phones.B!.stayOn, store.saved, store.names], ['3', { A: '0' }, { A: 'Redmi A5' }]);
+  assert.deepEqual([fake.phones.B!.stayOn, store.saved, store.names], ['5', { A: '0' }, { A: 'Redmi A5' }]);
 });
 
 test('stop releases every phone, then names those that refused to have their setting restored', async (t) => {
   const refusal = new Error('java.lang.SecurityException: Permission denial: writing to settings');
   const port = await versionPort(t, {});
-  const refuses = (original: string) => ({
-    stayOn: original,
-    sockets: { [CHROME]: port },
-    shell: { [original === 'null' ? `settings delete ${STAY_ON}` : `settings put ${STAY_ON} ${original}`]: refusal },
-  });
-  const { fake, store, newDriver, driver } = setUp({ A: refuses('0'), B: { stayOn: '3' }, C: refuses('null') });
+  const phone = (stayOn: string) => ({ stayOn, sockets: { [CHROME]: port } });
+  const { fake, store, newDriver, driver } = setUp({ A: phone('0'), B: { stayOn: '5' }, C: phone('null') });
   await driver.scan();
+  await use(driver, 'A', 'B', 'C');
+  fake.phones.A!.shell[`settings put ${STAY_ON} '0'`] = refusal;
+  fake.phones.C!.shell[`settings delete ${STAY_ON}`] = refusal;
   await assert.rejects(driver.stop(), (e: ToolError) => {
-    assert.match(e.message, /The phone SM-S901U \(A\) .*SecurityException/);
+    assert.match(e.message, /The phone SM-S901U \(A\) .*was not restored: .*SecurityException/);
     assert.match(e.message, /The phone SM-S901U \(C\) .*SecurityException/);
     assert.doesNotMatch(e.message, /\(B\)/);
     assert.match(e.hint, /run "cdphone down" again/);
     return true;
   });
-  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['2', '3', '2']);
+  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['2', '5', '2']);
   assert.deepEqual(store.saved, { A: '0', C: 'null' });
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
 
@@ -804,23 +1000,24 @@ test('stop releases every phone, then names those that refused to have their set
   await next.start();
   await next.scan();
   await next.stop();
-  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '3', 'null']);
+  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '5', 'null']);
   assert.deepEqual(store.saved, {});
 });
 
 test('stop has nothing to say about a phone that kept its own setting', async () => {
   const refusal = new Error('java.lang.SecurityException: Permission denial: writing to settings');
-  const shell = { 'svc power stayon usb': refusal, [`settings put ${STAY_ON} 5`]: refusal };
+  const shell = { [`settings put ${STAY_ON} 2`]: refusal, [`settings put ${STAY_ON} '5'`]: refusal };
   // The second time, the saved value comes from a driver that was killed.
   const histories: Saved[] = [{}, { A: '5', B: '5' }];
   for (const saved of histories) {
     const { fake, store, driver } = setUp({ A: { stayOn: '5', shell }, B: { stayOn: '5', shell } }, { saved });
     await driver.start();
     await driver.scan();
-    assert.deepEqual(store.saved, { A: '5', B: '5' });
+    await use(driver, 'A', 'B');
+    assert.deepEqual(store.saved, {});
     fake.unplug('B');
     await driver.stop();
-    assert.deepEqual(store.saved, {});
+    assert.equal(fake.phones.A!.stayOn, '5');
   }
 });
 
@@ -836,6 +1033,7 @@ test('stop fails when it cannot clear the value saved for a phone', async () => 
     },
   });
   await driver.scan();
+  await use(driver, SERIAL);
   isFull = true;
   await assert.rejects(driver.stop(), failsWith('internal', /^ENOSPC/));
   assert.equal(fake.phones[SERIAL]?.stayOn, '0');
@@ -862,14 +1060,22 @@ test('a phone connected by USB and over Wi-Fi gets back the value from before bo
       const driver = newDriver(exec);
       connect(arrival === 'together' ? [first, second] : [first]);
       await driver.scan();
+      let stopUsing = await use(driver, ...arrival === 'together' ? [first, second] : [first]);
       connect([first, second]);
       clock.ms += 2000;
       assert.equal((await driver.scan()).devices.length, 2);
-      assert.deepEqual(store.saved, { '9f3c2b7a51d0e846': '5' });
+      assert.deepEqual([phone.stayOn, store.saved], ['2', { '9f3c2b7a51d0e846': '5' }]);
+
+      // One of them is enough to keep the screen on.
+      stopUsing();
+      stopUsing = await use(driver, second);
+      clock.ms += 10 * MINUTE_MS;
+      await driver.scan();
+      assert.deepEqual([phone.stayOn, fake.held], ['2', 1]);
 
       await driver.stop();
       assert.equal(phone.stayOn, '5', `${first} first, the other ${arrival}`);
-      assert.equal(fake.received(`settings put ${STAY_ON}`).length, 1);
+      assert.equal(fake.received('trap').length, 1);
       assert.deepEqual(store.saved, {});
     }
   }
@@ -878,8 +1084,12 @@ test('a phone connected by USB and over Wi-Fi gets back the value from before bo
 test('a phone unplugged before stop gets its setting back over Wi-Fi', async () => {
   const { fake, store, driver } = setUp({ [SERIAL]: { stayOn: '0' } });
   const phone = fake.phones[WIFI] = fake.phones[SERIAL]!;
+  phone.keepsShells = false;
+  await driver.scan();
+  await use(driver, SERIAL);
   await driver.scan();
   fake.unplug(SERIAL);
+  assert.equal(phone.stayOn, '2');
   await driver.stop();
   assert.equal(phone.stayOn, '0');
   assert.deepEqual(store.saved, {});
@@ -888,12 +1098,13 @@ test('a phone unplugged before stop gets its setting back over Wi-Fi', async () 
 test('phones without an identifier are told apart by their serial number', async () => {
   const { fake, store, driver } = setUp({
     A: { stayOn: '0', androidId: 'null' },
-    B: { stayOn: '3', androidId: 'null' },
+    B: { stayOn: '5', androidId: 'null' },
   });
   await driver.scan();
-  assert.deepEqual(store.saved, { A: '0', B: '3' });
+  await use(driver, 'A', 'B');
+  assert.deepEqual(store.saved, { A: '0', B: '5' });
   await driver.stop();
-  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '3']);
+  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '5']);
 });
 
 test('the setting of a phone is left alone until the phone can be identified', async () => {
@@ -901,6 +1112,7 @@ test('the setting of a phone is left alone until the phone can be identified', a
     [SERIAL]: { stayOn: '0', androidId: '9f3c2b7a51d0e846', shell: { 'settings get secure android_id': '' } },
   });
   await driver.scan();
+  await use(driver, SERIAL);
   assert.equal(fake.phones[SERIAL]?.stayOn, '0');
   assert.deepEqual(store.saved, {});
 
@@ -911,14 +1123,15 @@ test('the setting of a phone is left alone until the phone can be identified', a
   assert.deepEqual(store.saved, { '9f3c2b7a51d0e846': '0' });
 });
 
-test('stop restores a setting that changed although the command did not end in time', async () => {
-  const { fake, store, newDriver } = setUp({ [SERIAL]: { stayOn: '0' } });
-  const driver = newDriver(async (args, opts) => {
-    const result = await fake.exec(args, opts);
-    if (args.at(-1) === 'svc power stayon usb') throw new ToolError('timeout', 'adb did not finish within 5000 ms');
-    return result;
+test('stop restores a setting that changed although the phone did not say so in time', async () => {
+  const { fake, store, newDriver } = setUp({ [SERIAL]: { stayOn: '0', keepsShells: false } });
+  const driver = newDriver(async (args, { input, ...opts }) => {
+    if (!input) return fake.exec(args, opts);
+    fake.phones[SERIAL]!.stayOn = '2';
+    throw new ToolError('timeout', 'adb did not finish within 5000 ms');
   });
   await driver.scan();
+  await use(driver, SERIAL);
   assert.equal(fake.phones[SERIAL]?.stayOn, '2');
   await driver.stop();
   assert.equal(fake.phones[SERIAL]?.stayOn, '0');
@@ -929,6 +1142,7 @@ test('a saved value that is not a setting is never sent to the phone', async () 
   const { fake, driver } = setUp({ [SERIAL]: { stayOn: '1' } }, { saved: { [SERIAL]: '0; reboot' } });
   await driver.start();
   await driver.scan();
+  await use(driver, SERIAL);
   await driver.stop();
   assert.deepEqual(fake.received('reboot'), []);
   assert.equal(fake.phones[SERIAL]?.stayOn, '1');
@@ -938,15 +1152,16 @@ test('a phone that refuses the screen setting can still be used, and its status 
   const port = await versionPort(t, {});
   const refusal = new Error('java.lang.SecurityException: Permission denial: writing to settings');
   const { fake, clock, driver } = setUp({
-    [SERIAL]: { sockets: { [CHROME]: port }, shell: { 'svc power stayon usb': refusal } },
+    [SERIAL]: { sockets: { [CHROME]: port }, shell: { [`settings put ${STAY_ON} 2`]: refusal } },
   });
+  await driver.scan();
+  await use(driver, SERIAL);
   const { devices: [status], targets } = await driver.scan();
   assert.equal(status?.state, 'ready');
   assert.equal(targets.length, 1);
   assert.match(status?.hint ?? '', /screen.*SecurityException/i);
 
-  await driver.scan();
-  assert.equal(fake.received('svc power').length, 1);
+  assert.equal(fake.received('trap').length, 1);
   // The settings service is not up yet for a moment after a phone restarts.
   fake.phones[SERIAL]!.shell = {};
   clock.ms += 10_000;
@@ -957,8 +1172,10 @@ test('a phone that refuses the screen setting can still be used, and its status 
 test('a phone that refuses both the screen setting and a port says it in two sentences', async (t) => {
   const { driver } = setUp({ [SERIAL]: {
     sockets: { [CHROME]: await versionPort(t, {}) }, takenPorts: [4780],
-    shell: { 'svc power stayon usb': new Error('Permission denial') },
+    shell: { [`settings put ${STAY_ON} 2`]: new Error('Permission denial') },
   } });
+  await driver.scan();
+  await use(driver, SERIAL);
   const { devices: [status] } = await driver.scan();
   assert.match(status?.hint ?? '', /^The screen .* may turn off: .*denial\. The phone cannot reach port 4780 /);
 });
@@ -1859,19 +2076,20 @@ test('a browser that answers after its phone was unplugged does not bring the ph
   await assert.rejects(driver.acquire('A:chrome'), unplugged('A'));
 });
 
-test('stop waits for a phone that is still being looked at, and gives it its setting back', async () => {
-  const { fake, store, newDriver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '3' } });
+test('stop waits for a phone that is still being changed, and gives it its setting back', async () => {
+  const { fake, store, newDriver } = setUp({ A: { stayOn: '0' }, B: { stayOn: '5' } });
   const { exec, hold, release } = slowAdb(fake);
   const driver = newDriver(exec);
-  hold(`-s A shell settings get ${STAY_ON}`);
   await driver.scan();
-  assert.equal(fake.phones.A?.stayOn, '0');
+  hold(`-s A shell settings get ${STAY_ON}`);
+  await use(driver, 'A', 'B');
+  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '2']);
   const stop = driver.stop();
   release();
   await stop;
   await sleep(50);
-  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '3']);
-  assert.deepEqual(store.saved, {});
+  assert.deepEqual(Object.values(fake.phones).map(({ stayOn }) => stayOn), ['0', '5']);
+  assert.deepEqual([store.saved, fake.held], [{}, 0]);
   assert.equal(fake.reverses.size, 0);
 });
 
@@ -1880,7 +2098,7 @@ test('scans asked for at the same time run once', async () => {
   const [first, second] = await Promise.all([driver.scan(), driver.scan()]);
   assert.deepEqual(first, second);
   assert.equal(fake.received('devices').length, 1);
-  assert.equal(fake.received(STAY_ON).length, 1);
+  assert.equal(fake.received(DUMPSYS).length, 1);
 });
 
 test('stop waits for a scan in progress, and later scans leave the phone alone', async () => {

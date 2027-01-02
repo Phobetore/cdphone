@@ -135,7 +135,7 @@ export class PageSession {
    */
   static async attach(
     wsUrl: string,
-    { timeoutMs, signal, ...options }: Limits & SessionOptions,
+    { timeoutMs, signal, isCheck, ...options }: Limits & SessionOptions & { isCheck?: boolean },
   ): Promise<PageSession> {
     const budget = new Budget('Attaching to the page', timeoutMs, {
       hint: 'Check that no dialog box is open on the page and, if it is on a phone, that the screen is on. '
@@ -143,7 +143,7 @@ export class PageSession {
       signal,
     });
     const tabId = wsUrl.slice(wsUrl.lastIndexOf('/') + 1);
-    const client = await CdpClient.connect(wsUrl, { timeoutMs, signal });
+    const client = await CdpClient.connect(wsUrl, { timeoutMs, signal, isCheck });
     const session = new PageSession(tabId, client, options);
     try {
       await session.#run(budget, async () => {

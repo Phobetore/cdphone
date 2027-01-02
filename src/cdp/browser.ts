@@ -9,12 +9,12 @@ export const LATE_LIMIT_MS = 5000;
 const CLOSE_LIMIT_MS = 2000;
 
 /** Connects to a browser itself, and not to one of its pages. */
-export async function connectToBrowser(base: string, timeoutMs: number): Promise<CdpClient> {
+export async function connectToBrowser(base: string, timeoutMs: number, isCheck = false): Promise<CdpClient> {
   const budget = new Budget('Connecting to the browser', timeoutMs);
   const { webSocketDebuggerUrl } = await getVersion(base, budget.left);
   // Older versions of Chrome do not give it.
   const url = webSocketDebuggerUrl ?? socketAt(base, '/devtools/browser');
-  return CdpClient.connect(url, { timeoutMs: budget.left });
+  return CdpClient.connect(url, { timeoutMs: budget.left, isCheck });
 }
 
 /** Opens a tab by HTTP. One that only comes once this has failed is closed. */

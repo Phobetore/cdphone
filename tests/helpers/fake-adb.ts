@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import type { Exec } from '../../src/adb/adb.js';
+import type { Exec, Input } from '../../src/adb/adb.js';
 import type { ServerAddress } from '../../src/adb/server.js';
 import { listenOnLocalhost } from '../../src/core/ports.js';
 import { cleanUp, type Cleanable } from './cleanup.js';
@@ -17,6 +17,8 @@ const RESOLVE_LAUNCHER = 'cmd package resolve-activity --brief -c android.intent
 const LIST_PACKAGES = /^cmd package list packages -e ?(\S*)$/;
 const ACTIVITIES = 'dumpsys activity activities | grep ';
 const ONLY_IN_FRONT = /^seen=\$\((.+)\); case "\$seen" in \*' ([\w.]+)\/'\*\|''\) (.+);; \*\) echo (\S+);; esac$/;
+const GIVE_BACK = /^case "\$\(settings get (.+)\)" in (\d+)\|''\) (.+) && echo (\S+);; esac && echo (\S+)$/;
+const KEEP_ON = /^trap '' HUP; (.+) \|\| exit; echo (\S+); cat >\/dev\/null; (case .+)$/;
 const MAIN_ACTIVITY = 'com.google.android.apps.chrome.Main';
 
 export interface FakePhone {
@@ -46,6 +48,8 @@ export interface FakePhone {
   takenPorts: number[];
   /** Answers to shell commands, before those that the fake knows. An Error makes the command fail with its message. */
   shell: Record<string, string | Error>;
+  /** Whether its shells go on once their connection is lost. They do not when the phone restarts. */
+  keepsShells: boolean;
   screen: Buffer;
 }
 
@@ -65,6 +69,8 @@ export class FakeAdb {
   /** Makes "adb devices" fail with this message. The phones and their ports stay as they are. */
   devicesProblem: string | undefined;
   readonly #unplugged = new Map<string, FakePhone>();
+  /** What ends the input of the commands that wait for it, by what loses the connection, with their serial numbers. */
+  readonly #held = new Map<() => void, string>();
 
   constructor(phones: Record<string, Partial<FakePhone>>) {
     for (const [serial, phone] of Object.entries(phones)) {
@@ -83,6 +89,7 @@ export class FakeAdb {
         onKey: () => {},
         takenPorts: [],
         shell: {},
+        keepsShells: true,
         screen: Buffer.alloc(0),
         ...phone,
       };
@@ -96,6 +103,17 @@ export class FakeAdb {
     this.#unplugged.set(serial, phone);
     delete this.phones[serial];
     this.dropPorts(serial);
+    this.cutShells(serial);
+  }
+
+  /** Ends the commands that go on in a phone, as when their adb is killed. */
+  cutShells(serial: string): void {
+    for (const [cut, owner] of this.#held) if (owner === serial) cut();
+  }
+
+  /** How many commands go on in the phones at this moment. */
+  get held(): number {
+    return this.#held.size;
   }
 
   /** Plugs in again a phone that was unplugged. */
@@ -117,12 +135,13 @@ export class FakeAdb {
     return this.commands.filter((command) => command.includes(text));
   }
 
-  readonly exec: Exec = async (args) => {
+  readonly exec: Exec = async (args, { input }) => {
     const serial = args[0] === '-s' ? args[1] ?? '' : undefined;
     const [name = '', ...rest] = serial === undefined ? args : args.slice(2);
     this.commands.push([...(serial === undefined ? [] : [serial]), name, ...rest].join(' '));
     try {
-      const output = serial === undefined ? this.#host(name) : this.#phone(serial, name, rest);
+      const output = serial === undefined ? this.#host(name)
+        : input ? await this.#hold(serial, rest.join(' '), input) : this.#phone(serial, name, rest);
       return { code: 0, stdout: Buffer.from(output), stderr: '' };
     } catch (e) {
       return { code: 1, stdout: Buffer.alloc(0), stderr: `${(e as Error).message}\n` };
@@ -154,6 +173,30 @@ export class FakeAdb {
       case 'reverse': return this.#reverse(serial, phone, args);
       default: throw new Error(`adb: unknown command ${name}`);
     }
+  }
+
+  /** A shell that keeps the screen on until the end of its input, or of its connection. */
+  async #hold(serial: string, command: string, { closed, onOutput }: Input): Promise<string> {
+    const phone = this.phones[serial];
+    const [, start = '', mark, end = ''] = KEEP_ON.exec(command) ?? [];
+    this.#phone(serial, 'shell', [start]);
+    onOutput(`${mark}\n`);
+    return new Promise((resolve, reject) => {
+      const cut = () => {
+        this.#held.delete(cut);
+        if (phone!.keepsShells) this.#shell(phone!, end);
+        reject(new Error('error: closed'));
+      };
+      this.#held.set(cut, serial);
+      void closed.then(() => {
+        if (!this.#held.delete(cut)) return;
+        try {
+          resolve(`${mark}\n${this.#shell(phone!, end)}`);
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
   }
 
   #remove(ports: Set<string>, entry: string | undefined, from: string): string {
@@ -234,6 +277,12 @@ export class FakeAdb {
       try { seen = this.#shell(phone, look); } catch {}
       return seen === '' || seen.includes(` ${pkg}/`) ? this.#shell(phone, action) : `${otherwise}\n`;
     }
+    const [, setting, changed = '', restore = '', restored, done] = GIVE_BACK.exec(command) ?? [];
+    if (setting) {
+      const isChanged = [changed, ''].includes(this.#shell(phone, `settings get ${setting}`).trim());
+      if (isChanged) this.#shell(phone, restore);
+      return `${isChanged ? `${restored}\n` : ''}${done}\n`;
+    }
     const [, first, word] = /^(.+) && echo (\S+)$/.exec(command) ?? [];
     if (first) return `${this.#shell(phone, first)}${word}\n`;
     if (command === `settings get ${STAY_ON}`) return `${phone.stayOn}\n`;
@@ -242,13 +291,10 @@ export class FakeAdb {
       return 'Deleted 1 rows\n';
     }
     if (command.startsWith(`settings put ${STAY_ON} `)) {
-      phone.stayOn = command.split(' ').at(-1) ?? '';
+      phone.stayOn = command.split(' ').at(-1)!.replaceAll("'", '');
       return '';
     }
     switch (command) {
-      case 'svc power stayon usb':
-        phone.stayOn = '2';
-        return '';
       case 'getprop':
         return Object.entries(phone.properties).map(([name, value]) => `[${name}]: [${value}]\n`).join('');
       case 'settings get secure android_id':

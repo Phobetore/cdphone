@@ -29,3 +29,8 @@ export function unauthorized(serial: string, name: string, hint?: string): ToolE
 export function locked(serial: string, name: string, hint?: string): ToolError {
   return new ToolError('device_locked', `The phone ${name} is locked`, { hint, target: serial });
 }
+
+/** Whether this tells that the phone cannot be asked anything. */
+export function isUnreachable({ code }: ToolError): boolean {
+  return code === 'device_offline' || code === 'device_unauthorized';
+}

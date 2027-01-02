@@ -15,6 +15,7 @@ import { ToolError } from '../src/core/errors.js';
 import { decodePng, pngSize } from '../src/core/png.js';
 import { isTaken, listenOnLocalhost } from '../src/core/ports.js';
 import { readState, writeState } from '../src/core/state.js';
+import { openOwnTab } from '../src/doctor/own-tab.js';
 import { createAndroidDriver } from '../src/drivers/android.js';
 import type { DeviceStatus, Driver, ScanResult } from '../src/drivers/types.js';
 import type { ConsoleEntry } from '../src/pages/console.js';
@@ -2440,27 +2441,76 @@ test('a service that cannot start leaves nothing behind', async (t) => {
 test('a phone reaches the served files at the same port, and gets its screen setting back at the end', async (t) => {
   const browser = await serve(t, { '/json/version': JSON.stringify({ Browser: 'Chrome/120.0.6099.43' }) });
   const sockets = { chrome_devtools_remote: Number(new URL(browser).port) };
-  const fake = new FakeAdb({ [SERIAL]: { sockets, stayOn: '7' } });
+  const fake = new FakeAdb({ [SERIAL]: { sockets, stayOn: '4' } });
   // The path keeps the service away from the adb of this computer, whatever happens.
   const android = { enabled: true, adbPath: join(import.meta.dirname, 'no-adb-here') };
   const config = await testConfig(undefined, { serve: { dir: import.meta.dirname }, android });
   const { address: adbServer } = await fakeAdbServer(t, fake);
-  const { service, home, call, lines } = await runService(t, config, { adbExec: fake.exec, adbServer });
+  const { service, home, call, failure, lines } = await runService(t, config, { adbExec: fake.exec, adbServer });
   const { serve: { port }, targets } = await call('status');
   assert.deepEqual(targets.map(({ id }: { id: string }) => id), [PHONE]);
   assert.deepEqual([...fake.reverses], [`${SERIAL} tcp:${port} tcp:${port}`]);
   assert.deepEqual([...fake.onLocalhost], [...fake.reverses], 'the other devices of its networks cannot use the port');
   assert.ok(!lines.some((line) => /every network/.test(line)));
-  // Kept in a file, in case this process is killed before it can give the setting back.
   const saved = (name: string) => JSON.parse(readFileSync(join(home, name), 'utf8'));
-  assert.deepEqual([fake.phones[SERIAL]!.stayOn, saved('device-settings.json')], ['2', { [SERIAL]: '7' }]);
+  assert.deepEqual([fake.phones[SERIAL]!.stayOn, existsSync(join(home, 'device-settings.json'))], ['4', false]);
+  // No page was opened, but it is a command.
+  assert.equal((await failure('eval', { expression: '1' })).code, 'bad_usage');
+  await until(() => fake.phones[SERIAL]!.stayOn === '2', 'the screen is kept on');
+  // Kept in a file, in case the phone cannot give the setting back by itself.
+  assert.deepEqual(saved('device-settings.json'), { [SERIAL]: '4' });
   assert.deepEqual(saved('forwards.json'), { [`${SERIAL} chrome_devtools_remote`]: sockets.chrome_devtools_remote });
   assert.deepEqual(saved('reverses.json'), { [`${SERIAL} ${port}`]: port });
 
   await service.stop();
-  assert.deepEqual([fake.phones[SERIAL]!.stayOn, saved('device-settings.json')], ['7', {}]);
+  assert.deepEqual([fake.phones[SERIAL]!.stayOn, saved('device-settings.json')], ['4', {}]);
   assert.deepEqual([saved('forwards.json'), saved('reverses.json')], [{}, {}]);
   assert.deepEqual([...fake.reverses, ...fake.forwards], []);
+});
+
+test('a phone is only changed by a command or a script, and for as long as one of them uses it', async (t) => {
+  let now = 0;
+  const running = await phoneService(t, { now: () => now });
+  if (!running) return;
+  const { ask, begin, call, phone, targets } = running;
+  const isLeft = async () => {
+    now += 10 * 60_000;
+    // Two looks: the first one can have begun before.
+    for (let i = 0; i < 2; i++) await call('devices');
+    return phone.stayOn === '0';
+  };
+  const staysOn = () => until(() => phone.stayOn === '2', 'the screen is kept on');
+
+  // What "doctor", "devices" and "status" do.
+  const [target] = await targets();
+  await call('status');
+  const tab = await openOwnTab(target!, timeoutMs);
+  assert.equal(await tab.evaluate('1+1', timeoutMs), 2);
+  await tab.close();
+  await ask('eval', { expression: '1+1', isCheck: true });
+  assert.ok(await isLeft());
+
+  await call('open', { url: html('<title>page</title>'), timeoutMs });
+  await staysOn();
+  assert.ok(await isLeft());
+  // Even a command that leaves the page behind, or that only reads what is known already.
+  for (const [command, body] of [['console', {}], ['eval', { expression: '1', background: true }]] as const) {
+    await call(command, body);
+    await staysOn();
+    assert.ok(await isLeft(), command);
+  }
+
+  const long = begin('eval', { expression: FOREVER, timeoutMs: 60_000 });
+  await staysOn();
+  assert.equal(await isLeft(), false);
+  long.leave();
+  await until(isLeft, 'the command is over');
+
+  const script = await connectToBrowser(`http://127.0.0.1:${target!.gatewayPort}`, timeoutMs);
+  await staysOn();
+  assert.equal(await isLeft(), false);
+  await script.close();
+  await until(isLeft, 'the script is gone');
 });
 
 test('the ports of android.reversePorts are open as soon as a phone is ready, even before their servers', async (t) => {

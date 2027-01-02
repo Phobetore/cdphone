@@ -20,9 +20,17 @@ and it will be written here.
 
 ## What cdphone changes on the phone
 
-One setting, "Stay awake" of the developer options, which keeps the screen on while the phone is plugged in.
-`cdphone down` gives it its previous value back. If the phone was unplugged by then, plug it in and run `cdphone down`
-again, even if the service no longer runs: it names the phones that are still changed.
+One setting, "Stay awake" of the developer options, which keeps the screen on while the phone is plugged in. It only
+changes while you use the phone: from the first command, or the first connection of a script, until `cdphone down`, or
+until nothing has used the phone for 10 minutes. `cdphone devices`, `doctor` and `status` leave it as it is, and a phone
+that already stays awake on USB keeps its own setting.
+
+The phone puts the previous value back by itself. It also does when you pull the cable out, when the service is killed
+and when the computer stops. A value that you have chosen meanwhile stays.
+
+A phone that restarts meanwhile cannot do it, and one whose USB debugging is turned off may not. It then gets this value
+back as soon as the service sees it again. Without the service, plug the phone in and run `cdphone down`, which also
+names the phones that it could not check.
 
 cdphone installs nothing there. Only the tab of `cdphone open` stays, until you close it.
 

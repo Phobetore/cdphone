@@ -95,6 +95,7 @@ function createDrivers({ config, adbExec, adbServer, log }: ServiceOptions, reve
       adb: new Adb(exec, timeouts.adbMs, { server, log }),
       reversePorts,
       ...PHONE_RECORDS,
+      log,
     }));
   }
   return drivers;
@@ -245,6 +246,7 @@ class Service implements RunningService {
       const gateway = await startGateway({
         port: await this.#registry.portFor(id),
         handle: await this.#registry.handle(id),
+        noteClient: () => this.#registry.use(id),
         metricsOverride: driver === 'local' ? 'pass' : metricsOverride,
         raw,
         log,
@@ -392,6 +394,7 @@ class Service implements RunningService {
     const startedAt = Date.now();
     let target: string | undefined;
     let note: string | undefined;
+    let stopUsing = () => {};
     const client = new AbortController();
     // Also emitted once the answer is sent, when nothing is left to end.
     res.on('close', () => client.abort(new ToolError('timeout', 'The client no longer waits for this command')));
@@ -408,7 +411,13 @@ class Service implements RunningService {
       else if (this.#isStopping) throw new ToolError('service_not_running', STOPPING);
       const data = await command(body, {
         signal: client.signal,
-        noteTarget: (id) => { target = id; },
+        noteTarget: (id) => {
+          target = id;
+          // A check of "doctor" leaves the phone as it is.
+          if (body.isCheck === true) return;
+          stopUsing();
+          stopUsing = this.#registry.use(id);
+        },
         note: (message) => { note = note === undefined ? message : `${note}\n${message}`; },
       });
       return { status: 200, body: toText(ok(data, { target, startedAt, note })) };
@@ -416,6 +425,8 @@ class Service implements RunningService {
       const status = e instanceof Refusal ? e.status : 200;
       target ??= toToolError(e).target;
       return { status, body: JSON.stringify(fail(e, { target, startedAt, note })) };
+    } finally {
+      stopUsing();
     }
   }
 

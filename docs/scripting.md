@@ -135,7 +135,8 @@ connected.
   the address.
 - `Emulation.setDeviceMetricsOverride` succeeds but does nothing, so that the page keeps the size of the real screen.
   Set [`gateway.metricsOverride`](configuration.md) to change this.
-- The phone is woken before a message when neither a script nor a command has used it for 10 seconds.
+- The phone is woken before a message when neither a script nor a command has used it for 10 seconds. Its screen stays
+  on while a script is connected, and for 10 minutes after.
 - When the browser is behind another application, it is brought to the front before `Page.bringToFront`, an image, a
   touch, a click, or a move of the mouse. Its pages draw nothing until then. If it does not come within about five
   seconds, the script gets an error that says so, and cdphone waits five more seconds before it tries again.

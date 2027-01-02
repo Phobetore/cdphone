@@ -61,6 +61,21 @@ async function setUp(drivers: Driver[], opts: {
   return { reg, saved };
 }
 
+test('the driver is told which device is used, by the id of a target or the serial number of a phone', async () => {
+  const used: string[] = [];
+  const android = { ...phones('192.168.1.5:5555:chrome', 'A:chrome'), use: (serial: string) => {
+    used.push(`+${serial}`);
+    return () => { used.push(`-${serial}`); };
+  } };
+  const { reg } = await setUp([pc(), android]);
+  reg.use('192.168.1.5:5555:chrome')();
+  const end = reg.use('A');
+  // Neither needs it: a browser of this computer, and a phone that is not there.
+  for (const id of ['local:default', 'B:chrome']) reg.use(id)();
+  end();
+  assert.deepEqual(used, ['+192.168.1.5:5555', '-192.168.1.5:5555', '+A', '-A']);
+});
+
 const detailsOf = (call: () => unknown) => {
   try {
     call();

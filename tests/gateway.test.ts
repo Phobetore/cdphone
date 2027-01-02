@@ -1098,6 +1098,36 @@ test('a page that does not say whether it is shown is only waited for a moment',
   assert.deepEqual(got.map((text) => (JSON.parse(text) as { id: number }).id), [1, 2, 3]);
 });
 
+test('each program is noted from its connection to its end, but neither a request nor a check', async (t) => {
+  const page = await realPage(t);
+  if (!page) return;
+  for (const raw of [false, true]) {
+    let count = 0;
+    const noted: string[] = [];
+    const noteClient = () => {
+      const name = String(++count);
+      noted.push(`+${name}`);
+      return () => { noted.push(`-${name}`); };
+    };
+    const { base, port } = await start(t, page.chrome.base, { raw, noteClient });
+    if (!raw) {
+      await getVersion(base, timeoutMs);
+      const check = await CdpClient.connect(`ws://127.0.0.1:${port}${page.path}`, { timeoutMs, isCheck: true });
+      await check.send('Page.enable');
+      await check.close();
+      assert.deepEqual(noted, []);
+    }
+    const [first, second] = [await page.through(port), await page.through(port)];
+    await first.send('Page.enable');
+    assert.deepEqual(noted, ['+1', '+2']);
+    await second.close();
+    await until(() => noted.length === 3, 'the end of the second one');
+    await first.close();
+    await until(() => noted.length === 4, 'the end of the first one');
+    assert.deepEqual(noted.slice(2), ['-2', '-1']);
+  }
+});
+
 test('raw: every byte passes unchanged, in both directions', async (t) => {
   // Sends everything back, but only once the client has finished.
   const echo = createServer({ allowHalfOpen: true }, (socket) => {

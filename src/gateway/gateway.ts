@@ -6,7 +6,7 @@ import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import { createTab } from '../cdp/browser.js';
-import { MAX_PAYLOAD } from '../cdp/client.js';
+import { CHECK_HEADER, MAX_PAYLOAD } from '../cdp/client.js';
 import { ask, socketAt, type CdpTargetInfo, type HttpAnswer } from '../cdp/http.js';
 import { DRAWS, VISIBILITY } from '../cdp/visibility.js';
 import { Budget } from '../core/budget.js';
@@ -44,6 +44,8 @@ interface GatewayOptions {
   handle: TargetHandle;
   metricsOverride: MetricsPolicy;
   log: (line: string) => void;
+  /** Called when a program connects, and gives what to call once it has left. A check of cdphone itself is left out. */
+  noteClient?: () => () => void;
   /** Passes every byte as it is, without any of the corrections made for phones. */
   raw?: boolean;
   /** The time allowed for the browser to accept a connection, or to answer a request. */
@@ -115,11 +117,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   };
 }
 
-function createPipe({ handle, log }: GatewayOptions): Server {
+function createPipe({ handle, log, noteClient = () => () => {} }: GatewayOptions): Server {
   // Without noDelay, a small message can wait until the one before it is acknowledged.
   const options = { allowHalfOpen: true, noDelay: true };
   return createTcpServer(options, async (client) => {
     client.on('error', () => {});
+    client.on('close', noteClient());
     try {
       const { hostname: host, port } = new URL(await handle.cdpBase());
       const upstream = connect({ ...options, host, port: Number(port) });
@@ -136,6 +139,7 @@ function createPipe({ handle, log }: GatewayOptions): Server {
 function createProxy(
   {
     handle, metricsOverride, log: write, answerTimeoutMs = ANSWER_LIMIT_MS, searchTimeoutMs, requestTimeoutMs,
+    noteClient = () => () => {},
   }: GatewayOptions,
   webSockets: WebSocketServer,
   upstreams: Set<WebSocket>,
@@ -248,6 +252,7 @@ function createProxy(
     let isLinked = false;
     webSockets.handleUpgrade(req, socket, head, (client) => {
       isLinked = true;
+      if (req.headers[CHECK_HEADER] === undefined) client.on('close', noteClient());
       join(client, upstream, path);
     });
     if (!isLinked) upstream.terminate();

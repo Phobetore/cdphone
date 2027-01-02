@@ -18,6 +18,7 @@ export interface Options extends Partial<Omit<TargetHandle, 'descriptor' | 'cdpB
   driver?: 'android' | 'local';
   metricsOverride?: MetricsPolicy;
   raw?: boolean;
+  noteClient?: () => () => void;
   port?: number;
   answerTimeoutMs?: number;
   searchTimeoutMs?: number;
@@ -27,7 +28,7 @@ export interface Options extends Partial<Omit<TargetHandle, 'descriptor' | 'cdpB
 /** A gateway in front of a browser, which is given by its address or by a function that finds it. */
 export async function start(t: TestContext, browser: string | TargetHandle['cdpBase'], options: Options = {}) {
   const {
-    id = 'phone:chrome', driver = 'android', metricsOverride = 'ignore', raw, port = 0, answerTimeoutMs,
+    id = 'phone:chrome', driver = 'android', metricsOverride = 'ignore', raw, noteClient, port = 0, answerTimeoutMs,
     searchTimeoutMs, requestTimeoutMs, ...actions
   } = options;
   const unsupported = async () => { throw new ToolError('unsupported_on_target', 'Not on this target'); };
@@ -50,7 +51,7 @@ export async function start(t: TestContext, browser: string | TargetHandle['cdpB
   const lines: string[] = [];
   const log = (line: string) => lines.push(line);
   const limits = { answerTimeoutMs, searchTimeoutMs, requestTimeoutMs };
-  const started = startGateway({ port, handle, metricsOverride, raw, log, ...limits });
+  const started = startGateway({ port, handle, metricsOverride, raw, noteClient, log, ...limits });
   cleanUp(t, () => started.then((gateway) => gateway.close(), () => {}));
   const gateway = await started;
   return { gateway, handle, port: gateway.port, base: addressOf(gateway.port), lines };

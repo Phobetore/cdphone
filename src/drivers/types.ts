@@ -87,6 +87,11 @@ export interface Driver {
   scan(): Promise<ScanResult>;
   acquire(id: string): Promise<TargetHandle>;
   /**
+   * Tells that something uses a device from now on, until the function that it gives is called. The screen of a phone
+   * stays on for this time and ten minutes more.
+   */
+  use?(serial: string): () => void;
+  /**
    * Does the same on every device, even those that come later. The two ports are the same by default. A device that
    * refuses says so in its status.
    */
