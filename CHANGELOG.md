@@ -11,6 +11,7 @@ behaves: it is then written here.
   nothing has used it for 10 minutes. `devices`, `doctor` and `status` change nothing, and a phone that already stays
   awake on USB keeps its own setting.
 - The service ends by itself once cdphone was removed from the computer, as with `npm uninstall -g cdphone`.
+- `shot --out` no longer replaces a file that is not a PNG, unless it is empty.
 
 ## 0.2.0
 

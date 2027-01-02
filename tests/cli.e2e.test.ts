@@ -1052,6 +1052,18 @@ test('shot writes a PNG and reports its size', async (t) => {
     assert.ok(!existsSync(join(dir, 'new')));
   }
 
+  // Somebody's work is not replaced, and the page is not even captured. An image or an empty file is.
+  const work = join(dir, 'work.html');
+  for (const content of ['<title>My page</title>', 'short', '\x89PNG in name only']) {
+    writeFileSync(work, content, 'latin1');
+    const { code, exitCode, message, hint } = await failure('shot', '--out', 'work.html', '-t', 'nobody');
+    assert.deepEqual([code, exitCode, message], ['bad_usage', 2, `${work} is not a PNG image, and would be lost`]);
+    assert.match(hint, /another name with --out/);
+    assert.equal(readFileSync(work, 'latin1'), content);
+  }
+  writeFileSync(work, '');
+  for (let i = 0; i < 2; i++) check((await call('shot', '--out', 'work.html', ...target)).data);
+
   const error = await failure('shot', '--out', 'site', ...target);
   assert.deepEqual([error.code, error.message.includes(join(dir, 'site'))], ['bad_usage', true]);
   assert.equal((await failure('shot', '--source', 'screen', ...target)).exitCode, 7);

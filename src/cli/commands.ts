@@ -1,11 +1,14 @@
+import { createReadStream } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, parse, resolve } from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Budget } from '../core/budget.js';
 import { loadConfig, usualLimitOf, type Config } from '../core/config.js';
 import { fail, type Envelope } from '../core/envelope.js';
 import { explain, hintFor, ToolError, toToolError, type ErrorBody } from '../core/errors.js';
 import { folderOf, holds, isDirectory, isFile, isTooWide } from '../core/files.js';
+import { PNG_SIGNATURE } from '../core/png.js';
 import { addressForMessage, canHoldPassword, ENCODE_LOGIN } from '../core/text.js';
 import { isObject, isPort, LAST_PORT } from '../core/values.js';
 import type { ElementGesture, Gesture } from '../pages/gestures.js';
@@ -327,6 +330,7 @@ async function shot({ out: file, source }: Flags, ask: Ask, out: Output): Promis
       hint: 'Give another name with --out.',
     });
   }
+  if (file !== undefined && isFile(file)) await checkReplaceable(resolve(file));
   const answer = await ask<Answers['shot']>({ source });
   if (!answer.ok) return answer;
   const { pngBase64, width, height, name } = answer.data;
@@ -336,6 +340,15 @@ async function shot({ out: file, source }: Flags, ask: Ask, out: Output): Promis
     out.warn(`${file} is a PNG image, whatever its name`);
   }
   return { ...answer, data: { path, width, height, bytes: image.length } };
+}
+
+/** An image can take the place of another one or of an empty file, but not that of somebody's work. */
+async function checkReplaceable(path: string): Promise<void> {
+  const start = await buffer(createReadStream(path, { end: PNG_SIGNATURE.length - 1 })).catch(() => undefined);
+  if (start && (start.length === 0 || start.equals(PNG_SIGNATURE))) return;
+  throw new ToolError('bad_usage', `${path} ${start ? 'is not a PNG image' : 'cannot be read'}, and would be lost`, {
+    hint: 'Give another name with --out, or remove this file first.',
+  });
 }
 
 /** Windows would write in a hidden part of the file named before the colon, and succeed. */

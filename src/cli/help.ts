@@ -35,7 +35,8 @@ export const GUIDES: Record<CommandName, Guide> = {
   },
   shot: {
     summary: 'Save an image of the page, or of the screen',
-    more: 'The image is also drawn in the terminal, if it has enough colours.',
+    more: 'The image is also drawn in the terminal, if it has enough colours. It never takes the place of a file that '
+      + 'is not a PNG.',
     examples: ['shot', 'shot --source screen --out screen.png'],
   },
   console: {
