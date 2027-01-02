@@ -283,6 +283,8 @@ test('an operation ends at once when its signal is aborted, and the page can sti
     const controller = new AbortController();
     const ended = assert.rejects(start(controller.signal), isReason, name);
     await sleep(300);
+    // The page that it waits for has to be there first, which can take longer.
+    if (name === 'waitFor') await until(async () => await valueOf('document.title').catch(() => '') === 'ok', name);
     const aborted = Date.now();
     controller.abort(reason);
     await ended;
