@@ -1,6 +1,6 @@
 {
   "name": "cdphone",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Drive the browser of a real Android phone from your terminal and your scripts",
   "keywords": [
     "android",
