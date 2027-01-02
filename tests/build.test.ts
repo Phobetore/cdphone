@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -45,4 +45,10 @@ test('the command that "npm link" has linked can still be run after a build', {
   skip: process.platform === 'win32' && 'no POSIX modes',
 }, () => {
   assert.equal(statSync(join(ROOT, 'dist', 'cli', 'main.js')).mode & 0o111, 0o111);
+});
+
+test('the changelog has notes for this version, which its release shows', () => {
+  const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+  const [, after = ''] = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8').split(`\n## ${version}\n`);
+  assert.match(after.split('\n## ')[0]!, /\S/, `CHANGELOG.md says nothing of ${version}`);
 });

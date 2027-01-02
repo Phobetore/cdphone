@@ -4,12 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # The browsers and the systems that GitHub gives change without any commit here.
+    - cron: "23 5 * * 1"
+  # A release runs these tests too.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A new commit stops the tests of the previous one in a pull request, but never those of main or of a release.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -21,12 +27,16 @@ jobs:
         node: [22]
         include:
           - os: ubuntu-latest
+            node: 24
+          - os: ubuntu-latest
             node: latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -35,3 +45,22 @@ jobs:
       - run: npm test
         env:
           CDPHONE_REQUIRE_CHROME: 1
+      - name: Install the package as a user does
+        shell: bash
+        run: |
+          npm install --global "./$(npm pack --silent)"
+          test "$(cdphone --version)" = "$(node -p "require('./package.json').version")"
+
+  # The only check that main requires, so that the systems and the versions above can change freely.
+  all:
+    name: All tests
+    needs: test
+    # Without this, a failure above would skip this job, and GitHub takes a skipped check for a success.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.test.result }}

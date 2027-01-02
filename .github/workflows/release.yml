@@ -1,5 +1,5 @@
-# Pushing a tag such as v0.1.0 tests this version, publishes it on GitHub and sends it to npm, where it waits for the
-# approval of the maintainer.
+# Pushing a tag such as v0.1.0 tests this version and sends it to npm, where it waits for the approval of the
+# maintainer. GitHub only announces it once npm gives it.
 name: Release
 
 on:
@@ -10,9 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # Apart from the tests, so that nothing they run can change the package.
   pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,11 +27,7 @@ jobs:
           package-manager-cache: false
       - name: Check that the tag is the version of the package
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-        env:
-          CDPHONE_REQUIRE_CHROME: 1
+      - run: npm ci --ignore-scripts
       - name: Pack
         # The name has no version, so that releases/latest/download/cdphone.tgz always gives the last one.
         run: mv "$(npm pack --silent)" cdphone.tgz
@@ -43,13 +43,12 @@ jobs:
             notes.md
           if-no-files-found: error
 
-  # The rights to publish are only given here, where no code of the repository or of its dependencies runs.
-  publish:
-    needs: pack
+  # The rights to publish are only given below, where no code of the repository or of its dependencies runs.
+  npm:
+    needs: [test, pack]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -64,6 +63,26 @@ jobs:
         # npm trusts this workflow, without any token, and signs where the package comes from. Nobody can install this
         # version before the maintainer has approved it on npmjs.com.
         run: npm stage publish ./cdphone.tgz --ignore-scripts
+
+  github:
+    needs: npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Wait for the approval on npm
+        # After five hours, this job fails. Run it again once the version is approved.
+        run: |
+          url="https://registry.npmjs.org/cdphone/${GITHUB_REF_NAME#v}"
+          for _ in $(seq 600); do
+            if curl --silent --fail --output /dev/null "$url"; then exit 0; fi
+            sleep 30
+          done
+          exit 1
       - name: Publish on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
