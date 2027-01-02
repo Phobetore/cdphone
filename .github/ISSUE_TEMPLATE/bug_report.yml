@@ -5,8 +5,14 @@ body:
   - type: textarea
     id: what
     attributes:
-      label: What happened
-      description: The commands that you ran, what they printed, and what you expected.
+      label: What happened, and what you expected
+      description: A screenshot or a photo of the phone often helps. You can drop it here.
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: The commands that you ran, and what they printed
       render: console
     validations:
       required: true
@@ -14,7 +20,8 @@ body:
     id: doctor
     attributes:
       label: Output of cdphone doctor
-      description: Remove the serial number of your phone if you do not want to share it.
+      description: >-
+        Remove the serial number of your phone, and the paths that hold your name, if you do not want to share them.
       render: console
     validations:
       required: true
@@ -23,7 +30,6 @@ body:
     attributes:
       label: Version
       description: "`cdphone --version`"
-      placeholder: "0.1.0"
     validations:
       required: true
   - type: input

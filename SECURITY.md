@@ -7,6 +7,9 @@ and not in a public issue. Say what you found, how to reproduce it, and what an 
 
 cdphone is maintained by one person. Expect an answer within a week. Fixes go in the latest release only.
 
+Please keep the problem to yourself until its fix is out. It is then published in the
+[advisories](https://github.com/Phobetore/cdphone/security/advisories), with your name if you want it.
+
 ## What cdphone protects
 
 cdphone drives a browser where you may be signed in to your accounts, on a phone that is yours. While it runs:
@@ -47,6 +50,11 @@ cdphone drives a browser where you may be signed in to your accounts, on a phone
 
 A way around one of the protections above is a vulnerability, and so is anything that lets a page, a served file or a
 phone run a program on the computer.
+
+## Where the package comes from
+
+Since 0.2.0, GitHub builds each version from a public commit, which npm shows under "Provenance" on
+[the page of the package](https://www.npmjs.com/package/cdphone). Nothing runs when you install it.
 
 ## When you give a phone back
 

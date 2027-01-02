@@ -3,6 +3,8 @@
 There are two ways, and they can be mixed: run the commands and read their JSON, or connect a library to the port of
 the browser.
 
+Save the scripts below in a file whose name ends with `.mjs`, such as `check.mjs`, and run it with `node check.mjs`.
+
 ## Run the commands
 
 When the output is not a terminal, each command prints one line of JSON and ends with an
@@ -30,6 +32,8 @@ const errors = entries.filter(({ kind }) => kind === 'error' || kind === 'except
 console.log(errors.map(({ text }) => text).join('\n') || 'No error');
 process.exitCode = errors.length > 0 ? 1 : 0;
 ```
+
+Without a phone, set the environment variable `CDPHONE_TARGET` to `local`, and it uses the browser of this computer.
 
 On Windows, `shell` is needed because npm installs commands as `.cmd` files. The arguments then go through a shell, even
 the addresses. Between double quotes, it leaves a space or a `&` alone, but neither a `"` nor something like `%PATH%`.
@@ -88,6 +92,10 @@ To avoid all of this, from the safest to the lightest:
    like `localhost`, and has cookies and storage of its own.
 3. Only use the pages that the script has opened itself, with `newPage()`, and close them one by one with
    `page.close()`, as below.
+
+In the two scripts below, `9222` is the port of the phone. Without a phone, write `9322`, that of this computer.
+Playwright also has a [support of Android](https://playwright.dev/docs/api/class-android) of its own, which is
+experimental and needs a flag turned on in Chrome. Through this port, it needs none.
 
 With [Puppeteer](https://pptr.dev) (`npm install puppeteer-core`):
 

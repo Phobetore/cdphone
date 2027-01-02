@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 370 100" role="img" aria-label="cdphone">
+  <g fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#6e7781">
+      <rect x="14" y="8" width="52" height="84" rx="11"/>
+      <path d="M172 51a14 14 0 1 1 28 0a14 14 0 1 1-28 0zM172 37V83M213 21V65M213 49.5a12.5 12.5 0 0 1 25 0V65M253 51a14 14 0 1 1 28 0a14 14 0 1 1-28 0zM294 37V65M294 49.5a12.5 12.5 0 0 1 25 0V65M334 51H362A14 14 0 1 0 357.4 61.4"/>
+    </g>
+    <g stroke="#1f6feb">
+      <path d="M29 38 41 50 29 62M46 64h7"/>
+      <path d="M117.4 40.6A14 14 0 1 0 117.4 61.4M128 51a14 14 0 1 1 28 0a14 14 0 1 1-28 0zM156 21V65"/>
+    </g>
+  </g>
+</svg>

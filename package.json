@@ -1,10 +1,13 @@
 {
   "name": "cdphone",
   "version": "0.2.1",
-  "description": "Drive the browser of a real Android phone from your terminal and your scripts",
+  "description": "Drive Chrome and other browsers on a real Android phone from your terminal and your scripts",
   "keywords": [
     "android",
     "adb",
+    "chrome",
+    "devtools",
+    "webview",
     "chrome-devtools-protocol",
     "cdp",
     "remote-debugging",

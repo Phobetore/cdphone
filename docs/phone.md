@@ -11,9 +11,16 @@
 The names change a little from one brand to another. If you do not find them, look for "build" in the search of the
 settings, or see [the page of Android](https://developer.android.com/studio/debug/dev-options).
 
+### Samsung
+
+"Build number" is in "About phone", then "Software information".
+
 ### Xiaomi, Redmi and POCO, with HyperOS
 
 What to tap seven times is "OS version", in "About phone". "Developer options" is then in "Additional settings".
+
+If `cdphone key back` fails and speaks of `INJECT_EVENTS`, also turn on "USB debugging (Security settings)" in the
+developer options, then restart the phone.
 
 Is it elsewhere on your phone? [Say where](https://github.com/Phobetore/cdphone/issues/new?template=device_report.yml),
 and it will be written here.

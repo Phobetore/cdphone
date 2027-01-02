@@ -15,6 +15,7 @@ want to do.
 ## Get set up
 
 You need Node.js 22 or later, and Chrome, Edge, Brave or Chromium. You need neither a phone nor `adb`.
+cdphone supports every version of Node.js that [still gets fixes](https://nodejs.org/en/about/previous-releases).
 
 ```sh
 git clone https://github.com/Phobetore/cdphone.git
@@ -59,7 +60,13 @@ A few habits keep the tool usable by scripts:
 - cdphone gives the phone back as it found it.
 - One dependency at run time, [`ws`](https://github.com/websockets/ws). Another one needs a good reason.
 
-A change comes with a test that fails without it. Commit messages follow
+A change comes with a test that fails without it. The tests of `src/pages/typing.ts` are in
+`tests/pages.typing.test.ts`, and so on. What a user will notice also goes in [CHANGELOG.md](CHANGELOG.md), under
+`## Unreleased`: add this title above the last version if it is not there.
+
+The title of the pull request becomes the message of the commit. It follows
 [Conventional Commits](https://www.conventionalcommits.org): `fix: …`, `feat: …`, `docs: …`.
+
+There is no formatter: keep the style of the code around yours, and turn off the one of your editor.
 
 By contributing, you agree that your work is published under the [MIT license](LICENSE).
