@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createSite, type RequestListener } from 'node:http';
 import { connect, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -2436,6 +2436,34 @@ test('a service that cannot start leaves nothing behind', async (t) => {
   await assert.rejects(startService({ config, cwd: home, drivers, log: () => {} }), failsWith('config_invalid'));
   assert.equal(isStopped, true);
   assert.equal(await isTaken(config.serve.port), false);
+});
+
+test('the service ends once its program was removed, but not while it is updated nor during a command', async (t) => {
+  const file = join(tempDir(t), 'server.js');
+  writeFileSync(file, '');
+  let isStopped = false;
+  const phone = await phoneService(t, {
+    drivers: [driverThatStops(async () => { isStopped = true; })], program: { file, goneLimitMs: 3000 },
+  });
+  if (!phone) return;
+  const { service, call, lines } = phone;
+  let hasEnded = false;
+  void service.stopped.then(() => { hasEnded = true; });
+  await call('open', { url: 'about:blank', timeoutMs });
+  // npm removes the directory, then writes it again.
+  rmSync(file);
+  await sleep(1500);
+  writeFileSync(file, '');
+  await sleep(4000);
+  assert.equal(hasEnded, false);
+
+  rmSync(file);
+  const expression = 'new Promise((resolve) => setTimeout(resolve, 7000, "done"))';
+  assert.equal((await call('eval', { expression, timeoutMs })).value, 'done');
+  await until(() => hasEnded, 'the service ends');
+  assert.equal(isStopped, true);
+  assert.equal(await readState(), null);
+  assert.ok(lines.some((line) => line.includes(file)), lines.join('\n'));
 });
 
 test('a phone reaches the served files at the same port, and gets its screen setting back at the end', async (t) => {

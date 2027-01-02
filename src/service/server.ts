@@ -1,7 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { Adb, findAdb, realExec, withoutAdb, type Exec } from '../adb/adb.js';
 import { serverAddress, type ServerAddress } from '../adb/server.js';
 import type { Config } from '../core/config.js';
@@ -48,8 +50,13 @@ interface ServiceOptions {
   adbExec?: Exec;
   /** Where the server of adb listens. By default, the one that this adb uses, and none with an "adbExec". */
   adbServer?: ServerAddress;
+  /** That of the service itself by default. */
+  program?: Program;
   log: (line: string) => void;
 }
+
+/** A file of the program that the service runs, which ends once this file has been gone for longer than an update. */
+export interface Program { file: string; goneLimitMs: number }
 
 const REFRESH_INTERVAL_MS = 2000;
 const REFRESH_LIMIT_MS = 3000;
@@ -58,6 +65,8 @@ const REFRESH_LIMIT_MS = 3000;
 const FIRST_REFRESH_LIMIT_MS = START_LIMIT_MS + 1000;
 const DRIVER_STOP_LIMIT_MS = 30_000;
 const CLOSE_LIMIT_MS = 1000;
+/** npm removes the files of cdphone to update it, and can then have to download the next ones. */
+const OWN_PROGRAM: Program = { file: fileURLToPath(import.meta.url), goneLimitMs: 30_000 };
 const MAX_BODY = 16 * 1024 * 1024;
 const CLEAN_UP_HINT = 'Run "cdphone down" again, with the phone connected, to clean up what is left.';
 
@@ -129,6 +138,8 @@ class Service implements RunningService {
   readonly #pages = new Map<string, CurrentPage>();
   /** What leads the phones to the servers of this computer, by the port of the server. */
   readonly #relays = new Map<number, Promise<Relay>>();
+  /** How many commands are in progress. */
+  #running = 0;
   readonly #ending = new AbortController();
   #files: StaticServer | undefined;
   readonly #serving = new Queue();
@@ -210,9 +221,16 @@ class Service implements RunningService {
   }
 
   async #watch(): Promise<void> {
+    const { program: { file, goneLimitMs } = OWN_PROGRAM, log } = this.opts;
+    let goneSince: number | undefined;
     while (!this.#isStopping) {
       await sleep(REFRESH_INTERVAL_MS, undefined, { signal: this.#ending.signal }).catch(() => {});
       await this.#refresh(REFRESH_LIMIT_MS);
+      goneSince = existsSync(file) ? undefined : goneSince ?? performance.now();
+      if (goneSince !== undefined && performance.now() - goneSince > goneLimitMs && this.#running === 0) {
+        log(`stopping because cdphone was removed: ${file} is gone`);
+        void this.stop();
+      }
     }
   }
 
@@ -398,6 +416,7 @@ class Service implements RunningService {
     const client = new AbortController();
     // Also emitted once the answer is sent, when nothing is left to end.
     res.on('close', () => client.abort(new ToolError('timeout', 'The client no longer waits for this command')));
+    this.#running++;
     try {
       this.#authorize(req);
       const { url = '', method } = req;
@@ -426,6 +445,7 @@ class Service implements RunningService {
       target ??= toToolError(e).target;
       return { status, body: JSON.stringify(fail(e, { target, startedAt, note })) };
     } finally {
+      this.#running--;
       stopUsing();
     }
   }

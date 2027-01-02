@@ -48,6 +48,7 @@ alias, or the serial number or the name of its device. Those from `eval` to `tou
 After an update of cdphone, the next command stops the service of the other version, starts its own with the same
 options, and says so on the error output. The page in use then has to be opened again. When a program is connected to a
 port, the service is left as it is, with a warning that names this port, and refuses the commands that it does not know.
+Once cdphone is removed from the computer, its service ends by itself within a minute.
 
 ## Targets
 

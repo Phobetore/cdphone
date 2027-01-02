@@ -8,7 +8,7 @@ import { createAndroidDriver } from '../../src/drivers/android.js';
 import type { Driver } from '../../src/drivers/types.js';
 import type { ListedTarget } from '../../src/service/answers.js';
 import { callService } from '../../src/service/client.js';
-import { startService } from '../../src/service/server.js';
+import { startService, type Program } from '../../src/service/server.js';
 import { chromeOrSkip, sharedChrome } from './chrome.js';
 import { cleanUp } from './cleanup.js';
 import { FakeAdb, type FakePhone } from './fake-adb.js';
@@ -37,7 +37,7 @@ export async function runService(
   t: TestContext,
   config: Config,
   { home = tempDir(t), ...means }: {
-    drivers?: Driver[]; adbExec?: Exec; adbServer?: ServerAddress; home?: string;
+    drivers?: Driver[]; adbExec?: Exec; adbServer?: ServerAddress; program?: Program; home?: string;
   } = {},
 ) {
   setEnv(t, { CDPHONE_HOME: home });
@@ -92,7 +92,8 @@ export async function localService(t: TestContext, changes: DeepPartial<Config> 
 export async function phoneService(
   t: TestContext,
   opts: {
-    phone?: Partial<FakePhone>; config?: DeepPartial<Config>; drivers?: Driver[]; home?: string; now?: () => number;
+    phone?: Partial<FakePhone>; config?: DeepPartial<Config>; drivers?: Driver[]; program?: Program; home?: string;
+    now?: () => number;
   } = {},
 ) {
   const chrome = await sharedChrome(t);
@@ -100,7 +101,8 @@ export async function phoneService(
   const fake = new FakeAdb({ [SERIAL]: { sockets: { chrome_devtools_remote: chrome.port }, ...opts.phone } });
   const android = createAndroidDriver({ adb: new Adb(fake.exec, 5000), reversePorts: [], now: opts.now });
   const drivers = [android, ...opts.drivers ?? []];
-  const running = await runService(t, await testConfig(undefined, opts.config), { drivers, home: opts.home });
+  const { home, program } = opts;
+  const running = await runService(t, await testConfig(undefined, opts.config), { drivers, home, program });
   const valueOf = async (expression: string) => (await running.call('eval', { expression })).value;
   return { ...running, chrome, fake, phone: fake.phones[SERIAL]!, valueOf, until: untilTrue(valueOf) };
 }
