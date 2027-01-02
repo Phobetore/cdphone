@@ -30,7 +30,8 @@ export function baseOf(handle: TargetHandle, budget: Budget): Promise<string> {
 export async function listTabs(handle: TargetHandle, budget: Budget, onSilence?: OnSilence): Promise<CdpTargetInfo[]> {
   const base = await baseOf(handle, budget);
   const ask = async (signal = budget.signal) => listTargets(base, budget.left, signal);
-  const targets = await (onSilence ? askDespiteSilence(ask, budget, onSilence) : ask());
+  const targets = await (onSilence ? askDespiteSilence(ask, budget, onSilence) : ask())
+    .catch((e: unknown) => { throw budget.reasonFor(e); });
   const isEmpty = hasTabsOfUser(handle.descriptor) ? isSpare : () => false;
   return targets.filter((target) => target.type === 'page' && !isEmpty(target));
 }
