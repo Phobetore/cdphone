@@ -16,5 +16,9 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+    ignore:
+      # These types have to be those of the oldest Node.js that cdphone supports.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "build"
