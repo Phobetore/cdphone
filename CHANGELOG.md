@@ -14,6 +14,7 @@ behaves: it is then written here.
 - `shot --out` no longer replaces a file that is not a PNG, unless it is empty.
 - `touch tap` and `touch hold` ask the page whether it got the touch. They fail if it did not, and say so if no click
   has followed a tap. A tap on an element that the page never got is done once more.
+- cdphone needs version 8.23.4 or later of `ws`, its only dependency: the earlier ones have two known vulnerabilities.
 
 ## 0.2.0
 
