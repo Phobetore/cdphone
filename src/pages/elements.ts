@@ -41,6 +41,10 @@ const ANSWER_MS = 200;
 export const LOOK = '"cdphone shot" shows the page as it is now.';
 const MAY_BE_CLOSED = 'Something may have to be opened first, such as a menu.';
 
+/** What a finger does in them is not told to the page around them, and nothing there can be looked at. */
+const FRAMES = ['iframe', 'frame', 'object', 'embed'];
+export const isFrame = ({ tag }: ElementInfo) => FRAMES.includes(tag);
+
 /**
  * What the page runs to look at its elements. The coordinates of a finger start from the visible part of the page, and
  * those of the elements from the whole window: a keyboard or a zoom makes the first one smaller, and moves it.
@@ -270,6 +274,8 @@ const IN_PAGE = String.raw`
   const isZoomable = () => (
     document.documentElement.scrollWidth > Math.ceil(visualViewport.width * visualViewport.scale)
   );
+  /** What a finger has to touch, for the code that looks at it then: "el" if it was asked for, or else "hit". */
+  let aim;
   const touchedOn = (el) => {
     const control = controlOf(el);
     const target = (control.localName === 'label' && control.control) || control;
@@ -279,11 +285,13 @@ const IN_PAGE = String.raw`
   const hitAt = (x, y) => {
     const { offsetLeft, offsetTop } = visualViewport;
     const el = elementAt(x + offsetLeft, y + offsetTop);
-    return el ? touchedOn(el) : { hit: null, isDisabled: false, isZoomable: isZoomable() };
+    const touched = el ? touchedOn(el) : { hit: null, isDisabled: false, isZoomable: isZoomable() };
+    aim = { hit: el, name: touched.hit };
+    return touched;
   };
 
   const fieldState = (el) => {
-    if (['iframe', 'frame', 'object', 'embed'].includes(el.localName) || el.editContext) return 'unseen';
+    if (['${FRAMES.join("', '")}'].includes(el.localName) || el.editContext) return 'unseen';
     if (el.isContentEditable || el.localName === 'textarea' || isInput(el, TYPED)) {
       if (el.matches(':disabled')) return 'disabled';
       return el.readOnly ? 'read-only' : 'ready';
@@ -312,7 +320,9 @@ const IN_PAGE = String.raw`
         const isTouched = hit && isTouchedBy(el, hit);
         const isHidden = hit && !isTouched && await isClosed(shown, ...point);
         if (isTouched || (hit && !isHidden && isPassedThrough(el) && isIn(el, hit))) {
-          return { x, y, ...touchedOn(hit), field: fieldState(el) };
+          const touched = touchedOn(hit);
+          aim = { el, hit, name: touched.hit };
+          return { x, y, ...touched, field: fieldState(el) };
         }
         if (isScrolled) {
           const element = describe(el);
@@ -367,18 +377,26 @@ export async function askElements<T>(page: PageSession, code: string, step: stri
   });
 }
 
-/** Finds an element, brings it in view and waits until it stays in place. Rejects when a finger cannot touch it. */
-export async function locate(page: PageSession, wanted: Wanted, { timeoutMs, signal }: Limits): Promise<Place> {
+/**
+ * Finds an element, brings it in view and waits until it stays in place. Rejects when a finger cannot touch it. With
+ * "before", runs this code first, which can read later in "aim" what there is to touch.
+ */
+export async function locate(
+  page: PageSession,
+  wanted: Wanted,
+  { timeoutMs, signal }: Limits,
+  before = '',
+): Promise<Place> {
   const limitMs = Math.max(1, timeoutMs - ANSWER_MS);
-  const code = `return locate(${JSON.stringify(wanted)}, ${limitMs});`;
+  const code = `${before} return locate(${JSON.stringify(wanted)}, ${limitMs});`;
   const answer = await askElements<Place | Problem>(page, code, 'Finding the element', { timeoutMs, signal });
   if ('problem' in answer) throw explain(wanted, answer);
   return answer;
 }
 
-/** The element under a finger. */
-export function hitAt(page: PageSession, x: number, y: number, limits: Limits): Promise<Touched> {
-  return askElements<Touched>(page, `return hitAt(${x}, ${y});`, 'Looking under the finger', limits);
+/** The element under a finger, with "before" as above. */
+export function hitAt(page: PageSession, x: number, y: number, limits: Limits, before = ''): Promise<Touched> {
+  return askElements<Touched>(page, `${before} return hitAt(${x}, ${y});`, 'Looking under the finger', limits);
 }
 
 /** The name of an element in a sentence, such as: button "Send". */

@@ -12,6 +12,8 @@ behaves: it is then written here.
   awake on USB keeps its own setting.
 - The service ends by itself once cdphone was removed from the computer, as with `npm uninstall -g cdphone`.
 - `shot --out` no longer replaces a file that is not a PNG, unless it is empty.
+- `touch tap` and `touch hold` ask the page whether it got the touch. They fail if it did not, and say so if no click
+  has followed a tap. A tap on an element that the page never got is done once more.
 
 ## 0.2.0
 

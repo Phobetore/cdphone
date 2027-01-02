@@ -1853,6 +1853,11 @@ test('touch says what was under the first finger, and finds an element by its se
       hit('button', 'Touched', '#a'), 'button "Touched" is disabled, so the page may ignore the touch.',
     ]);
   }
+  await valueOf("b.addEventListener('mousedown', () => b.remove()), 0");
+  const answer = await ask('touch', { target, gesture: { kind: 'tap' }, element: { selector: '#b' }, timeoutMs });
+  assert.ok(answer.ok);
+  assert.deepEqual(answer.data, hit('button', 'Two', '#b'));
+  assert.match(answer.note ?? '', /^button "Two" got the touch, but no click\. /);
 
   for (const [body, message] of [
     [{ gesture: { kind: 'tap' } }, /"gesture" must be a tap, hold, swipe or pinch/],

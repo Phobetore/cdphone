@@ -47,7 +47,8 @@ export const GUIDES: Record<CommandName, Guide> = {
     summary: 'Tap, hold, swipe or pinch, like a finger',
     more: 'The coordinates and the distances are in CSS pixels, and not in those of an image of the phone. The two '
       + 'fingers of a pinch go from a distance of d0 to one of d1. An element given by its selector or its words is '
-      + 'scrolled into view, and touched once it no longer moves.',
+      + 'scrolled into view, and touched once it no longer moves. The command fails if the page did not get a tap or a '
+      + 'hold.',
     examples: ['touch tap --text "Sign in"', 'touch swipe 200 600 200 100 --ms 250'],
   },
   type: {

@@ -1,15 +1,15 @@
 import { resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { Budget } from '../core/budget.js';
 import { ToolError, toToolError, withTimeout } from '../core/errors.js';
 import { pngSize } from '../core/png.js';
 import { withoutLogins } from '../core/text.js';
 import { lockedScreen } from '../drivers/app.js';
 import type { TargetDescriptor, TargetHandle } from '../drivers/types.js';
-import { hitAt, locate, nameOf as elementName, type Touched } from '../pages/elements.js';
-import { gestureSteps, type ElementGesture, type Gesture } from '../pages/gestures.js';
+import { nameOf as elementName } from '../pages/elements.js';
+import type { ElementGesture, Gesture } from '../pages/gestures.js';
 import { isAndroidKey, MAX_ANDROID_TIMES, parseKey, type AndroidKey } from '../pages/keys.js';
-import type { Limits, PageSession } from '../pages/page-session.js';
+import type { PageSession } from '../pages/page-session.js';
+import { touchElement, touchPlace } from '../pages/touching.js';
 import { typeText } from '../pages/typing.js';
 import { loadBuiltin, runTrial } from '../trial/runner.js';
 import type { Answers } from './answers.js';
@@ -24,10 +24,6 @@ export type Command<C extends keyof Answers = keyof Answers> = (body: Body, call
 type TargetCommand = Exclude<keyof Answers, 'status' | 'devices' | 'shutdown'>;
 
 const SLOW_CAPTURE_MS = 2000;
-/** How long a touch waits for the page to say what is under the finger. */
-const HIT_LIMIT_MS = 1000;
-/** How long Android waits for a second tap before the page gets the click of the first one, and a little more. */
-const SECOND_TAP_MS = 400;
 
 /** The commands that act on one target. */
 export function createTargetCommands(ctx: CommandContext): { [C in TargetCommand]: Command<C> } {
@@ -164,21 +160,13 @@ export function createTargetCommands(ctx: CommandContext): { [C in TargetCommand
         : read(body, 'gesture', isGesture, 'a tap, hold, swipe or pinch, with all of its numbers');
       if (gesture === undefined) throw missing('gesture');
       return onTarget('touch', body, call, async (work) => {
-        const touch = async (page: PageSession, limits: () => Limits): Promise<Touched | undefined> => {
-          if (!element) return touchAt(page, gesture as Gesture, limits);
-          const place = await locate(page, element, limits());
-          await page.touch({ ...gesture as ElementGesture, x: place.x, y: place.y }, limits());
-          return place;
-        };
-        const canWait = gesture.kind === 'tap' && work.handle.descriptor.driver !== 'local';
-        const touched = await byHand(work, async (page, limits) => {
-          const place = await touch(page, limits);
-          // The click can open a dialog box, which this command has to answer.
-          if (canWait && place?.isZoomable) await sleep(Math.min(SECOND_TAP_MS, limits().timeoutMs / 2));
-          return place;
-        }, { usualMs: 'ms' in gesture ? gesture.ms : 0 });
+        const touched = await byHand(work, (page, limits) => (
+          element ? touchElement(page, element, gesture as ElementGesture, limits)
+            : touchPlace(page, gesture as Gesture, limits)
+        ), { usualMs: 'ms' in gesture ? gesture.ms : 0 });
         if (!touched) return {};
-        const { hit, isDisabled } = touched;
+        const { hit, isDisabled, note } = touched;
+        if (note !== undefined) call.note(note);
         if (hit && isDisabled) call.note(`${elementName(hit)} is disabled, so the page may ignore the touch.`);
         return { hit };
       });
@@ -249,21 +237,6 @@ function explainBehind(error: ToolError, { driver }: TargetDescriptor): ToolErro
     hint: `${driver === 'local' ? '' : freezes}A page that is not shown draws no image, which the script can be `
       + 'waiting for. Without --background, the command brings the page to the front.',
   });
-}
-
-/** Gives what was under the first finger, or nothing at all when the page is too busy to say so in time. */
-async function touchAt(
-  page: PageSession,
-  gesture: Gesture,
-  limits: () => Limits,
-): Promise<Touched | undefined> {
-  const [{ x, y } = { x: 0, y: 0 }] = gestureSteps(gesture)[0]!.touchPoints;
-  const { timeoutMs, signal } = limits();
-  const look = { timeoutMs: Math.min(HIT_LIMIT_MS, timeoutMs / 2), signal };
-  // Before the touch, which can change the page.
-  const touched = await hitAt(page, x, y, look).catch(() => undefined);
-  await page.touch(gesture, limits());
-  return touched;
 }
 
 /** A phone that is locked gives no image, or fails for a reason that does not mention it. */

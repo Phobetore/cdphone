@@ -192,8 +192,17 @@ Run it with `cdphone eval --file place.js`, then give the two numbers to `touch`
 Every touch tells what was under the first finger: the button, the link or the field if there was one, or else the
 element itself. If it is disabled, a line on the error output says so, as the page may then ignore the touch.
 
+The page also tells cdphone what it has got of a tap or a hold:
+
+- If it got nothing, the command fails with `page_exception`. A tap on an element is first tried a second time, as the
+  page can have moved when the keyboard of the phone closes. A touch that the page has got is never repeated.
+- The command also fails when something else than the element got the touch, because the page has just moved, and when
+  the browser has cancelled the tap, as it does for a scroll.
+- If the page got the touch without the click that usually follows, or if the click went elsewhere, a line on the error
+  output says so. It also does when a menu of the phone has ended a hold, and when the page cannot tell.
+
 On a page that is wider than the screen of the phone, Android waits for a second tap, which would zoom in. The page
-only gets the click after that, so `touch tap` takes 0.4 seconds more there.
+only gets the click after that, so `touch tap` takes 0.3 seconds more there.
 
 ## Type a text
 

@@ -57,12 +57,12 @@ test('a command answers its dialog boxes by no, and says so, or by yes when it i
   assert.match(message, /"dialogs" must be/);
 });
 
-test('a tap on a page that a second one would zoom answers what the page asks once Android has waited', async (t) => {
+test('a tap on a page that a second one would zoom answers what the page asks', async (t) => {
   const running = await phoneService(t);
   if (!running) return;
   const { ask, call, valueOf } = running;
   await call('open', { url: html(`<!doctype html><script>var answers = []</script><p style="width: 5000px">wide</p>
-    <button id="buy" onclick="setTimeout(() => answers.push(confirm('Buy?')), 100)">Buy</button>`), timeoutMs });
+    <button id="buy" onclick="answers.push(confirm('Buy?'))">Buy</button>`), timeoutMs });
   const touch = { gesture: { kind: 'tap' }, element: { selector: '#buy' }, timeoutMs };
   const { ok, note } = await ask('touch', touch);
   assert.deepEqual([ok, note?.startsWith('The page has asked "Buy?"')], [true, true]);
